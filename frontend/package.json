@@ -5,14 +5,19 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:standalone": "vite --config vite.standalone.config.ts",
+    "dev:drama": "vite --config vite.drama.config.ts",
+    "build:drama": "tsc -p tsconfig.drama.json && vite build --config vite.drama.config.ts",
     "test": "vitest run",
     "build": "pnpm test && tsc -b && pnpm clean && vite build",
+    "build:standalone": "tsc -b && vite build --config vite.standalone.config.ts",
     "preview": "vite preview",
     "clean": "node scripts/clean-dist.mjs"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.66.8",
     "@tauri-apps/api": "^2.0.0",
+    "@xyflow/react": "12.12.0",
     "antd": "^6.5.4",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
@@ -20,7 +25,9 @@
     "lucide-react": "^0.468.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
+    "react-markdown": "10.1.0",
     "react-router-dom": "^7.18.2",
+    "remark-gfm": "4.0.1",
     "tailwind-merge": "^2.6.0"
   },
   "devDependencies": {

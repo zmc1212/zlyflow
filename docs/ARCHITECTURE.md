@@ -2,6 +2,18 @@
 
 更新时间：2026-09-19
 
+## 2026-10-27：本地漫剧管理独立桌面分支
+
+- 原因：将磁盘上的多剧制作目录组织为可视资料库，保留原有生产文件和技能协议，复用剪辑能力。
+- 当前边界：`desktop-drama-manager` 为 Tauri 壳与 PyInstaller sidecar；`backend/drama_main.py` 在既有独立剪辑引擎上注册 `app/drama`，不注册平台登录、导演台或远程项目数据库。应用数据、凭据签名、WebView 槽位和 daemon 使用 `com.zly.dramamanager` / `ZLY_DRAMA_*`；导出目录独立。核心 `/api/health.app` 保留 `ZLY 智能剪辑` 协议值供既有技能校验，`product` 为新产品名。
+- UI：`frontend/src/drama`，`drama.html` 与 `vite.drama.config.ts`，复用统一 Ant Design / StudioThemeProvider。开发 5178 / 7868；打包后为随机回环端口，不依赖开发服务。
+- 数据：扫描标准目录，以路径稳定 ID 关联剧目、集数、文件与记录；不按 mtime 推断采用版。显式清理回执和普通缺失分开显示。选片保存在每集 `06_后期工程/选片`，按 revision 与 SHA-256 校验；相同输入复用独立剪辑工程，不覆盖已有时间线。
+- AI（1.0.1）：`codex app-server` 双向 stdio；通过 `thread/start|resume` 与 `turn/start` 明确使用本剧/工程库可写的 workspace-write、on-request 和用户审核。任务和事件位于独立应用数据目录 `ai-tasks`，单任务串行，中断不自动重启。`waiting_for_input` 保护待处理任务不被空闲关闭；授权原文仅在活连接内保留，通过 `/ai/tasks/<id>/requests` 展示，reply 端点只回应当前请求，失效/重复返回冲突。网站拒绝不能通过迁移执行器绕过，用户需在正常授权界面明确处理。调用技能时显式传本包 CLI 和独立 data-dir；不修改两端 skill。AI 任务完成、工作流质检和抖音发布成功分别记录，不根据模型文字伪造发布回执。
+- 1.0.1 变更原因与验证：真实 S01E15 v005 暴露 `exec` 默认 read-only / never，且未接收网站授权交互。新增 `codex_client.py`、`approvals.py`、授权 GET/reply API 与 `ApprovalRequests.tsx`，旧 session 可继续，不自动重跑发布。测试覆盖真实 stdio 往返、未答等待、无效/过期回复、原权限子集与敏感输入限制；另以真实 Codex 验证本项目两个允许目录中的 JSON 写入。生产抖音站点未据此自动重试。
+- 受影响文件：`backend/app/drama/*`、`backend/drama_main.py`、`backend/app/standalone/{api.py,bootstrap.py,__init__.py}`、`frontend/src/drama/*`、独立桌面构建与前端入口；从已有本机剪辑工作树带入相关引擎与时间线源码基线。
+- 验证：`desktop-drama-manager/README.md` 中的管理端测试、既有剪辑回归、`build:drama` 与桌面打包；本机 Codex 只读响应和真实工具发现。生产剧集完整发布不属于本次验收，不做生成或上传副作用测试。
+- 兼容与回滚：保留原 CLI/时间线 API。切回原分支并关闭/卸载新管理端即可回滚；不移除剧目文件、选片记录或应用数据。原工作树与原应用无需迁移。
+
 ## 2026-09-19 工坊内心戏改用官方 H3 画外音句式
 
 - 变更原因：半解说包 `skip_program_pack` 把 GPT 英文六段原文送进本地 H3 后，内心对白常被写成 `says: <d>…</d>`，模型按开口对白驱动口型。

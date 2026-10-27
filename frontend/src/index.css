@@ -359,6 +359,11 @@
 .studio-asset-media-frame img, .studio-asset-media-frame video { display: block; height: 100%; width: 100%; object-fit: cover; transition: transform 180ms ease; }
 .studio-asset-media-card:hover .studio-asset-media-frame img, .studio-asset-media-card:hover .studio-asset-media-frame video { transform: scale(1.025); }
 .studio-asset-duration { position: absolute; bottom: 8px; left: 8px; border-radius: 3px; background: rgba(15, 20, 25, 0.72); padding: 2px 5px; color: #fff; font-size: 11px; line-height: 16px; }
+.studio-asset-canvas-button { position: absolute; right: 8px; bottom: 8px; z-index: 10; display: inline-flex; align-items: center; gap: 4px; border: 1px solid rgba(255, 255, 255, .18); border-radius: 6px; background: rgba(15, 20, 25, .72); padding: 3px 8px; color: #fff; font-size: 11px; line-height: 16px; opacity: 0; cursor: pointer; backdrop-filter: blur(6px); transition: opacity .15s ease, background .15s ease; }
+.studio-asset-media-card:hover .studio-asset-canvas-button,
+.studio-asset-media-card:focus-within .studio-asset-canvas-button,
+.studio-asset-canvas-button:focus-visible { opacity: 1; }
+.studio-asset-canvas-button:hover { background: rgba(15, 20, 25, .88); }
 .studio-asset-empty { display: flex; min-height: 360px; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: #98a2ad; font-size: 13px; }
 @media (min-width: 768px) {
   .studio-asset-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -1189,9 +1194,9 @@
   .studio-workspace:not(.studio-task-rail-collapsed) .studio-composer-form,
   .studio-workspace:not(.studio-task-rail-collapsed) .studio-return-bottom { left: calc(50% + 120px); }
   /* Extra bottom space so generation history can scroll above the fixed composer.
-     Director and 导台2 use viewport-locked panes; this rule must not apply to those mains.
+     Director, 导台2 and 无限画布 use viewport-locked panes; this rule must not apply to those mains.
      导台2 内部还有 <main class="app-main">，必须一并排除，否则会把分集页撑出套娃滚动条。 */
-  .studio-light main:not(.director-workspace-main):not(.director2-workspace-main):not(.app-main) { min-height: calc(100vh - 56px + 340px) !important; padding-bottom: 340px; }
+  .studio-light main:not(.director-workspace-main):not(.director2-workspace-main):not(.canvas-workspace-main):not(.app-main) { min-height: calc(100vh - 56px + 340px) !important; padding-bottom: 340px; }
   .studio-light .director-workspace-main {
     min-height: 0 !important;
     height: 100vh !important;
@@ -1266,7 +1271,7 @@
 .studio-light .studio-composer-toolbar { border-top-color: #edf0f3; }
 .studio-light .studio-composer-toolbar > div > div,
 .studio-light .studio-composer-toolbar .studio-media-select,
-.studio-light .studio-composer-toolbar button:not([type="submit"]) {
+.studio-light .studio-composer-toolbar button:not([type="submit"]):not(.ant-switch) {
   border-color: #e3e7ec;
   background: #fff;
   box-shadow: none;
@@ -1274,7 +1279,11 @@
 }
 .studio-light .studio-composer-toolbar > div > div:hover,
 .studio-light .studio-composer-toolbar .studio-media-select:hover,
-.studio-light .studio-composer-toolbar button:not([type="submit"]):hover { border-color: #cbd4df; background: #f8fafc; }
+.studio-light .studio-composer-toolbar button:not([type="submit"]):not(.ant-switch):hover { border-color: #cbd4df; background: #f8fafc; }
+.studio-light .studio-composer-toolbar .ant-switch { background: #aeb7c1; }
+.studio-light .studio-composer-toolbar .ant-switch:hover:not(.ant-switch-disabled) { background: #98a4b1; }
+.studio-light .studio-composer-toolbar .ant-switch.ant-switch-checked { background: #435ce8; }
+.studio-light .studio-composer-toolbar .ant-switch.ant-switch-checked:hover:not(.ant-switch-disabled) { background: #526bf2; }
 .studio-light .studio-composer-toolbar .studio-media-select { height: 36px; }
 .studio-light .studio-composer-toolbar .studio-media-select .ant-select-selector { height: 34px !important; }
 .studio-light .studio-composer-toolbar .studio-select .ant-select-selection-item { color: #27303a !important; }

@@ -5,9 +5,11 @@ import { useStudioTheme } from "../ThemeProvider"
 export default function ThemeToggle({
   appearance = "icon",
   className = "",
+  tooltipClassName,
 }: {
   appearance?: "icon" | "menu"
   className?: string
+  tooltipClassName?: string
 }) {
   const { mode, toggleMode } = useStudioTheme()
   const nextModeLabel = mode === "dark" ? "切换到浅色外观" : "切换到暗色外观"
@@ -29,7 +31,7 @@ export default function ThemeToggle({
   }
 
   return (
-    <Tooltip title={nextModeLabel} mouseEnterDelay={0.45}>
+    <Tooltip title={nextModeLabel} mouseEnterDelay={0.45} classNames={tooltipClassName ? { root: tooltipClassName } : undefined}>
       <Button
         type="text"
         icon={<Icon size={17} />}

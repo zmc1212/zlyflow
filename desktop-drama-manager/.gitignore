@@ -1,0 +1,10 @@
+/node_modules/
+/.venv-build/
+/build/
+/dist/
+/tmp/
+/src-tauri/target/
+/src-tauri/gen/schemas/
+/src-tauri/binaries/
+/src-tauri/resources/backend/
+/src-tauri/resources/ffmpeg/*.exe

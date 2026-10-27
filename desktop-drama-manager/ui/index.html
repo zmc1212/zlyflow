@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ZLY 漫剧管理</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --canvas: #f8f9fa;
+        --text: #171a1f;
+        --muted: #687080;
+        --border: #e2e5eb;
+        --primary: #435ce8;
+        --danger: #c62f3d;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --canvas: #0f1115;
+          --text: #f3f5f7;
+          --muted: #9aa2b1;
+          --border: #2a2f3a;
+          --primary: #8c9aff;
+          --danger: #ff7888;
+        }
+      }
+      * { box-sizing: border-box; }
+      html, body { height: 100%; margin: 0; }
+      body {
+        display: grid;
+        place-items: center;
+        background: var(--canvas);
+        color: var(--text);
+        font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        user-select: none;
+      }
+      .splash {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        width: min(460px, 82vw);
+        text-align: center;
+      }
+      .mark { width: 76px; height: 76px; filter: drop-shadow(0 10px 22px rgba(67, 92, 232, 0.28)); }
+      h1 { margin: 20px 0 4px; font-size: 24px; letter-spacing: 0.01em; }
+      .tagline { margin: 0 0 30px; color: var(--muted); font-size: 13px; }
+      .status-row { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 13px; }
+      .spinner {
+        width: 15px; height: 15px; border-radius: 50%;
+        border: 2px solid var(--border);
+        border-top-color: var(--primary);
+        animation: spin 0.9s linear infinite;
+      }
+      @keyframes spin { to { transform: rotate(360deg); } }
+      .hint { margin-top: 26px; color: var(--muted); font-size: 11px; opacity: 0.75; }
+      .error { margin-top: 18px; width: 100%; border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; text-align: left; background: color-mix(in srgb, var(--danger) 8%, transparent); }
+      .error p { margin: 0 0 6px; font-size: 12px; line-height: 1.6; color: var(--danger); overflow-wrap: anywhere; }
+      .error p.log { color: var(--muted); }
+      .error button {
+        margin-top: 6px; border: 1px solid var(--border); border-radius: 7px;
+        background: transparent; color: var(--text); padding: 6px 12px;
+        font: inherit; font-size: 12px; cursor: pointer;
+      }
+      .error button:hover { border-color: var(--primary); color: var(--primary); }
+      .error[hidden], .error button[hidden] { display: none; }
+    </style>
+  </head>
+  <body>
+    <main class="splash">
+      <svg class="mark" viewBox="0 0 64 64" aria-hidden="true">
+        <rect width="64" height="64" rx="16" fill="#4a5ae8" />
+        <path d="M15 25.5h34V47a4.5 4.5 0 0 1-4.5 4.5h-25A4.5 4.5 0 0 1 15 47V25.5Z" fill="none" stroke="#fff" stroke-width="3.4" />
+        <path d="M15 25.5 23 14h9.5l-7.2 11.5H15Z" fill="none" stroke="#fff" stroke-width="3.4" stroke-linejoin="round" />
+        <path d="M32.5 25.5 40.5 14H50l-7.2 11.5h-10.3Z" fill="none" stroke="#fff" stroke-width="3.4" stroke-linejoin="round" />
+        <path d="M15 25.5h34" stroke="#fff" stroke-width="3.4" />
+        <path d="M43 38.5 50 45M50 38.5 43 45" stroke="#fff" stroke-width="3" stroke-linecap="round" />
+      </svg>
+      <h1>ZLY 漫剧管理</h1>
+      <p class="tagline">本机剪辑工具</p>
+      <div class="status-row" role="status">
+        <span class="spinner" aria-hidden="true"></span>
+        <span id="status">正在连接本机剪辑引擎…</span>
+      </div>
+      <section class="error" id="error" hidden>
+        <p id="error-message"></p>
+        <p class="log" id="error-log"></p>
+        <button id="open-log" hidden>打开日志文件夹</button>
+      </section>
+      <p class="hint">多个窗口和命令行共享本机工程数据，素材仍引用原文件。</p>
+    </main>
+    <script>
+      (function () {
+        const status = document.getElementById("status");
+        const spinner = document.querySelector(".spinner");
+        const errorBox = document.getElementById("error");
+        const errorMessage = document.getElementById("error-message");
+        const errorLog = document.getElementById("error-log");
+        const openLog = document.getElementById("open-log");
+        const api = window.__TAURI__;
+        let logDir = "";
+
+        if (api && api.event) {
+          api.event.listen("backend-error", (event) => {
+            const payload = event.payload || {};
+            status.textContent = "启动失败";
+            if (spinner) spinner.style.display = "none";
+            errorBox.hidden = false;
+            errorMessage.textContent = payload.message || "本机剪辑服务未能启动。";
+            logDir = payload.log_dir || "";
+            errorLog.textContent = logDir ? "日志目录：" + logDir : "";
+            openLog.hidden = !logDir;
+          });
+        }
+
+        openLog.addEventListener("click", () => {
+          if (logDir && api && api.core) {
+            api.core.invoke("open_path", { path: logDir }).catch(() => {});
+          }
+        });
+
+        setTimeout(() => {
+          if (errorBox.hidden && status.textContent.indexOf("正在启动") >= 0) {
+            status.textContent = "启动时间较长，正在继续等待…";
+          }
+        }, 25000);
+      })();
+    </script>
+  </body>
+</html>

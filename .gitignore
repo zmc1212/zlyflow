@@ -105,3 +105,6 @@ submit_*.py
 backend/tests/test_*.py
 !backend/tests/test_director2_ai_generation.py
 !backend/tests/test_timeline_rendering.py
+!backend/tests/test_drama_library.py
+!backend/tests/test_standalone_smart_edit.py
+!backend/tests/test_smart_edit.py
