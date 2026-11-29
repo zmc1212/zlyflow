@@ -11,16 +11,12 @@ import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.parse import urlsplit
+from types import SimpleNamespace
 
-import requests
 
 from ...config import settings
 from ...local_media import LOCAL_MEDIA_EXTENSIONS, is_local_url, path_for_url, url_for_path, ensure_export_allowed, ensure_import_allowed
 from ..db import execute_sql, now_str, query_one
-from .project_detail_service import ProjectDetailService
-from .project_service import ProjectService
-from .qiniu_service import QiniuService
 from .smart_edit_document import empty_document, media_url, validate_document
 from .smart_edit_render import export_jianying, export_otio, export_xml, probe, render_document
 
@@ -39,10 +35,10 @@ def document_id(project_id: str, owner: str, sequence: str) -> str:
 
 
 def project_or_error(project_id: str):
-    project = ProjectService.get_project(project_id)
-    if not project:
+    row = query_one("SELECT id, name FROM ai_projects WHERE id = %s", (project_id,))
+    if not row:
         raise ValueError("工程不存在")
-    return project
+    return SimpleNamespace(**row)
 
 
 def read_document(project_id: str, owner: str, sequence: str) -> dict:
@@ -78,27 +74,7 @@ def save_document(project_id: str, owner: str, sequence: str, revision: int, doc
 
 def project_sources(project_id: str, sequence: str) -> list[dict]:
     project_or_error(project_id)
-    assets: list[dict] = []
-    if sequence != "main":
-        detail = ProjectDetailService.get_episode_detail(project_id, sequence)
-        beats = sorted(detail.get("beats") or [], key=lambda beat: int(beat.get("sequence") or 0))
-        for beat in beats:
-            duration = float(beat.get("duration_sec") or beat.get("video_duration") or 8)
-            video = beat.get("upscaled_video_url") or beat.get("video_url")
-            thumb = beat.get("render_url") or beat.get("sketch_url")
-            if video:
-                assets.append({"id": f"beat-{beat['id']}-{hashlib.sha256(video.encode()).hexdigest()[:8]}", "name": f"镜头 {beat.get('sequence') or len(assets)+1} · {beat.get('heading') or '成片'}", "url": video, "kind": "video", "duration": duration, "thumbnail": thumb, "beat_id": beat["id"]})
-            elif thumb:
-                assets.append({"id": f"beat-{beat['id']}-{hashlib.sha256(thumb.encode()).hexdigest()[:8]}", "name": f"镜头 {beat.get('sequence') or len(assets)+1} · 分镜图", "url": thumb, "kind": "image", "duration": duration, "thumbnail": thumb, "beat_id": beat["id"]})
-            for line in beat.get("dubbing_lines") or []:
-                url = line.get("audio_url") or line.get("result_url")
-                if url:
-                    assets.append({"id": f"voice-{line.get('id') or beat['id']}-{hashlib.sha256(url.encode()).hexdigest()[:8]}", "name": f"配音 · {str(line.get('text') or '')[:30]}", "kind": "audio", "url": url, "duration": float(line.get('duration_sec') or line.get('duration') or 5), "beat_id": beat["id"]})
-    for asset in ProjectDetailService.list_assets(project_id):
-        item = asset if isinstance(asset, dict) else asset.model_dump()
-        if item.get("image_url"):
-            assets.append({"id": f"asset-{item['id']}", "name": item.get("name") or "项目图片", "url": item["image_url"], "kind": "image", "duration": 5, "thumbnail": item["image_url"]})
-    return assets
+    return []
 
 
 def import_local_media(path_value: str, recursive: bool, user: dict) -> dict:
@@ -155,33 +131,10 @@ def import_local_media(path_value: str, recursive: bool, user: dict) -> dict:
 
 
 def download_asset(asset: dict, destination: Path) -> Path:
-    """Local references stay in place; remote assets may only come from configured storage."""
     url = media_url(asset.get("url"))
     if is_local_url(url):
         return path_for_url(url)
-    config = QiniuService.get_config()
-    trusted = urlsplit(config.domain if "://" in config.domain else "https://" + config.domain)
-    actual = urlsplit(url)
-    if not trusted.hostname or (actual.hostname, actual.port) != (trusted.hostname, trusted.port):
-        raise ValueError("素材地址不属于当前配置的媒体存储，请通过「导入素材」重新上传后导出")
-    suffix = Path(urlsplit(url).path).suffix.lower()
-    if not re.fullmatch(r"\.[a-z0-9]{1,8}", suffix):
-        suffix = ".png" if asset["kind"] == "image" else ".mp4" if asset["kind"] == "video" else ".wav"
-    destination = destination.with_suffix(suffix)
-    with requests.get(url, stream=True, timeout=(15, 60), allow_redirects=False) as response:
-        response.raise_for_status()
-        if response.status_code != 200:
-            raise ValueError("素材地址发生跳转或不可下载，请重新导入")
-        total = 0
-        with destination.open("wb") as output:
-            for chunk in response.iter_content(1024 * 1024):
-                total += len(chunk)
-                if total > MAX_FILE_BYTES:
-                    raise ValueError("单个素材不能超过 512 MB")
-                output.write(chunk)
-    if not total:
-        raise ValueError("素材文件为空，请重新导入")
-    return destination
+    raise ValueError("仅支持本机素材，请重新导入")
 
 
 def _export_filename(document: dict, jid: str) -> str:

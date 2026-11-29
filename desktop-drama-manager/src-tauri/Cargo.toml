@@ -1,6 +1,7 @@
 [package]
 name = "zly-drama-manager"
-version = "1.0.1"
+default-run = "zly-drama-manager"
+version = "1.0.2"
 description = "ZLY 漫剧管理本机桌面端"
 edition = "2021"
 rust-version = "1.77"
@@ -28,3 +29,7 @@ rfd = "0.15"
 open = "5"
 clap = { version = "4", features = ["derive"] }
 fs2 = "0.4"
+
+# Signal 0 process probe for the macOS daemon ownership checks.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

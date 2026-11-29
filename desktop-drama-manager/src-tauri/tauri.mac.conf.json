@@ -1,0 +1,16 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "targets": ["app", "dmg"],
+    "resources": [
+      "resources/backend",
+      "resources/ffmpeg/ffmpeg",
+      "resources/ffmpeg/ffprobe",
+      "resources/ffmpeg/LICENSE.txt"
+    ],
+    "macOS": {
+      "minimumSystemVersion": "11.0",
+      "signingIdentity": "-"
+    }
+  }
+}

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Alert, Button, Form, Input, InputNumber, Radio, Select, message } from 'antd'
 import { ExternalLink, ShieldCheck } from 'lucide-react'
 import { api, errorText } from './api'
+import { setVisibleInterval } from '../visibleInterval'
 
 type Field = { type?: string; title?: string; description?: string; enum?: unknown[]; enumNames?: string[]; oneOf?: { const: unknown; title?: string }[]; anyOf?: { const: unknown; title?: string }[]; minimum?: number; maximum?: number; minLength?: number; maxLength?: number; items?: Field }
 type Question = { id: string; header: string; question: string; isOther?: boolean; isSecret?: boolean; options?: { label: string; description: string }[] }
@@ -66,8 +67,8 @@ export default function ApprovalRequests({ taskId, active, onAnswered }: { taskI
       try { const result = await api<Request[]>(`/ai/tasks/${taskId}/requests`); if (alive) { setRequests(result); setError('') } } catch (e) { if (alive) setError(errorText(e)) } finally { pending = false }
     }
     void load()
-    const timer = active ? window.setInterval(() => void load(), 1500) : undefined
-    return () => { alive = false; window.clearInterval(timer) }
+    const stop = active ? setVisibleInterval(() => void load(), 1500) : undefined
+    return () => { alive = false; stop?.() }
   }, [taskId, active])
   return <div className="dm-approval-list">{error && <Alert type="error" showIcon title="无法读取待处理请求" description={error} />}{requests.map(request => <RequestCard key={request.id} request={request} taskId={taskId} onAnswered={() => { setRequests(old => old.filter(x => x.id !== request.id)); onAnswered() }} />)}</div>
 }

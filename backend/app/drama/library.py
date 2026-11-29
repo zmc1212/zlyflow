@@ -1,105 +1,52 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import threading
 import time
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-VIDEO = {'.mp4', '.mov', '.mkv', '.webm'}
-IMAGE = {'.png', '.jpg', '.jpeg', '.webp'}
-TEXT = {'.md', '.txt', '.json', '.srt', '.ass'}
-EPISODE = re.compile(r'^S\d{2,}E\d{2,}$', re.I)
-VERSION = re.compile(r'(?:^|[/_\-])v(\d+)(?=$|[/_.\-])', re.I)
-UNIT = re.compile(r'(?:^|[_/])(U\d+|SH\d+)(?=[_./\-]|$)', re.I)
-JSON_LOCK = threading.RLock()
+from .library_shared import (
+    VIDEO,
+    IMAGE,
+    TEXT,
+    EPISODE,
+    VERSION,
+    UNIT,
+    JSON_LOCK,
+    _JSON_PATH_LOCKS,
+    _JSON_PATH_LOCKS_GUARD,
+    path_lock,
+    stamp,
+    read_json,
+    atomic_json,
+    digest,
+    _hash_stream,
+    identity,
+    natural,
+    version_of,
+    safe_path,
+    same_path,
+    is_link,
+    tree_summary,
+    assert_no_links,
+    walk,
+    collection_cover,
+)
 
 
-def stamp() -> str:
-    return datetime.now(timezone.utc).astimezone().isoformat(timespec='seconds')
+from .deletion import LibraryDeletion
 
 
-def read_json(path: Path, fallback=None):
-    with JSON_LOCK:
-        try:
-            if path.stat().st_size > 12 * 1024 * 1024:
-                return fallback
-            return json.loads(path.read_text(encoding='utf-8-sig'))
-        except (OSError, ValueError):
-            return fallback
-
-
-def atomic_json(path: Path, value: Any):
-    with JSON_LOCK:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(path.name + f'.{uuid.uuid4().hex}.tmp')
-        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
-        try:
-            for attempt in range(6):
-                try:
-                    os.replace(temporary, path)
-                    break
-                except PermissionError:
-                    if attempt == 5:
-                        raise
-                    time.sleep(.02 * (attempt + 1))
-        finally:
-            temporary.unlink(missing_ok=True)
-
-
-def digest(path: Path) -> str:
-    with path.open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest() if hasattr(hashlib, 'file_digest') else _hash_stream(stream)
-
-
-def _hash_stream(stream) -> str:
-    result = hashlib.sha256()
-    for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-        result.update(chunk)
-    return result.hexdigest()
-
-
-def identity(value: str) -> str:
-    return hashlib.sha256(value.encode('utf-8')).hexdigest()[:24]
-
-
-def natural(value: str):
-    return [int(p) if p.isdigit() else p.lower() for p in re.split(r'(\d+)', value)]
-
-
-def version_of(path: str) -> str:
-    matches = VERSION.findall(path.replace('\\', '/'))
-    return f'v{int(matches[-1]):03d}' if matches else '未标版本'
-
-
-def safe_path(root: Path, raw: str) -> Path:
-    candidate = Path(raw.replace('\\', '/'))
-    path = (candidate if candidate.is_absolute() else root / candidate).resolve()
-    if path != root and root not in path.parents:
-        raise ValueError('文件不在本剧目录内')
-    return path
-
-
-def walk(root: Path):
-    if not root.is_dir():
-        return
-    for base, dirs, names in os.walk(root, followlinks=False):
-        dirs[:] = [d for d in dirs if not d.startswith('.') and d not in {'node_modules', '__pycache__', '99_临时文件'}
-                   and not Path(base, d).is_symlink() and not os.path.islink(Path(base, d))]
-        for name in sorted(names, key=natural):
-            path = Path(base, name)
-            if path.is_file() and not path.is_symlink():
-                yield path
-
-
-class Library:
+# 删除与清理方法在 deletion.py（LibraryDeletion mixin），保持 Library 的既有调用面不变。
+class Library(LibraryDeletion):
     def __init__(self, data_dir: Path):
         self.data_dir = data_dir
         self.config_path = data_dir / 'drama-library.json'
@@ -107,7 +54,37 @@ class Library:
         self.lock = threading.RLock()
         self.projects: dict[str, Path] = {}
         self.files: dict[str, tuple[Path, Path]] = {}
-        self.warnings: list[str] = []
+
+    def config_revision(self) -> str:
+        """Cheap self-validating version of drama-library.json: (mtime, size). Settings
+        saves compare it to reject writes from a stale window; granularity races only
+        narrow the guard, never widen it beyond today's no-guard behavior."""
+        try:
+            stat = self.config_path.stat()
+            return f'{stat.st_mtime_ns}-{stat.st_size}'
+        except OSError:
+            return 'missing'
+
+    @staticmethod
+    def _manager_publication_info(root: Path, state: dict) -> tuple[bool, list[dict]]:
+        """Expose scoped manager records without weakening the legacy review reason."""
+        from . import final_review, manager_publications
+
+        try:
+            summaries = manager_publications.summaries(state)
+        except (TypeError, ValueError):
+            summaries = []
+        available = False
+        try:
+            # Existing primary publication states may still be reused for another account,
+            # but only while the exact human-reviewed file remains physically unchanged.
+            manager_publications.assert_reviewable(state)
+            # Library list/detail reads stay cheap; the manager task rechecks the full SHA-256
+            # immediately before opening/uploading the browser page.
+            available = final_review.review_matches(root, state)
+        except (KeyError, TypeError, ValueError, OSError):
+            pass
+        return available, summaries
 
     def create_project(self, name: str) -> dict:
         name = name.strip()
@@ -123,7 +100,9 @@ class Library:
         script = safe_path(root, 'tools/新建剧集.ps1')
         executable = shutil.which('pwsh') or shutil.which('powershell')
         if not script.is_file() or not executable:
-            raise ValueError('工作区缺少标准新剧创建工具或 PowerShell，请检查 tools/新建剧集.ps1')
+            hint = ('请安装 PowerShell 7（brew install --cask powershell）后重试' if sys.platform == 'darwin'
+                    else '请安装 PowerShell 后重试')
+            raise ValueError(f'工作区缺少标准新剧创建工具或 PowerShell，请检查 tools/新建剧集.ps1；{hint}')
         process = subprocess.run([executable, '-NoProfile', '-File', str(script), '-Name', name],
                                  cwd=root, capture_output=True, text=True, encoding='utf-8', errors='replace',
                                  creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), timeout=60)
@@ -212,14 +191,37 @@ class Library:
                 pid = identity(str(project))
                 self.projects[pid] = project
                 episodes = [x for x in (project / '02_分集制作').iterdir() if x.is_dir() and EPISODE.fullmatch(x.name)] if (project / '02_分集制作').is_dir() else []
-                cover = next((p for ep in sorted(episodes, key=lambda x: natural(x.name), reverse=True)
-                              for p in walk(ep / '04_生成素材/图片/封面') if p.suffix.lower() in IMAGE), None)
+                cover = collection_cover(project)
+                if cover is None:
+                    cover = next((p for ep in sorted(episodes, key=lambda x: natural(x.name), reverse=True)
+                                  for p in walk(ep / '04_生成素材/图片/封面') if p.suffix.lower() in IMAGE), None)
                 projects.append({'id': pid, 'name': project.name, 'path': str(project), 'episodeCount': len(episodes),
                                  'cover': self.ref(project, cover, 'image')['url'] if cover else None,
+                                 'coverPath': str(cover) if cover else '',
                                  'hasReadme': (project / 'README.md').is_file()})
         return {'workspace': str(root), 'projects': projects}
 
+    def workspace_storage(self) -> dict:
+        with self.lock:
+            listing = self.list_projects()
+            workspace = Path(listing['workspace']) if listing['workspace'] else None
+            roots = [(item['id'], Path(item['path'])) for item in listing['projects']]
+        projects, failures = [], []
+        for project_id, root in roots:
+            try:
+                summary = tree_summary(root)
+                with self.lock:
+                    if self.project(project_id) != root or not root.is_dir() or is_link(root):
+                        raise ValueError('扫描期间剧目目录或工作区已变更，请刷新后重试')
+                projects.append({'projectId': project_id, 'files': summary['files'], 'bytes': summary['bytes'],
+                                 'scannedAt': stamp()})
+            except (OSError, ValueError) as error:
+                failures.append({'projectId': project_id, 'message': str(error)})
+        return {'workspace': str(workspace) if workspace else '', 'projects': projects,
+                'failures': failures, 'scannedAt': stamp()}
+
     def project_detail(self, project_id: str) -> dict:
+        from .final_review import review_matches
         root = self.project(project_id)
         episodes = []
         for ep in sorted((root / '02_分集制作').iterdir() if (root / '02_分集制作').is_dir() else [], key=lambda p: natural(p.name)):
@@ -235,17 +237,49 @@ class Library:
                     title = next((s.strip('# ').strip() for s in source.splitlines() if s.startswith('# ')), '')
                 except OSError:
                     pass
+            status = current.get('status', '未建工作流')
+            if status in {'edited', 'ready_for_review', 'ready_to_publish', 'deferred', 'needs_revision'}:
+                if review_matches(root, current):
+                    status = 'reviewed'
+                elif current.get('humanReview'):
+                    status = 'ready_for_review'
+            manager_available, current_manager_publications = self._manager_publication_info(root, current)
+            # 分集列表的抖音发布标记：任一版本工作流登记过真实发布核验即视为已发布，
+            # 审核中/待核对是已提交后的子状态；未登记发布记录的集数不标记。
+            publication_statuses = []
+            manager_publication_statuses = []
+            for workflow in workflows:
+                publication = workflow.get('publication')
+                if isinstance(publication, dict) and publication.get('status'):
+                    publication_statuses.append(str(publication['status']))
+                _, manager_records = self._manager_publication_info(root, workflow)
+                manager_publication_statuses.extend(str(record.get('status')) for record in manager_records
+                                                    if record.get('status'))
+            if 'published' in publication_statuses or 'published' in manager_publication_statuses:
+                douyin_publication = 'published'
+            elif ({'reviewing', 'submitted', 'needs_check'} & set(publication_statuses)
+                  or {'reviewing', 'submitted', 'needs_check'} & set(manager_publication_statuses)):
+                douyin_publication = 'reviewing'
+            else:
+                douyin_publication = ''
             episodes.append({'id': ep.name, 'title': title, 'scriptCount': len(scripts),
-                             'status': current.get('status', '未建工作流'), 'version': current.get('version', ''),
+                             'status': status, 'version': current.get('version', ''),
+                             'douyinPublication': douyin_publication,
+                             'managerPublishAvailable': manager_available,
+                             'managerPublications': current_manager_publications,
                              'publishedCleaned': bool(current.get('publishedRetention', {}).get('status') in {'cleaned', 'completed'})})
         documents = [self.ref(root, root / 'README.md', 'document')] if (root / 'README.md').is_file() else []
         documents.extend(self.ref(root, p, 'document') for p in walk(root / '00_项目管理') if p.suffix.lower() in TEXT)
         return {'id': project_id, 'name': root.name, 'path': str(root), 'episodes': episodes, 'documents': documents}
 
     def episode(self, project_id: str, episode: str) -> dict:
+        from . import final_review
         root, ep = self.episode_root(project_id, episode)
-        self.warnings = []
+        # Per-request local list: a shared instance attribute would let two concurrent
+        # GETs append each other's warnings on this singleton Library.
+        warnings: list[str] = []
         documents, videos, images, workflows = [], {}, [], []
+        manager_publication_statuses = []
         for folder, category in [('01_剧本', 'script'), ('02_分镜', 'storyboard'), ('03_生成方案', 'prompt'),
                                  ('06_后期工程', 'post'), ('07_质检', 'evidence')]:
             for path in walk(ep / folder):
@@ -255,7 +289,7 @@ class Library:
                     if path.suffix.lower() == '.json':
                         data = read_json(path)
                         if data is None:
-                            self.warnings.append(f'无法解析：{ref["path"]}')
+                            warnings.append(f'无法解析：{ref["path"]}')
                             continue
                         if not isinstance(data, dict):
                             continue
@@ -273,10 +307,49 @@ class Library:
                                     old = videos.get(item['path'], {})
                                     videos[item['path']] = {**old, **item}
                                 except (ValueError, OSError):
-                                    self.warnings.append(f'记录中含无法访问的素材路径：{ref["name"]}')
+                                    warnings.append(f'记录中含无法访问的素材路径：{ref["name"]}')
                         if folder == '06_后期工程' and '/工作流/' in path.as_posix():
+                            final_id, review_reason, video_sha = '', '', ''
+                            try:
+                                final_path = final_review.final_path({'projectRoot': str(root), 'episode': episode,
+                                                                     'version': data.get('version')}, data)
+                                video_sha = digest(final_path)
+                                final = self.ref(root, final_path, 'final', {'version': data.get('version'), 'sha256': video_sha})
+                                videos[final['path']] = final
+                                final_id = final['id']
+                                if data.get('project') != root.name or data.get('episode') != episode:
+                                    raise ValueError('工作流归属不符，请核对剧目和集号')
+                                final_review.assert_reviewable(data)
+                                if (data.get('finalVideo') or {}).get('sha256') and data['finalVideo']['sha256'] != video_sha:
+                                    raise ValueError('成片与交付 SHA-256 不符，请先核对素材')
+                            except (ValueError, OSError) as error:
+                                review_reason = str(error)
+                            approved = (final_review.review_matches(root, data)
+                                        and (data.get('humanReview') or {}).get('sha256') == video_sha)
+                            manager_available, manager_records = self._manager_publication_info(root, data)
+                            manager_publication_statuses.extend(str(record.get('status')) for record in manager_records
+                                                                if record.get('status'))
+                            # The finals page needs the platform submission state to offer manual
+                            # confirmation only while a real submission awaits review.
+                            publication_state = data.get('publication') if isinstance(data.get('publication'), dict) else {}
+                            manual = (publication_state.get('manualConfirmation')
+                                      if isinstance(publication_state.get('manualConfirmation'), dict) else {})
                             workflows.append({'version': data.get('version'), 'status': data.get('status'),
                                               'qualityHold': data.get('qualityHold'), 'fileId': ref['id'],
+                                              'workflowSha256': digest(path), 'finalFileId': final_id,
+                                              'publishingAccount': (data.get('publishing') or {}).get('account') or '',
+                                              'publication': {'status': publication_state.get('status') or '',
+                                                              'method': publication_state.get('method') or '',
+                                                              'publishClickedAt': publication_state.get('publishClickedAt') or '',
+                                                              'confirmedAt': manual.get('confirmedAt') or '',
+                                                              'url': manual.get('url') or '',
+                                                              'note': manual.get('note') or ''},
+                                              'managerPublishAvailable': manager_available,
+                                              'managerPublications': manager_records,
+                                              'humanReview': data.get('humanReview'),
+                                              'channels': data.get('channels'),
+                                              'reviewState': 'approved' if approved else 'stale' if data.get('humanReview') else 'pending',
+                                              'reviewReason': review_reason,
                                               'sourceRetention': data.get('sourceRetention'),
                                               'publishedRetention': data.get('publishedRetention'),
                                               'finalRetention': data.get('finalRetention')})
@@ -322,7 +395,127 @@ class Library:
         return {'projectId': project_id, 'projectName': root.name, 'episode': episode, 'path': str(ep),
                 'documents': documents, 'videos': ordered, 'images': images,
                 'workflows': sorted(workflows, key=lambda x: natural(str(x['version'] or ''))),
-                'selection': self.selection(project_id, episode), 'warnings': self.warnings}
+                'selection': self.selection(project_id, episode), 'warnings': warnings}
+
+    def rename_project(self, project_id: str, new_name: str) -> dict:
+        """Rename one drama directory in place and keep its recorded project names consistent.
+
+        The directory name is what publishing falls back to when picking the Douyin
+        collection, and workflow records are validated against it, so every record
+        whose `project` field equals the old name is rewritten after the directory
+        rename. Case-only renames (e.g. `Vibe知识大赏` → `vibe知识大赏`) are allowed so a
+        project can adopt the exact spelling of its Douyin collection.
+        """
+        new_name = str(new_name or '').strip()
+        if not new_name or len(new_name) > 80 or re.search(r'[<>:"/\\|?*\x00-\x1f]', new_name) or new_name.endswith(('.', ' ')):
+            raise ValueError('请使用不含路径分隔符和特殊字符的剧名（最多 80 字）')
+        with self.lock:
+            root = self.project(project_id)
+            if root.parent.name != '01_剧集项目':
+                raise ValueError('当前连接的是单剧目录，不能在这里重命名；请改选含“01_剧集项目”的多剧工作区')
+            if is_link(root):
+                raise ValueError('剧目目录是符号链接或联接点，不能重命名')
+            old_name = root.name
+            if new_name == old_name:
+                raise ValueError('新剧名与当前剧名相同，无需重命名')
+            target = root.with_name(new_name)
+            # On case-insensitive filesystems a case-only rename “exists” as the same
+            # directory; only a genuinely different directory is a conflict.
+            if target.exists() and os.path.normcase(str(target.resolve())) != os.path.normcase(str(root.resolve())):
+                raise ValueError('同名剧目已存在，请换一个名字，不会覆盖或合并')
+            try:
+                deadline = time.monotonic() + 1.5
+                while True:
+                    try:
+                        os.rename(root, target)
+                        break
+                    except PermissionError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(.05)
+            except OSError as error:
+                raise ValueError('重命名剧目目录失败，请关闭正在播放、预览或编辑本剧文件的窗口后重试：'
+                                 f'{error}') from error
+            self.projects.clear()
+            self.files.clear()
+            updated = self._sync_records_after_rename(target, old_name)
+            result = {'oldName': old_name, 'name': new_name, 'path': str(target), 'recordsUpdated': updated}
+            try:
+                receipt_path = target / '00_项目管理/剧目重命名记录.json'
+                receipt = read_json(receipt_path, {})
+                renames = receipt.get('renames') if isinstance(receipt.get('renames'), list) else []
+                atomic_json(receipt_path, {'schemaVersion': 1, 'updatedAt': stamp(),
+                                           'renames': [*renames, {'renamedAt': stamp(), 'from': old_name,
+                                                                  'to': new_name, 'records': updated}]})
+            except OSError as error:
+                result['warning'] = f'重命名已完成，但重命名回执写入失败：{error}'
+            listing = self.list_projects()
+            result['projectId'] = next((item['id'] for item in listing['projects']
+                                        if item['path'] == str(target)), '')
+            return result
+
+    def _sync_records_after_rename(self, root: Path, old_name: str) -> list[str]:
+        """Rewrite the `project` field that live records are validated against.
+
+        Publishing recovery, workflow ownership and the collection fallback all
+        compare stored names with the directory name, so a stale name would strand
+        publishing and review flows. The rename receipt in 00_项目管理 keeps the
+        original spelling traceable; file names on disk are left untouched.
+        """
+        updated = []
+        for path in walk(root):
+            if path.suffix.lower() != '.json':
+                continue
+            data = read_json(path, None)
+            if not isinstance(data, dict) or data.get('project') != old_name:
+                continue
+            data['project'] = root.name
+            publishing = data.get('publishing')
+            if isinstance(publishing, dict):
+                collection = publishing.get('collection')
+                if isinstance(collection, dict) and collection.get('name') == old_name:
+                    collection['name'] = root.name
+            if 'updatedAt' in data:
+                data['updatedAt'] = stamp()
+            try:
+                atomic_json(path, data)
+            except OSError:
+                continue
+            updated.append(path.relative_to(root).as_posix())
+        return updated
+
+    def _scrub_episode_records(self, root: Path, episode: str) -> list[str]:
+        """Drop this episode's entries from project ledgers without touching human evidence files."""
+        prefixes = [f'02_分集制作/{episode}', f'03_交付成片/{episode}']
+        changed = []
+        directory = root / '00_项目管理'
+        if not directory.is_dir():
+            return changed
+        for path in walk(directory):
+            if path.suffix.lower() != '.json' or path.name == '剧集删除记录.json':
+                continue
+            data = read_json(path, None)
+            if not isinstance(data, dict):
+                continue
+            touched = False
+            episodes = data.get('episodes')
+            if isinstance(episodes, dict) and episode in episodes:
+                episodes.pop(episode, None)
+                touched = True
+            files = data.get('files')
+            if isinstance(files, dict):
+                for key in list(files):
+                    if not isinstance(key, str):
+                        continue
+                    normalized = key.replace('\\', '/').lstrip('./')
+                    if any(normalized == prefix or normalized.startswith(prefix + '/') for prefix in prefixes):
+                        files.pop(key, None)
+                        touched = True
+            if touched:
+                data['updatedAt'] = stamp()
+                atomic_json(path, data)
+                changed.append(path.relative_to(root).as_posix())
+        return changed
 
     def selection_path(self, project_id: str, episode: str) -> Path:
         _, ep = self.episode_root(project_id, episode)

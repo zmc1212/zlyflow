@@ -1,21 +1,10 @@
-"""Windows-safe local supervisor for the FastAPI workbench.
-
-Uvicorn ``--reload`` on Windows uses StatReload in the same console group. A
-file-change restart sends ``CTRL_C_EVENT`` to every process attached to that
-console, so the supervisor exits with the worker instead of spawning a new one.
-Closing the console is then stuck on ``Waiting for application shutdown`` while
-non-daemon ComfyUI worker threads refuse to finish.
-
-This process runs uvicorn *without* ``--reload``, detached from the console
-control events, watches ``backend/app`` Python sources, force-kills the child
-tree on shutdown, and restarts on code changes or crashes. Docker and production
-still start uvicorn directly.
-"""
+"""Windows-safe supervisor for the local drama manager source backend."""
 
 from __future__ import annotations
 
 import argparse
 import atexit
+import json
 import os
 import signal
 import subprocess
@@ -23,17 +12,19 @@ import sys
 import threading
 import time
 from pathlib import Path
+from urllib.request import urlopen
 
 
 WORKSPACE_DIR = Path(__file__).resolve().parents[1]
-WATCH_DIR = WORKSPACE_DIR / "backend" / "app"
-DEFAULT_HOST = "0.0.0.0"
-DEFAULT_PORT = 7865
+WATCH_DIR = WORKSPACE_DIR / "backend"
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 7868
 POLL_INTERVAL_SECONDS = 0.5
 CHANGE_DEBOUNCE_SECONDS = 0.8
 KILL_WAIT_SECONDS = 3
 PORT_RELEASE_SECONDS = 0.5
 MAX_CRASH_DELAY_SECONDS = 10
+RELOAD_ACTIVITY_CHECK_SECONDS = 1
 
 _active_reloader: DevReloader | None = None
 _console_handler_ref = None
@@ -67,7 +58,7 @@ def log(message: str) -> None:
 
 
 def is_python_source(path: Path) -> bool:
-    return path.suffix == ".py" and "__pycache__" not in path.parts
+    return path.suffix == ".py" and not {'__pycache__', 'tests'}.intersection(path.parts)
 
 
 def snapshot_sources(root: Path) -> dict[str, int]:
@@ -145,10 +136,13 @@ def install_windows_console_handler() -> None:
 
 
 class DevReloader:
-    def __init__(self, host: str, port: int, extra_args: list[str]) -> None:
+    def __init__(self, host: str, port: int, extra_args: list[str], *,
+                 entrypoint: Path | None = None, watch_dir: Path | None = None) -> None:
         self.host = host
         self.port = port
         self.extra_args = extra_args
+        self.entrypoint = entrypoint
+        self.watch_dir = watch_dir or WATCH_DIR
         self._stop = threading.Event()
         self._restart = threading.Event()
         self._child: subprocess.Popen[bytes] | None = None
@@ -161,7 +155,7 @@ class DevReloader:
         install_windows_console_handler()
         watcher = threading.Thread(target=self._watch, name="backend-source-watch", daemon=True)
         watcher.start()
-        log(f"watching {WATCH_DIR} ; restart on .py changes or unexpected exit")
+        log(f"watching {self.watch_dir} ; restart on .py changes or unexpected exit")
         log("close this window or press Ctrl+C to stop")
         try:
             while not self._stop.is_set():
@@ -196,9 +190,10 @@ class DevReloader:
     def _watch_with_watchfiles(self) -> None:
         from watchfiles import PythonFilter, watch
 
+        python_filter = PythonFilter()
         for _ in watch(
-            WATCH_DIR,
-            watch_filter=PythonFilter(),
+            self.watch_dir,
+            watch_filter=lambda change, path: python_filter(change, path) and is_python_source(Path(path)),
             debounce=int(CHANGE_DEBOUNCE_SECONDS * 1000),
             stop_event=self._stop,
         ):
@@ -207,9 +202,9 @@ class DevReloader:
             self._restart.set()
 
     def _watch_by_polling(self) -> None:
-        previous = snapshot_sources(WATCH_DIR)
+        previous = snapshot_sources(self.watch_dir)
         while not self._stop.wait(POLL_INTERVAL_SECONDS):
-            current = snapshot_sources(WATCH_DIR)
+            current = snapshot_sources(self.watch_dir)
             if current != previous:
                 previous = current
                 self._restart.set()
@@ -217,21 +212,9 @@ class DevReloader:
     def _start(self) -> None:
         if self._stop.is_set():
             return
-        command = [
-            sys.executable,
-            "-m",
-            "uvicorn",
-            "backend.app.main:app",
-            "--app-dir",
-            str(WORKSPACE_DIR),
-            "--host",
-            self.host,
-            "--port",
-            str(self.port),
-            "--timeout-graceful-shutdown",
-            "5",
-            *self.extra_args,
-        ]
+        entrypoint = self.entrypoint or WORKSPACE_DIR / "backend" / "drama_main.py"
+        command = [sys.executable, "-X", "utf8", "-B", str(entrypoint),
+                   "--port", str(self.port), *self.extra_args]
         env = os.environ.copy()
         env.setdefault("PYTHONUNBUFFERED", "1")
         self._child = subprocess.Popen(
@@ -263,7 +246,22 @@ class DevReloader:
         except Exception:
             return
 
+    def _backend_has_active_work(self) -> bool:
+        """Only an idle reply from our own worker permits an automatic restart."""
+        child = self._child
+        if child is None:
+            return False
+        try:
+            with urlopen(f'http://127.0.0.1:{self.port}/api/health', timeout=1) as response:
+                health = json.loads(response.read(65536))
+            # A Windows venv launcher may be the direct parent of the serving Python process.
+            return not (isinstance(health, dict) and child.pid in (health.get('pid'), health.get('parent_pid'))
+                        and health.get('active_work') is False)
+        except (OSError, ValueError, TypeError):
+            return True
+
     def _wait_until_restart(self) -> None:
+        deferred = False
         while not self._stop.is_set():
             child = self._child
             if child is None:
@@ -280,12 +278,19 @@ class DevReloader:
                     return
                 return
             if self._restart.wait(timeout=0.3):
-                self._restart.clear()
                 if self._stop.is_set():
                     return
-                self._crash_count = 0
-                log("detected backend Python change; restarting")
                 time.sleep(CHANGE_DEBOUNCE_SECONDS)
+                if self._stop.is_set():
+                    return
+                if self._backend_has_active_work():
+                    if not deferred:
+                        log('detected backend Python change; waiting for active tasks to finish before restart')
+                        deferred = True
+                    self._stop.wait(RELOAD_ACTIVITY_CHECK_SECONDS)
+                    continue
+                self._crash_count = 0
+                log("detected backend Python change; restarting idle backend")
                 self._restart.clear()
                 self._kill(wait=True)
                 time.sleep(PORT_RELEASE_SECONDS)
@@ -315,11 +320,18 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Local FastAPI supervisor with Windows-safe reload")
     parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--entrypoint", type=Path, help="Override the local drama manager source entry point.")
+    parser.add_argument("--watch-dir", type=Path, default=WATCH_DIR)
     args, extra = parser.parse_known_args(argv)
-    if not WATCH_DIR.is_dir():
-        log(f"watch directory is missing: {WATCH_DIR}")
+    watch_dir = args.watch_dir.resolve()
+    entrypoint = args.entrypoint.resolve() if args.entrypoint else None
+    if not watch_dir.is_dir():
+        log(f"watch directory is missing: {watch_dir}")
         return 1
-    return DevReloader(args.host, args.port, extra).run()
+    if entrypoint is not None and not entrypoint.is_file():
+        log(f"entry point is missing: {entrypoint}")
+        return 1
+    return DevReloader(args.host, args.port, extra, entrypoint=entrypoint, watch_dir=watch_dir).run()
 
 
 if __name__ == "__main__":

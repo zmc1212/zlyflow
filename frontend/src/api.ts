@@ -1,24 +1,3 @@
-export type UserRole = "super_admin" | "admin" | "employee"
-
-export type User = {
-  id: string
-  username: string
-  display_name: string
-  role: UserRole
-  is_active: boolean
-  must_change_password: boolean
-  created_at: string
-  updated_at: string
-  last_login_at?: string | null
-}
-
-export type AuthStatus = {
-  setup_required: boolean
-  authenticated: boolean
-  user?: User | null
-  csrf_token?: string | null
-}
-
 type ValidationIssue = {
   loc?: unknown[]
   msg?: unknown
@@ -27,16 +6,7 @@ type ValidationIssue = {
 }
 
 const fieldLabels: Record<string, string> = {
-  username: "账号",
-  display_name: "姓名",
-  password: "密码",
-  current_password: "当前密码",
-  new_password: "新密码",
-  role: "角色",
-  prompt: "提示词",
-  references: "参考图",
   text: "正文",
-  file: "小说文件",
 }
 
 function validationIssueMessage(issue: ValidationIssue): string {
@@ -49,9 +19,6 @@ function validationIssueMessage(issue: ValidationIssue): string {
   if (issue.type === "missing") return `请填写${label}${where}`
   if (issue.type === "string_too_short") return `${label}至少需要 ${limit ?? "规定数量的"} 个字符${where}`
   if (issue.type === "string_too_long") return `${label}不能超过 ${limit ?? "规定数量的"} 个字符${where}`
-  if (issue.type === "string_pattern_mismatch" && field === "username") {
-    return "账号只能包含字母、数字、点、下划线和连字符"
-  }
   if (typeof issue.msg === "string" && /[\u4e00-\u9fff]/.test(issue.msg)) {
     return loc ? `${issue.msg}${where}` : issue.msg
   }
@@ -89,30 +56,9 @@ export class ApiRequestError extends Error {
   }
 }
 
-type UnauthorizedHandler = () => void
-
-let unauthorizedHandler: UnauthorizedHandler | null = null
-
-export function setUnauthorizedHandler(handler: UnauthorizedHandler | null) {
-  unauthorizedHandler = handler
-}
-
-// 会话过期/后端重启后，任何接口都可能返回 401"请先登录"；
-// 各请求封装（requestJson 与少量原生 fetch）都通过这里通知 Root 重新走登录跳转。
-export function notifyUnauthorized() {
-  unauthorizedHandler?.()
-}
-
-function isCredentialAuthPath(path: string) {
-  return path.startsWith("/api/auth/login")
-}
-
 export async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, init)
   if (!response.ok) {
-    if (response.status === 401 && !isCredentialAuthPath(path)) {
-      notifyUnauthorized()
-    }
     const contentType = response.headers.get("content-type") ?? ""
     if (contentType.includes("application/json")) {
       const body = await response.json().catch(() => null)
@@ -122,7 +68,7 @@ export async function requestJson<T>(path: string, init?: RequestInit): Promise<
     throw new ApiRequestError(response.status, text.trim() || `请求失败（HTTP ${response.status}）`)
   }
   if (!(response.headers.get("content-type") ?? "").includes("application/json")) {
-    throw new Error("服务端返回了非 JSON 响应，请确认工作台后端已启动")
+    throw new Error("服务端返回了非 JSON 响应，请确认漫剧管理后端已启动")
   }
   return response.json() as Promise<T>
 }

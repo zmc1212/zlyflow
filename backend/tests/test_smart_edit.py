@@ -22,7 +22,6 @@ from fastapi.testclient import TestClient
 from backend.app.local_media import LOCAL_MEDIA_PREFIX, path_for_url, url_for_path
 from backend.app.media_studio.routers.smart_edit_router import register_smart_edit_routes
 from backend.app.media_studio.services import smart_edit_service as service
-from backend.app.media_studio.services.job_payload import serialize_job_row
 from backend.app.media_studio.services.smart_edit_document import empty_document, validate_document, wrap_text
 from backend.app.media_studio.services.smart_edit_render import export_jianying, export_otio, export_xml, inspect_text_layout, probe, render_document
 
@@ -110,7 +109,7 @@ class SmartEditDocumentTests(unittest.TestCase):
                 self.assertIn("media/001.mp4", archive.read("timeline.xml").decode())
 
     def test_download_rejects_arbitrary_origins_before_any_network_access(self):
-        with patch.object(service.QiniuService, "get_config", return_value=SimpleNamespace(domain="https://media.example")), patch.object(service.requests, "get") as request:
+        with patch("requests.get") as request:
             for url in ("http://127.0.0.1/private", "https://evil.example/a.mp4", "https://media.example@evil.example/a.mp4"):
                 with self.subTest(url=url), self.assertRaises(ValueError):
                     service.download_asset({"url": url, "kind": "video"}, Path("unused"))
@@ -160,7 +159,7 @@ class LocalMediaTests(unittest.TestCase):
             source.write_bytes(b"local")
             with patch("backend.app.local_media._secret", return_value=b"test-secret"):
                 url = url_for_path(source)
-                with patch.object(service.requests, "get") as request:
+                with patch("requests.get") as request:
                     resolved = service.download_asset({"url": url, "kind": "video"}, Path(directory) / "copy.media")
                 request.assert_not_called()
             self.assertEqual(resolved, source.resolve())
@@ -195,7 +194,7 @@ class SmartEditPersistenceTests(unittest.TestCase):
         self.addCleanup(patch.stopall)
         patch.object(service, "query_one", side_effect=self.query).start()
         patch.object(service, "execute_sql", side_effect=self.execute).start()
-        patch.object(service.ProjectService, "get_project", return_value=SimpleNamespace(name="测试工程")).start()
+        patch.object(service, "project_or_error", return_value=SimpleNamespace(name="测试工程")).start()
 
     def query(self, sql, params=()):
         row = self.db.execute(sql.replace("%s", "?"), params).fetchone()
@@ -221,14 +220,12 @@ class SmartEditPersistenceTests(unittest.TestCase):
         self.assertEqual(service.read_document("p", "u", "ep")["revision"], 2)
 
     def test_export_keeps_private_snapshot_out_of_generic_job_payload(self):
-        with patch.object(service.QiniuService, "get_config", return_value=SimpleNamespace(available=True)), patch.object(service.shutil, "which", return_value="ffmpeg"), patch.object(service._EXECUTOR, "submit"):
+        with patch.object(service.shutil, "which", return_value="ffmpeg"), patch.object(service._EXECUTOR, "submit"):
             self.addCleanup(service._ACTIVE.clear)
             job = service.create_export("p", "alice", fixture(), 720)
             row = self.query("SELECT * FROM ai_project_jobs WHERE id = %s", (job["id"],))
             payload = json.loads(row["payload_json"])
             self.assertNotIn("document", payload)
-            self.assertNotIn("output_path", serialize_job_row(row, slim=True)["payload"])
-            self.assertNotIn("output_path", serialize_job_row(row, slim=False)["payload"])
             self.assertEqual(service.read_document("p", "alice", payload["document_sequence"])["document"], fixture())
             with self.assertRaises(ValueError): service.get_export("p", "bob", job["id"])
             self.assertEqual(service.get_export("p", "alice", job["id"])["status"], "queued")
@@ -284,7 +281,7 @@ class SmartEditPersistenceTests(unittest.TestCase):
         def current(): return {"id": "alice"}
         def mutation(): return {"id": "alice"}
         register_smart_edit_routes(app, current_user=current, mutating_user=mutation)
-        with TestClient(app) as client:
+        with TestClient(app, base_url='http://127.0.0.1') as client:
             path = "/api/projects/p/smart-edit/main"
             self.assertEqual(client.get(path).json()["revision"], 0)
             payload = {"revision": 0, "document": fixture()}
@@ -307,11 +304,11 @@ class SmartEditPersistenceTests(unittest.TestCase):
         from fastapi import HTTPException
         def denied(): raise HTTPException(401, "请先登录")
         app.dependency_overrides[current] = denied
-        with TestClient(app) as client:
+        with TestClient(app, base_url='http://127.0.0.1') as client:
             self.assertEqual(client.get(path).status_code, 401)
         def invalid_csrf(): raise HTTPException(403, "CSRF 校验失败")
         app.dependency_overrides[mutation] = invalid_csrf
-        with TestClient(app) as client:
+        with TestClient(app, base_url='http://127.0.0.1') as client:
             self.assertEqual(client.put(path, json=payload).status_code, 403)
 
 

@@ -45,7 +45,7 @@ class StandaloneApiTests(unittest.TestCase):
         self.root = Path(self.directory.name)
         self.app = create_app(data_dir=self.root / "data", run_transcription_async=False)
         self.engine = self.app.state.engine
-        self.client = TestClient(self.app)
+        self.client = TestClient(self.app, base_url='http://127.0.0.1')
 
     def tearDown(self) -> None:
         self.engine.close()
@@ -450,7 +450,7 @@ class StandaloneApiTests(unittest.TestCase):
         self.engine.execute_sql("DELETE FROM ai_project_jobs WHERE id = %s", ("job-busy",))
         self.assertFalse(self.engine.has_active_work())
 
-    def test_bundle_rejects_remote_assets_and_understanding_is_disabled(self):
+    def test_bundle_rejects_remote_assets_and_legacy_understanding_is_absent(self):
         project_id = self.project()
         asset = {"id": "remote", "kind": "video", "name": "远程", "url": "https://cdn.example.com/a.mp4",
                  "duration": 2}
@@ -462,11 +462,8 @@ class StandaloneApiTests(unittest.TestCase):
         self.assertEqual(bundle.status_code, 400)
         self.assertIn("本机素材", bundle.json()["detail"])
 
-        understanding = self.client.post(
-            f"/api/projects/{project_id}/smart-edit/main/understanding", json={"force": True},
-        )
-        self.assertEqual(understanding.status_code, 400)
-        self.assertIn("画面理解", understanding.json()["detail"])
+        paths = self.client.get("/api/openapi.json").json()["paths"]
+        self.assertFalse(any(path.endswith("/understanding") for path in paths))
 
 
 class StandaloneStaticTests(unittest.TestCase):
@@ -479,7 +476,7 @@ class StandaloneStaticTests(unittest.TestCase):
             (web / "assets" / "app.js").write_text("console.log('standalone')", encoding="utf-8")
             (web / "robots.txt").write_text("User-agent: *", encoding="utf-8")
             app = create_app(data_dir=root / "data", web_dir=web, run_transcription_async=False)
-            client = TestClient(app)
+            client = TestClient(app, base_url='http://127.0.0.1')
             try:
                 root_page = client.get("/")
                 self.assertEqual(root_page.status_code, 200)

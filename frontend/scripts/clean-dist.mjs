@@ -1,22 +1,17 @@
-// 构建前清空 dist。不能用 Node 的 fs.rmSync：本机环境（Node v24 + 安全软件过滤驱动）
-// 下 rmSync 会静默失败——返回成功但文件仍在，导致 Vite emptyOutDir 形同虚设、
-// dist/assets 里历史构建持续堆积。Windows 走 cmd rd（已验证可用），其它平台走 rm -rf。
-import { execSync } from "node:child_process"
-import { existsSync } from "node:fs"
-import { dirname, join } from "node:path"
-import { fileURLToPath } from "node:url"
+// Clean only this application's build output; verify the target before deletion.
+import { execFileSync } from 'node:child_process'
+import { existsSync, rmSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const distDir = join(dirname(fileURLToPath(import.meta.url)), "..", "dist")
-if (!existsSync(distDir)) process.exit(0)
-
-if (process.platform === "win32") {
-  execSync(`rd /s /q "${distDir}"`, { stdio: "ignore" })
-} else {
-  execSync(`rm -rf "${distDir}"`, { stdio: "ignore" })
+const frontend = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const output = resolve(frontend, 'drama-dist')
+if (dirname(output) !== frontend) throw new Error('Build output is outside frontend')
+if (existsSync(output)) {
+  if (process.platform === 'win32') {
+    execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      'Remove-Item -LiteralPath $env:ZLY_DRAMA_CLEAN_OUTPUT -Recurse -Force -ErrorAction Stop'],
+    { env: { ...process.env, ZLY_DRAMA_CLEAN_OUTPUT: output }, windowsHide: true, stdio: 'inherit' })
+  } else rmSync(output, { recursive: true, force: true })
 }
-
-if (existsSync(distDir)) {
-  console.error(`[clean-dist] 清理失败，目录仍存在：${distDir}`)
-  process.exit(1)
-}
-console.log(`[clean-dist] 已清理 ${distDir}`)
+if (existsSync(output)) throw new Error(`Build output could not be removed: ${output}`)

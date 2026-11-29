@@ -16,7 +16,7 @@ use zly_smart_edit_lib::daemon::{self, DaemonInfo};
     disable_help_subcommand = true
 )]
 struct Cli {
-    /// 本机数据目录；默认与桌面端一致（%LOCALAPPDATA%\com.zly.smartedit）
+    /// 本机数据目录；默认与桌面端一致（Windows `%LOCALAPPDATA%`、macOS `~/Library/Application Support`，应用目录 `com.zly.dramamanager`）
     #[arg(long, global = true, value_name = "DIR")]
     data_dir: Option<PathBuf>,
     /// 输出 JSON，适合脚本和智能体
@@ -1167,16 +1167,29 @@ fn run_settings(json: bool, auto_start: bool, data_dir: &Path, action: SettingsA
 }
 
 fn engine(data_dir: &Path, auto_start: bool) -> Result<DaemonInfo> {
+    if let Some(info) = daemon::development_from_env(data_dir)? {
+        return Ok(info);
+    }
     if let Some(info) = daemon::read_info(data_dir) {
-        if let Some(health) = daemon::health_on(info.port) {
-            if health.get("version").and_then(Value::as_str) == Some(daemon::APP_VERSION) {
-                return Ok(info);
+        if let Some(supervisor) = info.development_supervisor_pid {
+            if daemon::health_on(info.port).is_some() {
+                return Ok(daemon::connect_development(data_dir, info.port, Some(supervisor))?);
             }
+            daemon::clear_stale_development(data_dir, &info)?;
             if !auto_start {
-                return Err("本机引擎版本不匹配，请先停止后重试".into());
+                return Err("开发版引擎已停止；去掉 --no-start 可自动启动".into());
             }
-        } else if !auto_start {
-            return Err("本机引擎未运行；去掉 --no-start 可自动启动".into());
+        } else {
+            if let Some(health) = daemon::health_on(info.port) {
+                if health.get("version").and_then(Value::as_str) == Some(daemon::APP_VERSION) {
+                    return Ok(info);
+                }
+                if !auto_start {
+                    return Err("本机引擎版本不匹配，请先停止后重试".into());
+                }
+            } else if !auto_start {
+                return Err("本机引擎未运行；去掉 --no-start 可自动启动".into());
+            }
         }
     } else if !auto_start {
         return Err("本机引擎未运行；去掉 --no-start 可自动启动".into());

@@ -30,13 +30,16 @@ fn create_main_window(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>
         Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
         _ => app.path().app_local_data_dir()?,
     };
-    let config = app
+    let mut config = app
         .config()
         .app
         .windows
         .first()
         .cloned()
         .ok_or("缺少主窗口配置")?;
+    if cfg!(debug_assertions) && app.config().build.dev_url.is_some() {
+        config.title.push_str("（开发版）");
+    }
     let profile = daemon::WebviewProfile::acquire(&base).map_err(std::io::Error::other)?;
     let data_directory = profile.path.clone();
     app.manage(profile);
@@ -151,7 +154,17 @@ fn reveal_path(path: String) -> Result<(), String> {
             .map_err(|error| format!("无法打开文件夹：{error}"))?;
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        // Finder reveal, equivalent to Explorer's /select.
+        Command::new("open")
+            .arg("-R")
+            .arg(&target)
+            .spawn()
+            .map_err(|error| format!("无法打开文件夹：{error}"))?;
+        Ok(())
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let folder = target.parent().map(PathBuf::from).unwrap_or(target);
         open::that(folder).map_err(|error| format!("无法打开文件夹：{error}"))
@@ -186,8 +199,12 @@ pub fn run() {
                     .show();
                 return Err(error);
             }
-            let handle = app.handle().clone();
-            std::thread::spawn(move || launch_backend(handle));
+            // Development loads Vite directly. Its source backend is supervised by dev.mjs;
+            // starting the packaged daemon here would navigate back to stale bundled assets.
+            if !(cfg!(debug_assertions) && app.config().build.dev_url.is_some()) {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || launch_backend(handle));
+            }
             Ok(())
         })
         .run(tauri::generate_context!())

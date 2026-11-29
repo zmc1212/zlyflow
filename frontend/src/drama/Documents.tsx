@@ -5,6 +5,7 @@ import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { loadText, errorText, type FileRef } from './api'
 import { isDesktopRuntime, openPath } from '../standalone/desktop'
+import JsonDocument from './JsonDocument'
 
 export function DocumentContent({ file, unit }: { file: FileRef | null; unit?: string }) {
   const [data, setData] = useState<{ content: string; format: string } | null>(null)
@@ -25,8 +26,8 @@ export function DocumentContent({ file, unit }: { file: FileRef | null; unit?: s
     if (start >= 0 && end > start) content = content.slice(start + `<!-- animation_prompt:start ${unit} -->`.length, end).trim()
   }
   return <div className="dm-document-content">
-    <div className="dm-file-meta"><span title={file.path}>{file.path}</span>{isDesktopRuntime() && <Button size="small" icon={<ExternalLink size={13} />} onClick={() => void openPath(file.absolutePath)}>本机打开</Button>}</div>
-    {data.format === 'md' ? <article className="dm-markdown"><ReactMarkdown remarkPlugins={[remarkGfm]} components={{ img: ({ alt }) => <span className="dm-muted">[参考图片：{alt || '请在图片页查看'}]</span>, a: ({ children }) => <span>{children}</span> }}>{content}</ReactMarkdown></article> : <pre className="dm-source">{content}</pre>}
+    <div className="dm-file-meta"><span title={file.path}>{file.name}{file.version ? ` · ${file.version}` : ''}</span>{isDesktopRuntime() && <Button size="small" icon={<ExternalLink size={13} />} onClick={() => void openPath(file.absolutePath)}>本机打开</Button>}</div>
+    {data.format === 'md' ? <article className="dm-markdown"><ReactMarkdown remarkPlugins={[remarkGfm]} components={{ img: ({ alt }) => <span className="dm-muted">[参考图片：{alt || '请在图片页查看'}]</span>, a: ({ children }) => <span>{children}</span> }}>{content}</ReactMarkdown></article> : data.format === 'json' ? <JsonDocument key={file.id} content={content} /> : <pre className="dm-source">{content}</pre>}
   </div>
 }
 

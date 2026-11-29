@@ -1,4 +1,4 @@
-﻿# 构建「ZLY 智能剪辑」Windows 安装包。
+﻿# 构建「ZLY 漫剧管理」Windows 安装包。
 # 依赖：Node 20.x、pnpm、Python 3.10（建议 3.10.9）、Rust MSVC、WebView2。
 [CmdletBinding()]
 param(

@@ -4,15 +4,13 @@ import tempfile
 from pathlib import Path
 from typing import Callable
 
-from fastapi import Depends, File, HTTPException, Path as ApiPath, UploadFile
+from fastapi import Depends, HTTPException, Path as ApiPath
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from ...local_media import LocalMediaError, path_for_token
-from ..services.qiniu_service import QiniuService
 from ..services.smart_edit_document import validate_document
-from ..services.smart_edit_render import probe
 from ..services import smart_edit_service as service
 
 
@@ -33,8 +31,6 @@ class ReorderEditRequest(BaseModel):
     asset_ids: list[str] = Field(min_length=1, max_length=200, description="按目标顺序排列的视频素材 ID。")
 
 
-class UnderstandingRequest(BaseModel):
-    force: bool = Field(default=False, description="是否忽略已有成功结果并重新抽取关键帧理解；进行中的任务不会重复启动。")
 
 
 class TranscriptionRequest(BaseModel):
@@ -80,16 +76,6 @@ def register_smart_edit_routes(app, *, current_user: Callable, mutating_user: Ca
         except ValueError as error:
             raise HTTPException(400, str(error)) from error
 
-    def understanding_call(method, *args, **kwargs):
-        from ...director_assistant.repository import AssistantConflict, AssistantNotFound
-        try:
-            return getattr(app.state.director_assistant.understanding, method)(*args, **kwargs)
-        except AssistantNotFound as error:
-            raise HTTPException(404, str(error)) from error
-        except AssistantConflict as error:
-            raise HTTPException(409, str(error)) from error
-        except ValueError as error:
-            raise HTTPException(400, str(error)) from error
 
     def transcription_call(method, *args, **kwargs):
         from ...director_assistant.repository import AssistantConflict, AssistantNotFound
@@ -102,13 +88,7 @@ def register_smart_edit_routes(app, *, current_user: Callable, mutating_user: Ca
         except ValueError as error:
             raise HTTPException(400, str(error)) from error
 
-    @app.get(prefix + "/{sequence_id}/understanding", tags=["智能剪辑"], summary="读取当前账号的视频画面理解结果")
-    def read_understanding(project_id: str, sequence_id: str, user: dict = Depends(current_user)):
-        return understanding_call("read", str(user["id"]), project_id, sequence_id)
 
-    @app.post(prefix + "/{sequence_id}/understanding", tags=["智能剪辑"], summary="抽取镜头关键帧并启动视频画面理解")
-    def start_understanding(project_id: str, sequence_id: str, body: UnderstandingRequest, user: dict = Depends(mutating_user)):
-        return understanding_call("start", str(user["id"]), project_id, sequence_id, force=body.force)
 
     @app.get(prefix + "/{sequence_id}/transcript", tags=["智能剪辑"], summary="读取当前账号的音轨转写结果")
     def read_transcript(project_id: str, sequence_id: str, user: dict = Depends(current_user)):
@@ -160,32 +140,6 @@ def register_smart_edit_routes(app, *, current_user: Callable, mutating_user: Ca
         call(service.project_or_error, project_id)
         return call(service.import_local_media, body.path, body.recursive, user)
 
-    @app.post(prefix + "/{sequence_id}/upload", tags=["智能剪辑"], summary="导入媒体并探测实际时长")
-    def upload(project_id: str, sequence_id: str, file: UploadFile = File(...), user: dict = Depends(mutating_user)):
-        call(service.project_or_error, project_id)
-        extension = Path(file.filename or "").suffix.lower()
-        kinds = {".mp4": "video", ".mov": "video", ".webm": "video", ".mkv": "video", ".png": "image", ".jpg": "image", ".jpeg": "image", ".webp": "image", ".mp3": "audio", ".wav": "audio", ".m4a": "audio", ".ogg": "audio", ".flac": "audio"}
-        if extension not in kinds:
-            raise HTTPException(400, "支持 MP4/MOV/WebM、PNG/JPG/WebP 和 MP3/WAV/M4A/OGG/FLAC")
-        if not QiniuService.get_config().available:
-            raise HTTPException(400, "请先在管理设置中启用七牛云媒体存储")
-        with tempfile.TemporaryDirectory(prefix="zly-edit-import-") as directory:
-            path = Path(directory) / ("upload" + extension)
-            total = 0
-            with path.open("wb") as output:
-                while chunk := file.file.read(1024 * 1024):
-                    total += len(chunk)
-                    if total > service.MAX_FILE_BYTES:
-                        raise HTTPException(413, "单个素材不能超过 512 MB")
-                    output.write(chunk)
-            info = call(probe, path)
-            kind = kinds[extension]
-            if kind in {"video", "image"} and not info["has_video"] or kind == "audio" and not info["has_audio"]:
-                raise HTTPException(400, "素材实际类型与扩展名不符，请重新选择文件")
-            if kind == "image":
-                info["duration"] = 5
-            _, url = QiniuService.store_bytes("smart-edit", file.filename or path.name, path.read_bytes())
-        return {"id": "import-" + service.uuid.uuid4().hex[:20], "name": file.filename or "导入素材", "kind": kind, "url": url, "thumbnail": url if kind == "image" else None, **info}
 
     @app.post(prefix + "/exports/mp4", status_code=202, tags=["智能剪辑"], summary="按当前时间线导出真实 MP4，可指定本机输出目录")
     def export_video(project_id: str, body: ExportEditRequest, user: dict = Depends(mutating_user)):

@@ -4,17 +4,14 @@ import os
 import sys
 from pathlib import Path
 
-APP_DIR_NAME = "ZLY Smart Edit"
+from ..platform_paths import APP_DIR_NAME, default_data_dir as _platform_data_dir, ensure_gui_path
 ENV_DATA_DIR = "ZLY_SMART_EDIT_DATA_DIR"
 ENV_WEB_DIR = "ZLY_SMART_EDIT_WEB_DIR"
-DEFAULT_PORT = 7866
+DEFAULT_PORT = 7868
 
 
 def default_data_dir() -> Path:
-    base = os.getenv("LOCALAPPDATA")
-    if base:
-        return Path(base) / APP_DIR_NAME / "data"
-    return Path.home() / ".zly-smart-edit" / "data"
+    return _platform_data_dir()
 
 
 def default_export_dir() -> Path:
@@ -36,8 +33,8 @@ def configure_environment(data_dir: Path | str | None = None, ffmpeg_dir: Path |
     resolved.mkdir(parents=True, exist_ok=True)
     os.environ[ENV_DATA_DIR] = str(resolved)
     os.environ["ZLY_AI_VIDEO_STUDIO_DATA_DIR"] = str(resolved)
-    os.environ["ZLY_AI_VIDEO_STUDIO_DB_BACKEND"] = "sqlite"
-    os.environ.setdefault("APP_ENV", "standalone")
+    # A GUI-launched macOS app needs Homebrew/user bins before which() runs.
+    ensure_gui_path()
     if ffmpeg_dir:
         prepend_path(Path(ffmpeg_dir).expanduser().resolve())
     return resolved
@@ -57,7 +54,7 @@ def resolve_web_dir(explicit: Path | str | None = None) -> Path | None:
         candidates.append(Path(explicit))
     if os.environ.get(ENV_WEB_DIR):
         candidates.append(Path(os.environ[ENV_WEB_DIR]))
-    candidates.extend((root / "web", root / "frontend" / "standalone-dist"))
+    candidates.extend((root / "web", root / "frontend" / "drama-dist"))
     for candidate in candidates:
         if (candidate / "index.html").is_file():
             return candidate.resolve()

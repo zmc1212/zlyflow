@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for the standalone smart-edit backend sidecar."""
+"""PyInstaller spec for the local drama manager backend sidecar."""
 import sys
 from pathlib import Path
 
@@ -17,7 +17,7 @@ extra_binaries = [
 ]
 
 if not (WEB_DIR / "index.html").is_file():
-    raise SystemExit(f"缺少独立前端构建产物：{WEB_DIR / 'index.html'}，请先运行 build:standalone")
+    raise SystemExit(f"缺少漫剧管理前端构建产物：{WEB_DIR / 'index.html'}，请先运行 build:drama")
 
 hiddenimports = [
     "app.standalone.api",

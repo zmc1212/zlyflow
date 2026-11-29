@@ -26,7 +26,6 @@ from ..llm_provider import (
 from ..local_media import ensure_export_allowed, is_local_url, path_for_url
 from ..media_studio.db import now_str
 from ..media_studio.services import smart_edit_service
-from ..media_studio.services.qiniu_service import QiniuService
 from ..media_studio.services.smart_edit_document import (
     empty_document,
     media_url,
@@ -49,13 +48,6 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS ai_projects (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS ai_project_episodes (
-    id TEXT PRIMARY KEY,
-    project_id TEXT NOT NULL,
-    name TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -153,17 +145,6 @@ class Preferences:
         return self.asr_model()
 
 
-class _DisabledUnderstanding:
-    def read(self, *args: Any, **kwargs: Any) -> dict:
-        raise ValueError("独立剪辑版不提供视频画面理解")
-
-    start = read
-
-    def summary(self, *args: Any, **kwargs: Any) -> dict:
-        return {"status": "disabled"}
-
-    def evidence(self, *args: Any, **kwargs: Any) -> tuple[dict, dict]:
-        return {}, {"status": "disabled", "used_count": 0, "segment_count": 0}
 
 
 class StandaloneEngine:
@@ -196,10 +177,8 @@ class StandaloneEngine:
             downloader=self.download_asset,
             run_async=run_transcription_async,
         )
-        self.understanding = _DisabledUnderstanding()
         self.editing = EditingActions(
             self.repository,
-            understanding=None,
             transcription=self.transcription,
         )
         self._original_create_export = smart_edit_service.create_export
@@ -357,20 +336,17 @@ class StandaloneEngine:
             name: getattr(smart_edit_service, name)
             for name in ("query_one", "execute_sql", "project_or_error", "project_sources", "download_asset", "create_export")
         }
-        self._qiniu_get_config = QiniuService.__dict__["get_config"]
         smart_edit_service.query_one = self.query_one
         smart_edit_service.execute_sql = self.execute_sql
         smart_edit_service.project_or_error = self.project_or_error
         smart_edit_service.project_sources = self.project_sources
         smart_edit_service.download_asset = self.download_asset
         smart_edit_service.create_export = self.create_export
-        QiniuService.get_config = classmethod(lambda cls: SimpleNamespace(available=False, enabled=False))
 
     def close(self) -> None:
         """Restore module-level adapters; used by tests and multi-app tooling."""
         for name, value in self._patched.items():
             setattr(smart_edit_service, name, value)
-        QiniuService.get_config = self._qiniu_get_config
         config_module.settings = self._previous_settings
         if self._previous_asr_model_env is None:
             os.environ.pop(ASR_MODEL_ENV, None)
@@ -506,7 +482,6 @@ class StandaloneEngine:
             ).fetchall()]
             connection.execute("DELETE FROM ai_smart_edit_documents WHERE project_id=?", (project_id,))
             connection.execute("DELETE FROM ai_project_jobs WHERE project_id=?", (project_id,))
-            connection.execute("DELETE FROM ai_assistant_project_locks WHERE project_id=?", (project_id,))
             if documents:
                 placeholders = ",".join("?" for _ in documents)
                 connection.execute(

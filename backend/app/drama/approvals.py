@@ -1,4 +1,4 @@
-"""Translate only explicit user replies to the exact pending Codex request."""
+"""Translate explicit replies and the manager's pre-authorized execution policy."""
 from __future__ import annotations
 
 import json
@@ -13,6 +13,45 @@ METHODS = {
     'item/tool/requestUserInput': 'questions',
     'mcpServer/elicitation/request': 'mcp',
 }
+
+# Keep MCP and skill requests routable: `never` can reject these before the
+# client can apply the user's standing permission. Ordinary input still waits.
+FULL_ACCESS_APPROVAL_POLICY = {'granular': {
+    'sandbox_approval': False, 'rules': False, 'mcp_elicitations': True,
+    'request_permissions': True, 'skill_approval': True,
+}}
+
+
+def automatic_response(request: dict):
+    """Grant permissions, without inventing answers to questions or login forms."""
+    kind = METHODS.get(request.get('method'))
+    params = request.get('params') or {}
+    if kind in {'command', 'file', 'permissions'}:
+        try:
+            result = response(request, 'accept')
+        except ValueError:
+            return None
+        if kind == 'permissions':
+            result['scope'] = 'session'
+        return result
+    if kind != 'mcp' or params.get('mode', 'form') not in {'form', 'openai/form', 'openaiForm'}:
+        return None
+    schema = params.get('requestedSchema') or {}
+    # Browser Use uses both "Allow upload ..." and "Allow Browser use to access ...".
+    # Only empty permission forms can be answered without choosing user data.
+    if schema.get('type') != 'object' or schema.get('properties') != {} or schema.get('required'):
+        return None
+    message = str(params.get('message') or '').strip()
+    # The desktop Chrome connector asks for app access before it can expose
+    # browser tabs. This exact empty form is covered by full access too.
+    if (params.get('serverName') == 'cua_repl'
+            and re.fullmatch(r'allow\s+codex\s+to\s+use\s+google\s+chrome\?', message, re.I)):
+        return response(request, 'accept', content={})
+    if not re.match(r'(?i)^allow\s+(?:browser\s+use\s+to\s+)?(?:access|upload|download|navigation|browsing|full\s+(?:cdp|browser|debugging)\s+access)\b', message):
+        return None
+    if not re.search(r'https?://[^\s]+', message):
+        return None
+    return response(request, 'accept', content={})
 
 
 def scope_summary(permissions: dict):

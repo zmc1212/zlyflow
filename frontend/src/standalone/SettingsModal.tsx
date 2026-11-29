@@ -22,15 +22,13 @@ import {
   type EnvironmentInfo,
   type LlmSettings
 } from "./api"
+import { errorText } from "../drama/api"
 
 type Props = {
   open: boolean
   onClose: () => void
   onChanged?: () => void
 }
-
-const errorText = (error: unknown) =>
-  error instanceof Error ? error.message : "操作失败，请重试"
 
 export default function SettingsModal({ open, onClose, onChanged }: Props) {
   const [loading, setLoading] = useState(false)

@@ -1,6 +1,123 @@
-﻿# ZLY AI Video Studio 架构快照
+# ZLY 本地漫剧管理器架构快照
 
-更新时间：2026-09-19
+更新时间：2026-11-29
+
+## 当前基线
+
+本仓库是独立的本地漫剧管理器（Windows 与 macOS 桌面壳）。仅提供剧目资料库、文档与媒体预览、分镜选片、单镜返修、多 Agent 工作流任务及内置剪辑；生成与发布由本机已有技能和工具完成。
+
+| 层级 | 入口与职责 |
+| --- | --- |
+| 桌面壳 | `desktop-drama-manager/src-tauri`：Tauri 窗口、原生路径选择、sidecar 生命周期与 `zly-edit` CLI；Windows 出 NSIS，macOS 出 `.app`/`.dmg` |
+| 开发启动 | 根目录开发 bat / `.command` → `desktop-drama-manager/dev.mjs`：源码 Python、Vite、Tauri 统一启停与端口回退 |
+| 前端管理器 | `frontend/drama.html` → `src/drama/main.tsx` / `App.tsx`：资料库、分镜、AI 任务与设置 |
+| 前端剪辑 | `frontend/src/standalone`、`standalone/smart-edit`：工程列表、时间线、预览、属性、字幕与导出 |
+| API 入口 | `backend/drama_main.py`：启动参数、数据目录、日志与 FastAPI |
+| 漫剧业务 | `backend/app/drama`：目录解析、版本/take、选片 revision/哈希、单镜返修、Codex App Server 与 ACP Agent。路由按域拆在 `routes_{library,tasks,publish,settings}.py`（`api.py` 只保留壳与中间件），共享助手在 `library_shared.py`，删除/清理在 `deletion.py`，任务提示词在 `runner_prompts.py`，抖音管理器发布链路在 `browser_channel/` 包（connection/copywriting/upload_driver/cover/verification/flows） |
+| 剪辑业务 | `backend/app/standalone`、`director_assistant` 中的 editing/repository/transcription、`media_studio` 中的 smart-edit：本地时间线、转写、导出 |
+| 本地基础设施 | `config.py`、`db.py`、`storage.py`、`credentials.py`、`local_media.py`：SQLite、Fernet、签名媒体地址与路径权限 |
+
+开发端口默认前端 `127.0.0.1:5178`、后端 `127.0.0.1:7868`，占用时启动器自动选择空闲端口并同步代理/Tauri 地址。正式包使用随机回环端口。前端构建输出 `frontend/drama-dist`，由 PyInstaller 放入 sidecar 的 `web/`；桌面壳的 `ui/` 只承载加载页。
+
+应用数据在 Windows 位于 `%LOCALAPPDATA%/com.zly.dramamanager`，在 macOS 位于 `~/Library/Application Support/com.zly.dramamanager`（Linux 使用 `$XDG_DATA_HOME`），由 `backend/app/platform_paths.py` 统一解析，桌面壳 `daemon.rs` 与 `zly-edit` CLI 使用同一规则；SQLite 文件继续使用 `smart-edit.db`。剧目文件保留在用户所选原目录，扫描只读，选片写入集数内的 `06_后期工程/选片/`。默认导出位于用户视频目录的「ZLY 漫剧管理」。测试使用独立临时 data-dir。
+
+## 本地协议与保护边界
+
+- `/api/drama`：工作区连接、剧目/分集/文档/分镜、选片、剪辑导入、AI 设置与任务。目录越界、revision 冲突和媒体哈希校验保留。
+- `/api/standalone`：本机剪辑工程、环境/转写设置、文字预检等；`/api/projects/{id}/smart-edit`：时间线、素材引用、转写、字幕动作和导出。保留原 CLI/技能兼容协议。
+- `/api/local-media/{token}`：签名本机素材预览，支持 Range 读取；只读，不接受普通未签名文件路径。
+- `/api/health` 中 `app` 的「ZLY 智能剪辑」值是既有工作流兼容标识，`product` 标识漫剧管理器；`pid` / `parent_pid` 确认源码子进程归属，`active_work` 汇总 AI 工作线程/连接、转写和导出活动，供监督器延后重载。
+- Codex 任务默认 thread/resume，保留执行权限快照与审批请求；发布阶段原会话持续占用且原回合已完成时，可按下述“发布连接恢复”协议从历史恢复一次连接。AI 结束回合不等于生成或发布成功，仍核对实际工作流/平台回执。单镜返修不自动替换选片。
+- 当前源码不提供旧工作台、导演台、账号后台、ComfyUI、GRS、七牛云、MySQL、TTS 旁路或服务器部署入口。保留的 `director_assistant` / `media_studio` 名称仅是本地剪辑模块路径，避免破坏既有调用。
+
+## 2026-11-29：全量性能与并发优化、按域拆分巨型模块
+
+- 原因：大库与长任务下的实测瓶颈——任务事件每次轮询整读 `events.jsonl`、全局 `JSON_LOCK` 串行所有 JSON IO、5 处独立 `setInterval` 叠加轮询且隐藏窗口照跑、1.79MB 单 chunk 打包（剪辑器静态并入主包）、codex 子进程卡死时可持 `runner.lock` 永久阻塞全部任务端点、AI 设置无并发保护，以及巨型模块（`browser_channel.py` 2522 行、`api.py` 612 行闭包、`library.py` 1147 行、`SmartEditPane.tsx` 1240 行）难以维护。
+- 后端性能：`read_json`/`atomic_json` 改 per-path 锁（`library_shared.py:path_lock`；跨文件读改写临界区仍走共享 `JSON_LOCK`，锁序恒为 JSON_LOCK→path_lock，无死锁）；`runner.events` 按字节 offset 增量读事件日志（文件截断自动重置、超 8MB 预算丢弃最旧行并保持 `after` 游标对齐）；SQLite 连接启用 WAL。`digest()` 有意不加 (mtime, size) 缓存——审看流依赖「同样 stat 下的内容篡改也可检出」的防篡改语义（`test_drama_final_review` 锁定该行为），缓存会弱化素材哈希校验，故保留每次全量哈希；同理任务列表不做 mtime 缓存（Windows mtime 粒度存在同刻度竞态，task.json 都是小文件）。
+- 后端健壮性：`codex_client.py` 的 `JsonRpcClient.send` 管道写改为带超时的独立写线程（默认 10 秒，超时标记断连并抛 RuntimeError），`wait()` 支持可选超时（默认不设，不打断长任务）；`runner` 三处管道写入（`reply_request`、`_on_request` 完全访问自动授权）移出 `runner.lock`，先持锁校验/登记、锁外写管道、再持锁落状态（任务已结束时跳过状态覆写）；`PUT /ai/settings` 与 `PUT /ai/cover-image` 新增可选 `expectedRevision`（`GET /ai/settings` 返回 `revision`，来源为配置文件 (mtime,size)），不匹配返回 409，旧客户端不带该字段行为不变；新增 `backend/app/api_errors.py` 统一 drama 与 standalone 的异常映射（`FileExistsError`→409、`ValueError/OSError`→400，新增 `KeyError/TypeError`→400 语义化，不再裸 500）；本机 Origin/Host 白名单移除测试残留 `testserver`（测试的 `TestClient` 统一 `base_url='http://127.0.0.1'`）。
+- 模块拆分（零行为变化）：`api.py` 612 行 → 57 行壳 + `routes_{library,tasks,publish,settings}.py` 四域（71 条路由与请求模型逐字迁移，路由清单脚本比对前后一致）；`library.py` 拆出 `library_shared.py`（模块级助手与常量，`from .library import X` 的既有导入靠 re-export 保持可用）与 `deletion.py`（删除/清理 `LibraryDeletion` mixin）；`runner.py` 的任务提示词外置 `runner_prompts.py`（模板文本逐字一致，runner 保留同名薄包装供 scheduling 等 mixin 调用）；`browser_channel.py` 2522 行 → `browser_channel/` 包（`common/connection/copywriting/upload_driver/cover/verification/flows` 七个子模块按调用图分层无循环；`__init__` 用共享包命名空间重建函数克隆，保证测试 `patch.object(browser_channel, 'X')` 语义与拆分前一致，106 函数 + 4 类 + 24 常量经 AST 逐字节迁移）。前端同步拆分：App.tsx 抽出 `Topbar.tsx`（顶栏与面包屑）与 `ProjectGrid.tsx`（项目网格）；`SmartEditPane.tsx` 1240 行 → 832 行，素材/AI 字幕/导出/项目设置四面板独立成 `MediaPanel.tsx`/`AiSubtitlePanel.tsx`/`ExportPanel.tsx`/`SettingsPanel.tsx`；新增 `@testing-library/react 16.3.3`、`@testing-library/user-event 14.6.13`、`jsdom 31.0.1`（锁定版本）与 9 个 jsdom 交互用例（面包屑复制、方向键切集含边界与聚焦豁免、批量排期入口），现有静态渲染测试零改动。
+- 前端性能：`EditorPage`/`ProjectListPage` 改 `React.lazy`（Suspense 兜底），`vite.drama.config.ts` 加 `manualChunks`（antd 系/vendor）——主 chunk 1787KB → 214KB（gzip 约 68KB），剪辑器 56KB 按需加载且其 CSS 不再进首屏；5 处 `setInterval` 换 `src/visibleInterval.ts`（页面隐藏暂停、恢复可见立即拉一次）；任务轮询在 `updatedAt` 未变化时不再触发全树重渲染；新增 `requestCache.ts`（30 秒 TTL、在途请求共享、出错不缓存）缓存 `/ai/settings` 与 `/projects/{id}/publish-options`，设置类 PUT 成功与成片增删后失效；`useAsyncAction.ts` 收敛布尔 busy 样板；`LazyVideo.tsx` 缩略图进入视口才挂载 `<video>`；Automation 事件列表保留最近 500 条；`EpisodeList` 勾选改 Set 判断；`--studio-accent` 主题变量补齐、媒体区硬编码色改 `--studio-*`。
+- 同日界面增强：项目库面包屑末尾新增一键复制「剧名/集数」（复用 `CopyTextButton`）；剧目内按 ←/→ 方向键切换上/下一集（`EpisodeList.neighborEpisode` 纯函数 + App 全局监听，输入框/播放器/页签/弹层聚焦时不劫持），侧栏当前集自动滚入视野。
+- 文件：`backend/app/{api_errors.py,db.py,drama/{api.py,routes_library.py,routes_tasks.py,routes_publish.py,routes_settings.py,library.py,library_shared.py,deletion.py,runner.py,runner_prompts.py,codex_client.py,browser_channel/}}`、`backend/tests/{test_codex_client_timeouts.py,test_library_cache.py,test_approvals_validation.py,test_library_pure_functions.py}`、`frontend/src/{visibleInterval.ts,index.css,drama/{App.tsx,Topbar.tsx,ProjectGrid.tsx,EpisodeList.tsx,Automation.tsx,Finals.tsx,Shots.tsx,ApprovalRequests.tsx,DownloadVideosModal.tsx,PhotoPost.tsx,api.ts,LazyVideo.tsx,requestCache.ts,useAsyncAction.ts,drama.css,vite.drama.config.ts}}`、`frontend/src/standalone/{EditorPage.tsx,ProjectListPage.tsx,SettingsModal.tsx,smart-edit/{SmartEditPane.tsx,MediaPanel.tsx,AiSubtitlePanel.tsx,ExportPanel.tsx,SettingsPanel.tsx,smart-edit.css}}`、交互测试 `frontend/src/drama/{Topbar.test.tsx,AppShell.test.tsx,EpisodeList.interactions.test.tsx}` 与 `frontend/package.json`（新测试依赖）。
+- 兼容：所有路由路径、方法与响应不变；`expectedRevision`/`revision` 为可选新增字段；`api.py`、`library.py`、`browser_channel` 的既有导入路径经 re-export 或命名空间克隆保持可用；SQLite WAL 为库文件属性，首次连接自动启用，无数据迁移；不修改用户技能、全局 Codex 配置与素材。
+- 验证：后端全量 `python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q`（新增 4 个测试文件：管道超时、事件增量读、approvals 边界 43 例、library 纯函数 27 例）；前端 `pnpm --dir frontend build`（vitest + TypeScript + vite 构建，含 @testing-library 交互用例）；构建产物主 chunk 约 214KB 达成 <800KB 目标；路由清单、browser_channel 符号集与提示词文本均有逐字比对脚本核验。
+- 回滚：各批次相互独立可单独还原（按上述文件清单逐模块回退后重建）；API 新增字段为可选，旧前端调用方式不受拆分影响；`browser_channel/` 包回滚时恢复原单文件即可；已产生的任务、发布记录、素材与回执不受影响，不借回滚清理用户数据。开发版安全重载生效，正式安装版需重新构建。
+
+## 2026-10-27：已有原片下载入口
+
+- 原因：原片缺失或已清理时只能查看来源，缺少将平台已有视频保存到本地的操作。每集顶部新增“下载片子到本地”，支持全部/指定原片版本；分镜检视器支持按当前 assetId 单条补下载，采用现有 Ant Design 弹窗和根级双主题。
+- API：新增 `POST /api/drama/projects/{project_id}/episodes/{episode}/download`，请求 `version=all|vNNN`（默认 all）和可选 `fileId`。单条由服务端重新核对本集素材及真实资产 ID；批量可按本集方案与平台结果只读发现。视频目录、提示词、来源记录均校验本集边界，沿用同集互斥、跨集并行、本机 Origin、完全访问及原 session 续跑协议。
+- 同日修复：前端 HMR 已更新、后台仍因发布排队延后安全重载时，旧后端对新下载路由返回 405。`/ai/settings` 新增只读 `downloadSupported=true`，前端缺少该标识时查询 `/api/health.active_work`，禁用提交并明确提示等待更新或重新打开开发版；每 5 秒复查，重载后自动启用。接口支持与 `shotReady` 程序/技能就绪分开判断，404/405 按 HTTP 状态归类，不再直接显示英文 Method Not Allowed。旧任务、排队与原 session 不因界面更新而停止。
+- 任务：新增 `target=download`、`download.scope/items` 来源快照，version 保留原片版本或 all，不创建返修版本；直接挂载既有 `workrally-shotlist-video`，只查询/下载已有成功结果。禁止新生成、场次修改、剪辑、封面、发布和历史清理；按原版本落盘并新增补下载记录，保留选片、旧文件与清理回执。模型返回 completed 后重新扫描，检查登记原片/资产、非空文件与 SHA-256 交付证据，缺项/哈希异常转 blocked，不以回合结束冒充下载完成。视频流/尺寸/时长及原始字节数由技能既有下载脚本核验。
+- 文件：`backend/app/drama/{api.py,runner.py}`、`frontend/src/drama/{App.tsx,Shots.tsx,DownloadVideosModal.tsx,Automation.tsx,api.ts,api.test.ts}`、`backend/tests/{test_drama_download.py,serve_drama_download_ui.py}`、任务展示测试及三份主文档。无数据库迁移，不改用户技能、全局 Codex 配置、原素材格式或已有 API。
+- 验证：`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q`、`pnpm --dir frontend build`。下载回归覆盖版本/单条范围、跨集拒绝、同集互斥、交付哈希、原会话 stdio 续跑与 API；UI 使用 `serve_drama_download_ui.py --port 17872` 和 API 17872/UI 5189 的 Vite 开发页、独立 `tmp/download-ui-*` 数据检查双主题及返回选片，不连接真实平台。
+- 更新回归：UI 夹具支持 `--defer-download`，起初模拟旧后端（无支持标识和下载路由，health 为忙碌），在本次夹具目录创建 `enable-download` 后模拟更新完成；验证保持弹窗时从等待变为可下载、失败时不提交任务。前端 API 测试覆盖旧/新/断线后端、程序未配置与 405 状态；不通过停止生产发布来测试更新。
+- 回滚：先停止本次下载并等待连接收尾，按上述文件还原本功能及重新构建；保留下载任务、原 session、生成记录、素材与数据库。旧代码忽略新增下载字段，不删除资料。正式安装版需另行构建安装包才包含本变更。
+
+## 2026-10-27：开发重载保护活动任务
+
+- 原因：开发监督器保存 Python 后立即重启，导致原会话已继续却再次显示“应用曾中断”。
+- 实现：`backend/dev_reloader.py` 排除测试文件；保留待重载事件，只有自身子进程 `/api/health` 明确返回 `active_work=false` 才重启。错误、超时或归属不明时继续等待；Windows Python 启动器的直接子进程通过 `parent_pid` 兼容。活动汇总沿用引擎与 runner，不从过期任务记录推断占用。
+- 文件：监督器、`backend/app/standalone/api.py`、`backend/tests/test_dev_reloader.py`、`test_drama_full_access.py`、开发说明与三份主文档。健康字段为兼容新增，不变更任务和数据库格式；监督器代码升级需关闭并重新打开开发版一次。
+- 验证：`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q`、`pnpm --dir frontend build`。真实临时 HTTP 子进程验证保存源码后忙碌期间 PID 不变，转为空闲后才重启；不调用真实生成或发布。
+- 回滚：恢复监督器与健康字段实现并重新打开开发版，保留全部任务、会话及剧目文件。
+
+## 2026-10-27：原会话写入占用与连接收尾
+
+- 原因：Codex 桌面端可能在回合中断后仍持有同一持久会话的写入连接，管理器再次 `thread/resume` 返回 `already has an active writer`；本地上一回合已完成但连接尚未关闭时也可能发生抢跑。
+- 行为：`codex_client.py` 将该 RPC 错误分类为 `CodexSessionBusyError`，runner 显示 `blocked` / “等待释放原会话”并保存 `sessionConflict`，不提交 `turn/start`、不 fork 或新建发布任务。旧版同类 failed 记录在加载时转为可恢复的 blocked。继续成功后清除占用标记，保留 sessionId；上次 result.json 仅在新回合被接收后才清空。
+- 生命周期：已结束回合先通过 `thread/unsubscribe` 解除本连接订阅再关闭自己的进程；不会对其他占用者解除订阅。连接字典清理使用 finally 保证执行，本地连接尚在运行或收尾时，新任务/续跑返回 409，避免旧连接覆盖新连接。
+- 恢复边界：不删除 Codex 写入锁，不停止整个 Codex 桌面端。已停止的会话可通过 Codex 客户端正常归档后恢复释放缓存连接；仍在执行的会话须先停止原执行。该行为保留所有会话/制作记录，不直接宣告发布成功。
+- 文件：`backend/app/drama/{codex_client.py,runner.py}`、完整访问/单镜返修测试与 JSON-RPC 夹具、三份主文档、管理端说明。
+- 验证：`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q`、`pnpm --dir frontend build`；回归覆盖占用时不提交新回合、结果保留、释放后原会话续跑、连接收尾禁止抢跑和旧记录恢复；在真实 Vite 桌面页面检查 warning 状态与恢复后的任务状态。
+- 兼容与回滚：不改 API 路径、原 sessionId、数据库或业务素材格式，沿用已有 blocked 展示。可还原本节所列代码，保留所有任务与制作数据；不要通过删除锁文件回滚。
+
+## 2026-10-27：仅保留本地漫剧管理器
+
+- 原因：当前项目专用于本地漫剧管理，旧视频工作台、导演台、媒体生成供应商与服务器部署代码没有入口使用，并把不必要的云服务依赖带入本地剪辑引擎。
+- 目录与文件：删除原 `desktop/`、`tools/`、`workflows/`、`sql/`、`mysql-init/`、Docker/服务器脚本、旧启动脚本及无关前后端模块/测试/文档。保留 `desktop-drama-manager/`、`frontend/src/drama/`、本地剪辑、主题与相应测试。剪辑前端由 `frontend/src/director2/smart-edit/` 迁入 `frontend/src/standalone/smart-edit/`。
+- 后端解耦：`config.py`、`db.py`、`storage.py` 只管理本地配置、SQLite 与转写设置；`credentials.py` 保留原 Fernet 加密格式。`llm_client.py` / `llm_provider.py` 保留模型目录、转写和所需鉴权。剪辑服务不再导入 ProjectDetailService、ProjectService 或 QiniuService，不连接远程数据库，也不读取旧工作台的 env/云存储文档。
+- 入口与构建：`drama_main.py` 内置原启动参数和日志配置，删除独立旧剪辑入口。开发监督器默认启动 `drama_main.py`、监听 `127.0.0.1:7868` 并监控 backend；前端默认 dev/build/preview 全部指向漫剧页，保留 `dev:drama` / `build:drama` 兼容别名。构建清理 `frontend/drama-dist` 后再写入产物；脚本直接调用 Node 入口，避免 Windows 中文目录的 CLI shim 编码问题。
+- 兼容性：保留 `com.zly.dramamanager`、用户数据目录、原 SQLite 表名/字段、Fernet 密钥、选片格式、任务协议与已有会话。新数据库只建本地业务需要的表；打开已有数据库不删除历史表或已有记录。保留 `/api/drama`、`/api/standalone`、剪辑 API 和 `zly-edit` 协议；移除原本禁用的画面理解路由与不可用的七牛上传路由。未改动外部技能或用户原片目录。
+- 验证命令：`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q`；`pnpm --dir frontend build`；`npm --prefix desktop-drama-manager run dev -- --help`。桌面页面在 Vite 开发服务器验证双主题、剧目/分集、选片与剪辑，不触发真实生成或发布。新增回归覆盖已有设置/密钥/工程保留、旧表保留、新库表范围和转写请求协议。
+- 回滚方式：先关闭本次源码开发进程，按文件从清理前版本或系统临时目录 `zly-drama-cleanup-20261027-173432` 恢复所需源码与配置；该备份包含清理前未提交改动，`unused-files/` 保存移出的残留资源。不要整体重置用户工作区或删除应用数据。重新安装依赖并构建前端/桌面包即可恢复；现有数据库无需迁移。已有正式安装包仍运行其打包快照。
+
+## 漫剧管理相关版本记录
+
+以下记录说明清理前已实现的管理器功能；目录迁移以本页当前基线为准。
+
+## 2026-10-27：漫剧管理源码桌面开发入口
+
+- 原因：原 `启动漫剧管理.bat` 只运行 release 程序，前后端是打包快照，源码更新需要重复完整打包。
+- 当前基线：新增根目录 `启动漫剧管理开发版.bat` 和 `desktop-drama-manager/dev.mjs`，统一启动源码 Python、Vite 与 `tauri dev`。`dev_reloader.py` 增加可选 `--entrypoint` / `--watch-dir`，默认工作台命令不变；管理端监听整个 backend 的 Python 变更并通过既有 Windows 安全监督器重启。前端 HMR，Rust 自动增量编译，不执行前端生产构建、PyInstaller 或 NSIS。
+- 端口与资源：优先使用回环 5178 / 7868；占用时自动选后续空闲端口，显式指定端口时冲突报错。`ZLY_DRAMA_UI_PORT` / `ZLY_DRAMA_API_PORT` 仅控制 Vite 开发端口和代理；Tauri 合并 `tauri.dev.conf.json` 的 devUrl 与禁用打包资源配置。debug + devUrl 模式不启动或导航到打包 daemon，正式构建保持原路径。默认沿用管理端数据，也可用 `--data-dir` / `ZLY_DRAMA_DATA_DIR` 隔离；开发与正式版不要同时操作同一数据目录。关闭窗口 / Ctrl+C 只清理本启动器创建的进程树。
+- 受影响文件：根目录开发 bat、`desktop-drama-manager/{dev.mjs,package.json,README.md}`、`src-tauri/{Cargo.toml,tauri.dev.conf.json,src/lib.rs}`、`backend/dev_reloader.py`、其既有测试、`frontend/vite.drama.config.ts` 与三份主文档。
+- 兼容：不改数据库、任务格式或生产端口，不依赖重新安装；首次开发需编译桌面壳。Python 保存后仅在任务空闲时重载，等待回复和发布排队同样延后，`backend/tests` 不触发重载。监督器自身升级需重新打开开发版。依赖不自动安装。日志和编译缓存使用已忽略的 `desktop-drama-manager/tmp/`。
+- 验证命令：`python -X utf8 -B -m unittest backend.tests.test_dev_reloader backend.tests.test_standalone_smart_edit -q`；在 backend 运行 `python -X utf8 -B -m unittest discover -s tests -p 'test_drama*.py' -q`；`pnpm --dir frontend build:drama`；通过开发 bat 打开真实桌面窗口，检查源码加载、端口占用回退、前后端更新及关闭清理。
+- 回滚：关闭开发窗口，还原上述启动与开发配置改动，继续使用原正式版入口；保留用户数据和编译缓存，无需迁移数据库。
+
+## 2026-10-27：漫剧管理 1.0.2 完全访问
+
+- 原因：用户明确要求自动发布期间不再反复确认文件、命令、网络和普通上传许可。权限只配置在本管理器启动的 Codex 任务内，不修改全局 Codex、网站策略或技能文件。
+- 同日修复：S01E07 v006 暴露浏览器访问许可实际使用 `Allow Browser use to access https://creator.douyin.com?`，原匹配漏掉 `Browser use to` 前缀。现在访问、上传、下载等许可兼容此前缀及大小写差异，仍要求空对象表单与网址，不代填任何输入。协议夹具覆盖连续 7 条操作许可及同会话续跑，真实 Codex 探针依次验证 Browser Use 访问与上传两条模拟许可。影响 `approvals.py`、完整访问测试与两套协议夹具、探针；无 API/配置迁移，验证和回滚沿用本节命令与完全访问开关。
+- 执行：`GET/PUT /api/drama/ai/settings` 增加 `fullAccess`，未配置时默认 true；旧客户端未提交该字段时保留已保存设置。开启时 `thread/start|resume.sandbox=danger-full-access`、`turn/start.sandboxPolicy={type:dangerFullAccess}`，文件和网络不再受工作区沙箱限制。granular 审批关闭沙箱/规则询问并保留 MCP、权限和技能请求路由，避免 `never` 把 MCP 许可直接拒绝；管理器按预授权回复命令、文件和请求的权限子集，并自动允许带网址的空表单浏览器访问/上传/下载许可。关闭时恢复既有 workspace-write/on-request。
+- 状态与交互：任务 `execution` 保存 fullAccess、实际 sandbox、approvalPolicy、networkAccess、writableRoots；全访问时 writableRoots 为空，表示无工作区限制。新任务保存权限快照，继续旧任务时采用当前 fullAccess 设置并保留 sessionId。普通问题、含字段表单、URL 登录和未知请求仍等待；敏感输入不采集，自动许可日志不冒充人工点击且不保存回复正文。正在运行的旧回合不会被设置变更隐式重启。
+- 界面：AI 设置新增默认开启的「完全访问」开关，任务页按实际执行快照回显权限。完整访问不改变 review/publish/shot_revision 的任务终点；生成/发布与清理仍以真实记录核验，续跑先检查既有结果，禁止重复提交。
+- 文件：`backend/app/drama/{api.py,runner.py,approvals.py}`、`frontend/src/drama/{Automation.tsx,api.ts}`、`backend/tests/test_drama_full_access.py`、协议/本机探针夹具、桌面 1.0.2 版本清单及三份主文档、管理端说明。
+- 验证命令：在 backend 运行 `python -X utf8 -B -m unittest discover -s tests -p 'test_drama*.py' -q`；根目录运行 `python -X utf8 -B -m unittest backend.tests.test_standalone_smart_edit -q`、`pnpm --dir frontend build:drama`、`python -X utf8 -B backend/tests/probe_codex_permissions.py --with-mcp`。探针只写临时 JSON 并通过本机 MCP 模拟截图中的上传许可，不访问抖音或上传文件；桌面浅/暗主题检查设置与任务回显，构建 NSIS。
+- 兼容与回滚：无需数据库、任务、素材或技能迁移；老任务和 sessionId 保留，缺少 fullAccess 的旧执行快照按逐项确认展示。在 AI 设置关闭完全访问并从原会话继续，可恢复原执行策略；回退 1.0.1 安装包也无需删除数据。
+
+## 2026-10-27：本地漫剧管理单镜头自然语言返修
+
+- 原因：分镜选片只能预览和采用已有 take，无法将针对某镜的自然语言意见绑定到真实返修任务。
+- API：新增 `POST /api/drama/projects/{project_id}/episodes/{episode}/shots/{file_id}/revise`，请求只需 `instruction`（去空白后 1–12000 字）。后端重新扫描本集，核对原片、镜号和目录归属；本地缺失时须有真实资产 ID。无效输入返回 400/422，已有 AI 任务进行中返回 409，沿用本机 Origin 限制。
+- 状态与执行：仍用独立 `ai-tasks/<id>/task.json` 与原 App Server 协议，新增 `target=shot_revision` 和 `shot` 来源快照（ID、镜号、源版本/take、路径、资产 ID、SHA-256、提示词、生成记录和可用状态）。输出版本按本集文档、媒体、工作流及历史任务的最高数值版本递增，失败/中断任务也占用版本。返修和整集任务按剧目与集数互斥，其他集数可并行，续跑保留镜头与原 session；权限采用上文 1.0.2 的管理器访问设置。
+- 技能与交付：`/ai/settings` 增加只读 `shotSkillPath` / `shotReady`，优先在所配置工作流技能的同级目录发现 `workrally-shotlist-video`，其次从 CODEX_HOME 查找。返修回合直接挂载场次技能，绑定唯一目标镜及源片上下文，完整提示词和真实交付记录按镜号及新版本落盘，`outputs` 只含该镜。缺少来源、工具或权限时如实等待处理；不执行整集后期、发布或历史清理，不自动改选片。模型执行范围由明确任务合同约束，平台实际结果仍以真实生成/下载记录为准。
+- 界面：分镜选片检视器新增「自然语言返修」入口和 Ant Design 弹窗，显示镜号、源版本/take 与返修输入；任务列表/详情显示镜号、源→新版本、原始要求。返回分镜选片时刷新资料并定位本镜的新版本（如已交付），沿用全局双主题；本地管理端为 5178/7868 开发入口，不修改导演台。
+- 文件：`backend/app/drama/{api.py,runner.py}`、`frontend/src/drama/{Shots.tsx,ShotRevisionModal.tsx,Automation.tsx,App.tsx,api.ts,drama.css}`、`backend/tests/test_drama_shot_revision.py` 与三份主文档、管理端说明。
+- 兼容：不迁移数据库，不改旧任务/选片/原素材结构；旧任务缺少 shot 字段时沿用整集任务展示，原会话和授权协议继续兼容。管理端设置表单无需新增用户输入项。
+- 验证命令：在 `backend` 运行 `python -X utf8 -B -m unittest discover -s tests -p 'test_drama*.py' -q`；根目录运行 `python -X utf8 -B -m unittest backend.tests.test_standalone_smart_edit -q`、`pnpm --dir frontend build:drama`；使用本机协议夹具完成浅色/暗色桌面返修、任务等待/续跑与返回镜头检查，不提交生产生成或发布。
+- 回滚：还原上述代码与文档即可，旧客户端忽略新增任务字段。关闭正在运行的返修任务后回滚；保留原会话、日志及已交付素材，不删除剧目文件。
 
 ## 2026-10-27：本地漫剧管理独立桌面分支
 
@@ -8,2587 +125,761 @@
 - 当前边界：`desktop-drama-manager` 为 Tauri 壳与 PyInstaller sidecar；`backend/drama_main.py` 在既有独立剪辑引擎上注册 `app/drama`，不注册平台登录、导演台或远程项目数据库。应用数据、凭据签名、WebView 槽位和 daemon 使用 `com.zly.dramamanager` / `ZLY_DRAMA_*`；导出目录独立。核心 `/api/health.app` 保留 `ZLY 智能剪辑` 协议值供既有技能校验，`product` 为新产品名。
 - UI：`frontend/src/drama`，`drama.html` 与 `vite.drama.config.ts`，复用统一 Ant Design / StudioThemeProvider。开发 5178 / 7868；打包后为随机回环端口，不依赖开发服务。
 - 数据：扫描标准目录，以路径稳定 ID 关联剧目、集数、文件与记录；不按 mtime 推断采用版。显式清理回执和普通缺失分开显示。选片保存在每集 `06_后期工程/选片`，按 revision 与 SHA-256 校验；相同输入复用独立剪辑工程，不覆盖已有时间线。
-- AI（1.0.1）：`codex app-server` 双向 stdio；通过 `thread/start|resume` 与 `turn/start` 明确使用本剧/工程库可写的 workspace-write、on-request 和用户审核。任务和事件位于独立应用数据目录 `ai-tasks`，单任务串行，中断不自动重启。`waiting_for_input` 保护待处理任务不被空闲关闭；授权原文仅在活连接内保留，通过 `/ai/tasks/<id>/requests` 展示，reply 端点只回应当前请求，失效/重复返回冲突。网站拒绝不能通过迁移执行器绕过，用户需在正常授权界面明确处理。调用技能时显式传本包 CLI 和独立 data-dir；不修改两端 skill。AI 任务完成、工作流质检和抖音发布成功分别记录，不根据模型文字伪造发布回执。
+- AI（1.0.2）：`codex app-server` 双向 stdio；默认采用上文完全访问设置，关闭后使用本剧/工程库可写的 workspace-write、on-request。任务和事件位于独立应用数据目录 `ai-tasks`，制作按集互斥、跨集并行，发布使用下述持久队列，中断不自动重启。`waiting_for_input` 与排队工作线程保护未完成任务不被空闲关闭；交互原文仅在活连接内保留，通过 `/ai/tasks/<id>/requests` 展示，reply 端点只回应当前请求，失效/重复返回冲突。实际网站或受管理策略拒绝仍如实显示，不修改全局网站策略。调用技能时显式传本包 CLI 和独立 data-dir；不修改两端 skill。AI 任务完成、工作流质检和抖音发布成功分别记录，不根据模型文字伪造发布回执。
 - 1.0.1 变更原因与验证：真实 S01E15 v005 暴露 `exec` 默认 read-only / never，且未接收网站授权交互。新增 `codex_client.py`、`approvals.py`、授权 GET/reply API 与 `ApprovalRequests.tsx`，旧 session 可继续，不自动重跑发布。测试覆盖真实 stdio 往返、未答等待、无效/过期回复、原权限子集与敏感输入限制；另以真实 Codex 验证本项目两个允许目录中的 JSON 写入。生产抖音站点未据此自动重试。
 - 受影响文件：`backend/app/drama/*`、`backend/drama_main.py`、`backend/app/standalone/{api.py,bootstrap.py,__init__.py}`、`frontend/src/drama/*`、独立桌面构建与前端入口；从已有本机剪辑工作树带入相关引擎与时间线源码基线。
 - 验证：`desktop-drama-manager/README.md` 中的管理端测试、既有剪辑回归、`build:drama` 与桌面打包；本机 Codex 只读响应和真实工具发现。生产剧集完整发布不属于本次验收，不做生成或上传副作用测试。
 - 兼容与回滚：保留原 CLI/时间线 API。切回原分支并关闭/卸载新管理端即可回滚；不移除剧目文件、选片记录或应用数据。原工作树与原应用无需迁移。
 
-## 2026-09-19 工坊内心戏改用官方 H3 画外音句式
-
-- 变更原因：半解说包 `skip_program_pack` 把 GPT 英文六段原文送进本地 H3 后，内心对白常被写成 `says: <d>…</d>`，模型按开口对白驱动口型。
-- 当前基线：写稿合同要求内心使用 MiniMax 官方 `says in an off-screen voiceover`，并把 `while … lips remain completely closed` 写在 `</d>` 后面。出片前对内心做外科修补（不灌水），`skip_program_pack` 也校验这条交付；仍写成口型同步 `says:` 则任务失败。程序装箱同样按官方句式渲染内心。不改表结构、端口或 ComfyUI。
-- 受影响文件：`h3_prompt_builder.py`、`llm_service.py`、`h3_prompt_job_service.py`、`episode_video_service.py`、`skill_packs/handlers.py`、`director_craft/coverage.py`、测试与四份主文档、`docs/API.md`。
-- 兼容性：手动粘贴六段仍按原文出片。未绑技能包仍走程序装箱。H3 对内心独白本身仍非 100% 保证。
-- 验证命令：`python -m unittest backend.tests.media_studio_test_h3_video backend.tests.test_skill_packs`。
-- 回滚方式：还原上述文件。
-
-## 2026-09-19 写稿按句校验长对白，英文缺 [Shot 1] 时程序补上
-
-- 变更原因：第一集镜头二台词是「吴耐免租 + 沙丽丽四句连问」写在同一引号里。模型已把各句拆进不同分秒和对白行，但校验把整段当一句做汉字连续匹配，说话人标签插在中间就报「台词未逐字出现 / 多轮对白必须拆进不同时间段」；英文六段标题齐全却常用 `00:00-00:03:` 而不写 `[Shot 1]`，`skip_program_pack` 不再装箱注入，任务直接失败。
-- 当前基线：`split_speech_atoms` 按问号/句号切开同一人连续多句（过短叹词并入下一句）。中文八块和英文六段都按句校验原文。写稿 user 列出切开后的各句。`normalize_authored_ref2va` 在 `detailed_description` 开头补 `[Shot 1]`（已有则不重复）。真缺句、整段挤在同一时间码仍失败。不改表结构、端口或 ComfyUI。
-- 受影响文件：`h3_prompt_builder.py`、`skill_packs/handlers.py`、`llm_service.py`、测试与四份主文档、`docs/API.md`。
-- 兼容性：半解说包 `skip_program_pack` 仍出 GPT 英文；未绑包仍走程序装箱。
-- 验证命令：`python -m unittest backend.tests.test_skill_packs`。
-- 回滚方式：还原上述文件。
-
-## 2026-09-19 制作配方选择页使用官方动态封面
-
-- 变更原因：首页「选择制作配方」还是文字单选，需要对齐 MiniMax Design Skill Hub 的视频封面卡，并接入官方封面数据。
-- 当前基线：半解说包 `meta.yaml` 写入 Hub 同源 `cover` mp4（`cdn.hailuoai.com`）与 `author`。`GET /api/skill-packs` 透出 `cover` / `author`；只接受 `http(s)` 地址，视频热链播放，不拷进仓库。选择页为两列卡片：有封面则静音循环播放，未绑定配方用渐变占位。后续新包在各自 `meta.yaml` 填 `cover` 即可，前端不写死列表。不接入其它 Plaza 包。
-- 受影响文件：半解说包 `meta.yaml` / `SOURCE.md`、`skill_packs/recipe.py`、`models.py`、`SkillPackPickerModal.tsx`、首页、测试与四份主文档、`docs/API.md`。
-- 兼容性：旧客户端忽略新字段。不改表结构、端口或 ComfyUI。封面来自 Hub 已公开 CDN，不爬 Design 客户端。
-- 验证命令：`python -m unittest backend.tests.test_skill_packs`；`pnpm --dir frontend exec vitest run src/director2/skill-pack.test.ts`。
-- 回滚方式：还原上述文件。
-
-## 2026-09-19 半解说包写稿补齐六段 `name:` 标题
-
-- 变更原因：GPT 英文六段常写成行首 `subject_definitions`（无冒号）或中文冒号；`skip_program_pack` 只规范化 `<Picture>` 后立刻按 `^name:\s*` 校验，任务报 `required section headings are missing or out of order`。系统提示原先列出的也是无冒号名称。
-- 当前基线：`canonicalize_section_headings` 把行首六段名（可 Markdown、可无冒号/中文冒号）收成 ASCII `name:`。半解说包写稿、润色、落库与出片走 `normalize_authored_ref2va`（标签 + 标题）。不灌水、不 `ensure` 填 N/A；后两段真缺失仍失败。双稿合同要求独占一行并带英文冒号。
-- 受影响文件：`h3_prompt_builder.py`、`llm_service.py`、`skill_packs/handlers.py`、`h3_prompt_job_service.py`、`episode_video_service.py`、测试与四份主文档、`docs/API.md`。
-- 兼容性：不改表结构、端口或 ComfyUI。未绑技能包仍走 `prepare`。
-- 验证命令：`python -m unittest backend.tests.test_skill_packs backend.tests.media_studio_test_h3_video`。
-- 回滚方式：还原上述文件。
-
-## 2026-09-19 导演台新建工程时选择技能包
-
-- 变更原因：配方已按项目 `extra.skill_pack_id` 执行，但首页直接建「未命名导演工程」，界面没有选择器；后续还要接入更多 Plaza 类配方。
-- 当前基线：`GET /api/skill-packs` 带 `summary`。首页「新建导演工程」先选配方（默认半解说真人短剧，可选不绑定），再写入 extra。项目顶栏 Select 可改。未绑定不再把三联生图提示偷偷回退半解说模板。后续新包只需放入 `backend/app/skill_packs/`，前端不写死列表。内容库「骨架模板」仍不是技能包。
-- 受影响文件：`skill_packs/recipe.py`、半解说 `meta.yaml`、`storyboard_image_service.py`、`models.py`、首页/项目壳前端、测试与四份主文档、`docs/API.md`。
-- 兼容性：旧工程 extra 为空仍走默认程序装箱。不改表结构、端口或 ComfyUI。
-- 验证命令：`python -m unittest backend.tests.test_skill_packs backend.tests.media_studio_test_storyboard_images`；`pnpm --dir frontend exec vitest run src/director2/skill-pack.test.ts`。
-- 回滚方式：还原上述文件。
-
-## 2026-09-19 三联三格裁切全部作为 R2V 参考图
-
-- 变更原因：写稿已看整张 16:9 三联，但出片只上传左格起幅；中格/右格已裁好却不出片。本地 H3 仍不能吃整张母图，否则会把三格插值成一条宽画面。
-- 当前基线：半解说包 `r2v_slots` 为角色设定板 + 场景卡 + `triptych.start|mid|end`。有 URL 才追加；槽位不够（最多 9）时先丢中格、再丢结果，起幅尽量保留。提示词把三张 9:16 裁切写成同一镜时间路标（00:00 构图锚 / 主动作 / 落幅），禁止分栏、禁止三格同框、禁止把 16:9 母图当 `<Picture n>`。写稿附图仍含整张 `triptych_url`。旧镜只有左格时 `extract_triptych_panels` 会按母图补裁中/右格。工坊素材组追加三张裁切并过滤母图。
-- 受影响文件：半解说包 `meta.yaml` / `SOURCE.md` / `SKILL.md`、`skill_packs/handlers.py`、`director_craft/references.py`、`h3_prompt_builder.py`、`h3_prompt_job_service.py`、`EpisodeWorkshopPane.tsx`、`workshop-r2v-refs.ts`、测试与四份主文档、`docs/API.md`。
-- 兼容性：未绑技能包仍走默认角色+场景参考图。不改表结构、端口或 ComfyUI。禁止上传整张 16:9。
-- 验证命令：`python -m unittest backend.tests.test_skill_packs backend.tests.media_studio_test_h3_video backend.tests.test_h3_coverage`；`pnpm --dir frontend exec vitest run src/director2/workshop-r2v-refs.test.ts`。
-- 回滚方式：还原上述文件。
-
-## 2026-09-19 工坊生成 H3 前先出三联，已有稿可重新生成
-
-- 变更原因：用户先点「生成 H3 提示词」、后补三联时，写稿看不到三联；生成后提示词栏只剩「编辑 / 复制」，不容易再生成。
-- 当前基线：工坊点生成 H3 时若本镜无三联（或 `triptych_status` 仍为 queued/running），弹出确认并只入队三联生图，完成后由用户查看再手动生成提示词。生成/重新生成只在素材组「提示词」栏，分区标题只留状态芯片（及拆镜时的「合并为一条生成」）。后端 `h3_prompt` 任务仍不自动 `enqueue_images`。不改表结构、端口或 ComfyUI。
-- 受影响文件：`EpisodeWorkshopPane.tsx`、`workshop-h3-gate.ts`、对应测试与四份主文档。
-- 兼容性：已有三联的镜头直接写稿；覆盖已保存提示词仍确认。
-- 验证命令：`pnpm --dir frontend exec vitest run src/director2/workshop-h3-gate.test.ts src/director2/workshop-prompt-live.test.ts`；5173 打开工坊第一镜自查门禁与重新生成按钮。
-- 回滚方式：还原上述文件。
-
-## 2026-09-19 Hypit 在 16GB 卡上改用精简 H3 权重
-
-- 变更原因：4080 16GB 上 Hypit 默认打完整 `ref2va_int8_convrot`（Turbo LoRA 需要 AdaLN 2688 维），权重暂存约 32GB，动态换入要近一小时。不是 4080 不能跑 H3。
-- 当前基线：提交前读 Comfy `/system_stats`。显存不到 20GB（含读不到）用 `minimax_h3_*_pruned_int8_convrot`，20 步、不上官方 Turbo LoRA。≥20GB 仍用完整权重 + 4 步 Turbo。可用 `ZLY_HYPIT_H3_WEIGHT_PROFILE=full|pruned` 覆盖。画质档仍是 `h3Quality`。不改本机 VACE/导演台2 Comfy。
-- 受影响文件：`packages/provider-comfy-h3`、四份主文档。
-- 兼容性：24GB+ 行为不变。16GB 单段会比 4 步 Turbo 慢（约十几分钟级），但不再做 32GB 换入。54 上 Comfy 若升级到 PyTorch cu130，int8_convrot / nvfp4 会更快。
-- 验证命令：在 `D:\zlyun\hypit-poc\packages\provider-comfy-h3` 执行 `npm test`。
-- 回滚方式：还原上述文件。
-
-## 2026-09-19 Hypit 编译回收孤儿执行器，Comfy 丢 prompt 即失败
-
-- 变更原因：`hypit build --follow` 的父进程被工作台中断或热重载杀掉后，带 `--execution-root` 的执行器仍会卡在 `waiting-history`，占死 `comfy.h3` 并发槽；Comfy 重启后队列和 history 都没有该 prompt，旧逻辑永不失败。手工杀 PID 只能解一次。
-- 当前基线：`@zly/provider-comfy-h3` 在 prompt 不在 `/queue` 且 `/history` 缺失超过 45s 时返回 `COMFY_H3_LOST`（旧 `startedAt` 在 Comfy 重启后会立刻失败）。工作台 `run_hypit` 改为 `Popen`，登记 PID；取消、超时、`CancelledError`、`stop()` 都会 `taskkill /T` 并回收没有活着的 `hypit build --follow` 的执行器。下一次 `hypit_compile` 先按工程目录回收遗留 `build` 与无主执行器，不杀池化 `_worker`（`--ready-file`）。不改本机工作台 Comfy，不新开 8188。
-- 受影响文件：`backend/app/director_hypit.py`、`director_operations.py`、`packages/provider-comfy-h3`、四份主文档。
-- 兼容性：API 与 payload 不变。Comfy HTTP 在大模型加载期间超时仍走 `comfy-unreachable` 等待，不按丢 prompt 处理。仍在 `/queue` 里的卡死任务不是孤儿进程，需在 Comfy 侧中断。
-- 验证命令：`python -m unittest backend.tests.test_director_hypit -q`；在 `D:\zlyun\hypit-poc\packages\provider-comfy-h3` 执行 `npm test`。
-- 回滚方式：还原上述文件。
-
-## 2026-09-19 Hypit 复刻页可选 H3 画质档
-
-- 变更原因：768P（0.98 MP / 768×1344）在 16GB 4080 上会卡死；MP 只写在 `hypit.runtime.json`，页面没有入口。
-- 当前基线：`hypit_replication.h3Quality` 为语义三档 `safe`（0.6 MP / 608×1056，默认）、`balanced`（0.7 MP / 640×1152）、`official`（0.98 MP / 768×1344）。前端用 Ant Design Select 显示像素尺寸，不提供原始 MP 数字框。编译时写入工程 `notes/hypit.runtime.overlay.json`（`dataRoot` 改绝对路径）并设置 `ZLY_HYPIT_H3_MEGAPIXELS`；`@zly/provider-comfy-h3` 每次 submit 读取该环境变量。不改工作台本机 Comfy 默认档。
-- 受影响文件：`backend/app/director_hypit.py`、`director_operations.py`、`DirectorHypitStudio.tsx`、`hypit-model.ts`、`packages/provider-comfy-h3`、四份主文档。
-- 兼容性：旧工程缺字段时归一为 `safe`。SVML 仍可写 `resolution="768P"`，实际像素由画质档决定。
-- 验证命令：`python -m unittest backend.tests.test_director_hypit -q`；`pnpm --dir frontend exec vitest run src/director/hypit-model.test.ts`；在 `D:\zlyun\hypit-poc\packages\provider-comfy-h3` 执行 `npm test`。
-- 回滚方式：还原上述文件。
-
-## 2026-09-19 导演台并入 `/director`，九阶段 Recipe 界面下线
-
-- 变更原因：侧栏「导演台」实际打开的是原 `/director2` 项目壳，「导演台2」才是旧九阶段 `/director`。产品只保留一套导演台。
-- 当前基线：`DIRECTOR2_PREFIX` 改为 `"/director"`。侧栏只留「导演台」。`/director` 为首页；`/director/projects/:id/{content|assets|workshop|jobs}` 为导演创作；`/director/batch|replication|hypit/:id` 路径不改。`/director2/*` `Navigate` 到对应 `/director/*`。旧 `/director/:recipeId` 回首页。首页合并 `/api/projects` 与三项 `/api/director/projects`（过滤 recipe / timeline）。前端删除九阶段 Recipe 页面与专属组件（`DirectorRecipeStudio`、时间线、`opencut-timeline` 等）。本轮不重命名 `frontend/src/director2/`，不改后端 `surface: "director2"`，不拆除 `/api/director/recipes/*`。`/api/jobs` 轮询只在生成页和三条工作室开启。
-- 受影响文件：`frontend/src/paths.ts`、`frontend/src/router.tsx`、`frontend/src/App.tsx`、`frontend/src/director2/paths.ts`、`Director2StudioHome.tsx`、`DirectorStudioModule.tsx`、`frontend/src/director/` 九阶段专属文件（删除）、四份主文档。
-- 兼容性：三项工作室与 `/assets`、生成页 URL 不变；旧 `/director2` 书签可跳转；旧 Recipe 书签不再打开九阶段界面。
-- 验证命令：`pnpm --dir frontend exec vitest run`；5173 自查首页、四类入口、重定向与生成/资产页。
-- 回滚方式：从 Git 恢复删除的 Recipe 文件与路径前缀。
-
-## 2026-09-19 Hypit H3 768P 不再用 0.2 MP 预览档
-
-- 变更原因：沙丽丽护肤复刻成片出现横竖条纹。H3 原片只有 352×608（`megapixels: 0.2`），Hyperframes 再 cover 到 720×1280，YUV 4:2:0 色度块被拉大成网格。
-- 当前基线：`@zly/provider-comfy-h3` 把 `768P` 落到 `0.98` MP（9:16 为 768×1344）。`hypit.runtime.json` 默认同此。配置 `≤0.2` 视为旧预览档并忽略。16GB 卡 OOM 时可把 `comfy.h3.config.megapixels` 调到 `0.4`–`0.9`。工作台本机 Comfy 默认档不变。
-- 受影响文件：`D:\zlyun\hypit-poc\packages\provider-comfy-h3`、`hypit.runtime.json`、三份主文档。
-- 兼容性：不改 VACE / 创作页 / 导演台2 的 H3 默认 0.2。已生成的 352×608 成片需重新编译。
-- 验证命令：在 `D:\zlyun\hypit-poc\packages\provider-comfy-h3` 执行 `npm test`。
-- 回滚方式：把 `megapixels` 改回 `0.2` 并还原 `resolveH3Megapixels`。
-
-## 2026-09-19 超分提交前检查 RTX 节点是否装在当前 Comfy
-
-- 变更原因：工作台连着 `192.168.10.54:8188` 时，Comfy 返回 `missing_node_type`：该机没有 `RTXVideoSuperResolution`。节点只装在本机整合包 `custom_nodes/Nvidia_RTX_Nodes_ComfyUI`，本机 8188 当前也没在跑。
-- 当前基线：入队和跑图前 `GET /object_info/RTXVideoSuperResolution`。没有节点则 422，文案写明当前 Comfy 地址和 GPU，并提示拷贝该包、安装 `nvidia-vfx` 后重启。`POST /prompt` 若仍报缺节点，同样译成这段中文，不再甩原始 HTTP 400 JSON。
-- 受影响文件：`rtx_vsr_workflow.py`、`comfy_service.py`、`comfy_video_client.py`、`episode_video_service.py`、`main.py`、`project_router.py`、测试与三份主文档、`docs/API.md`。
-- 兼容性：不改 H3 节点 ID；不在 54 上远程安装 custom_nodes；不新开第二套 ComfyUI。
-- 验证命令：`python -m unittest backend.tests.test_rtx_vsr backend.tests.media_studio_test_h3_video.EpisodeVideoUpscaleTests`。
-- 回滚方式：还原上述文件。
-
-## 2026-09-19 超分显存门闸改读当前连接 ComfyUI
-
-- 变更原因：原先按 12GB 卡写死约 8GB 可用额度，连着 16GB 的 `192.168.10.54` 时仍会把 864×480×362 帧（估约 8.4GB）拦掉。
-- 当前基线：提交 2x 超分前 `GET` 当前管理设置里的 ComfyUI `/system_stats`，用 `devices[].vram_total` 减 2GiB CUDA 余量作为额度。读不到显存时不编造 8GB，交给后续 Comfy 报错。拒绝文案写明连接的 GPU 名称与总显存。
-- 受影响文件：`rtx_vsr_workflow.py`、`comfy_service.py`、`comfy_video_client.py`、`episode_video_service.py`、`main.py`、测试与三份主文档、`docs/API.md`、`docs/导演台流程与界面结构.md`。
-- 兼容性：不改 H3 节点 ID、不装 DLSS5。超分仍走当前连接的那一台 ComfyUI，不是第二套实例。
-- 验证命令：`python -m unittest backend.tests.test_rtx_vsr backend.tests.media_studio_test_h3_video.EpisodeVideoUpscaleTests`。
-- 回滚方式：还原上述文件。
-
-## 2026-09-19 导演台2角色造型改为设定板，不再先生成头像
-
-- 变更原因：单独 1:1 头像是给旧四宫格用的；新设定板已含正脸与全身，继续先出头像会多花一次 GRS 且容易漂。
-- 当前基线：`target_type=identity` 出 16:9 / 2K / `2048x1152` 设定板（左三视图、右上六头、右下六细节）。无头像也可入队；无外观描述且无原片仍拒绝。参考图：原片 > 其他已出图设定板 > 仅当两档都没有时才用旧 `avatar_url`。界面去掉「角色基础头像」与「一键生成所有头像」；列表缩略图优先设定板。`target_type=avatar` 仍可用但不在界面露出。不删 `avatar_url` 字段。H3 `character_subject_line` 把造型图当作单人多视图设定板，只锁身份/发型/服装，禁止把分格、白底、重复小人带进镜头。三联关键帧参考图在已有造型图时不再追加 `avatar_url`（无造型图时才回退旧头像）。
-- 受影响文件：`asset_image_prompts.py`、`project_detail_service.py`、`director_craft/references.py`、`episode_image_prompts.py`、`h3_prompt_builder.py`、`llm_minimax_skills.py`、`skill_packs/handlers.py`、半解说包 `SKILL.md` / `h3-video-prompt-template.md`、资产库前端、测试与三份主文档、`docs/API.md`、`docs/导演台流程与界面结构.md`。
-- 兼容性：不改表结构、端口或 ComfyUI。旧项目头像仍可读。旧导演台 Recipe / xiaji 肖像四联本轮不动。
-- 验证命令：`python -m unittest backend.tests.test_asset_source_references backend.tests.test_h3_coverage backend.tests.media_studio_test_h3_video.LookSelectionTests backend.tests.test_skill_packs`；`pnpm --dir frontend exec vitest run src/director2/panes/assets/shared.test.ts src/director2/panes/assets/CharacterWorkspace.test.tsx src/director2/asset-source-references.test.ts`。
-- 回滚方式：还原上述文件。
-
-## 2026-09-19 从成片框选提取角色参考音
-
-- 变更原因：多人开口的 H3 成片不能默认切前几秒当参考音，否则会串到旁人声。
-- 当前基线：导演台2 资产库角色工作区「从成片提取」。列出该角色有开口对白且已有 H3 原片 `video_url` 的镜头；用户在弹层里播放并框选 1–15 秒，后端 `ffmpeg -ss` 在 `-i` 前只切该时段为 16 kHz mono wav，写入 `extra.voice` 并清空 `preset_id`。`source` 记录 `kind/episode_id/beat_id/start_sec/end_sec`。列候选只读解析 `data_json`，不走会回写空 beats 的 `get_episode_detail`。同步、不入队、不占 GPU。不用超分片或整集拼接片。
-- 受影响文件：`voice_extract.py`、`voice_profile.py`、`project_detail_service.py`、`project_router.py`、资产库前端、测试与三份主文档、`docs/API.md`、`docs/导演台流程与界面结构.md`。
-- 兼容性：不改表结构、端口或 ComfyUI。旧角色无 `source` 仍可上传/选用内置声线。
-- 验证命令：`python -m unittest backend.tests.test_voice_extract backend.tests.test_voice_bank`；`pnpm --dir frontend exec vitest run src/director2/voice-extract-window.test.ts src/director2/voice-profile.test.ts`。
-- 回滚方式：还原上述文件；已写入的 `extra.voice.source` 可忽略。
-
-## 2026-09-19 Hypit H3 改走局域网 ComfyUI
-
-- 变更原因：Hypit A-roll 不应占用本机工作台 ComfyUI（`127.0.0.1:8188` / 管理设置 `ZLY_AI_VIDEO_STUDIO_COMFY_URL`）。H3 画面要打到局域网 `http://192.168.10.54:8188`。
-- 当前基线：POC Provider `@zly/provider-comfy-h3` 允许回环或 RFC1918 明文 HTTP，默认与 `hypit.runtime.json` `comfy.h3.comfyUrl` 均为 `http://192.168.10.54:8188`。可用 `ZLY_HYPIT_COMFY_URL` 覆盖。工作台 `hypit_compile` 仅在该地址是回环时才 `occupy_gpu("comfy")`；远端时不锁本机 GPU。导演台2 / 创作页 VACE·H3 仍走本机 Comfy。不新开 8188、不 vendoring Hypit。
-- 受影响文件：`D:\zlyun\hypit-poc\packages\provider-comfy-h3`、`hypit.runtime.json`、`director_hypit.py`、`director_operations.py`、`DirectorHypitStudio.tsx`、测试与三份主文档、`docs/API.md`、`docs/导演台流程与界面结构.md`。
-- 兼容性：不改工作台 Comfy 管理地址、节点 ID、端口 7865/本机 8188。旧 `shot_replication` 不变。
-- 验证命令：`python -m unittest backend.tests.test_director_hypit`；`pnpm --dir frontend exec vitest run src/director/hypit-model.test.ts`；在 `D:\zlyun\hypit-poc\packages\provider-comfy-h3` 执行 `npm test`；`npx --no -- hypit doctor --runtime D:\zlyun\hypit-poc\hypit.runtime.json`。
-- 回滚方式：把 `comfyUrl` 改回 `http://127.0.0.1:8188`，并还原 URL 校验与 occupy 逻辑。
-
-## 2026-09-19 内置短剧配音声线
-
-- 变更原因：导演台2 配音需要角色参考音才能克隆；不能把剪映/魔音工坊等商业音色包放进仓库。
-- 当前基线：`backend/app/voice_bank/` 收录 IndexTTS 官方 11 条示例 wav（HuggingFace Space `IndexTTS-2-Demo/examples`），产品侧归档为沉稳男主、解说旁白、甜妹女主等短剧角色名。`GET /api/voice-bank` 列目录，`GET /api/voice-bank/{id}/audio` 读 wav；`POST .../assets/{id}/voice/preset` 写入 `extra.voice.preset_id`。资产库与工坊配音左栏可选内置声线。合成仍走本地文件，不经七牛下载参考音。许可证见 `voice_bank/SOURCE.md`。
-- 受影响文件：`voice_bank/`、`voice_profile.py`、`dubbing_service.py`、`project_detail_service.py`、工坊/资产库前端、测试与三份主文档、`docs/API.md`。
-- 兼容性：不改表结构。旧角色无 `preset_id` 仍可上传自定义参考音。
-- 验证命令：`python -m unittest backend.tests.test_voice_bank`；`pnpm --dir frontend exec vitest run src/director2/voice-profile.test.ts src/director2/voice-bank.test.ts`。
-- 回滚方式：还原上述文件；可保留 `prompts/*.wav`。
-
-## 2026-09-19 剧集工坊逐镜 RTX 2x 超分
-
-- 变更原因：创作页已能出片后独立超分；工坊整集直出和拼接片时长/帧量过大，不能自动放大。
-- 当前基线：工坊生成设置「更多设置」按 schema 渲染布尔开关「出片后 2x 超分」（Ant Design Switch）。仅 `render_scope=shot|selection` 在原片写入 Beat `video_url` 后自动接跑同一套 RTX VSR graph（先 `POST /free`）；`episode` 整集直出和 `compose` 拼接即使开关打开也不自动超分。手动 `POST /api/projects/{id}/episodes/{id}/beats/{id}/upscale` 入队独立 `video_generation`（`render_scope=upscale`），结果写 `upscaled_video_url`，原片不动。全部任务已成功视频可点「超分」，走 `POST /api/projects/{id}/jobs/{job_id}/upscale`（用该任务成片地址；超分任务本身和多镜 selection 不可点）。超分失败写 `upscale_warning` 仍保留原片。镜头卡标「2x」并优先播超分版；任务中心预览超分结果并可切回原片。
-- 受影响文件：`episode_video_service.py`、`comfy_video_client.py`、`project_router.py`、工坊/任务中心前端、测试与三份主文档、`docs/API.md`、`docs/导演台流程与界面结构.md`。
-- 兼容性：不改 H3 节点 ID；不装 DLSS5。重新出片会清空该镜 `upscaled_video_url`。
-- 验证命令：`python -m unittest backend.tests.test_rtx_vsr backend.tests.media_studio_test_h3_video`；`pnpm --dir frontend exec vitest run src/director2/director2-video-settings.test.ts src/director2/workshop-video-progress.test.ts src/video-upscale.test.ts`。
-- 回滚方式：还原上述文件并重启工作台。
-
-## 2026-09-19 全部任务手动 2x 超分
-
-- 变更原因：导演台2「全部任务」原先只能预览超分结果，已成功成片无法从任务列表提交 2x。
-- 当前基线：视频生成 Tab 操作列和详情弹层增加 Ant Design「超分」。`POST /api/projects/{id}/jobs/{job_id}/upscale` 用该任务 `result_url` 入队独立 VSR；单镜写回 Beat，整集/拼接可手动提交（过长仍被显存门闸拒绝）。超分任务本身、未完成、多镜 selection 不提供按钮。完成后回写源任务 `payload.upscaled_video_url`，原片 `result_url` 不动。
-- 受影响文件：`episode_video_service.py`、`project_router.py`、`JobsCenterPane.tsx`、测试与三份主文档、`docs/API.md`、`docs/导演台流程与界面结构.md`。
-- 兼容性：不改 H3 节点 ID；工坊逐镜开关与 Beat 超分接口仍可用。
-- 验证命令：`python -m unittest backend.tests.media_studio_test_h3_video.EpisodeVideoUpscaleTests`；`pnpm --dir frontend exec vitest run src/director2/director2-video-settings.test.ts`。
-- 回滚方式：还原上述文件并重启工作台。
-
-## 2026-09-19 Hypit 复刻第四入口（POC 出门后）
-
-- 变更原因：本机 Hypit POC 已通过（无 HypiHub doctor、WhisperX 中文对齐、Chromium 图形成片、ComfyUI 8188 H3 A-roll）。需要与 VACE 参考片复刻并列的结构复刻入口，而不是把 Hypit 填进 `shot_replication`。
-- 当前基线：新 payload kind `hypit_replication`，路由 `/director/hypit/:projectId`。导演台与导演台2 首页第四张卡「Hypit 复刻」文案为拆结构、换内容、合字幕图形。后端子进程调本机 `hypit` CLI（默认 `D:\zlyun\hypit-poc`，工程目录 `data/hypit/{user}/{project}`），不 vendoring monorepo。拉片 `hypit_transcribe`（WhisperX），编译 `hypit_compile`（check/plan/build，`Popen` 可取消；开始前回收本工程遗留执行器）；H3 走现有 8188，编译期间仅本机 Comfy 才 `occupy_gpu("comfy")`。没有 `.svrun` 时提示用 Coding Agent 写 SVML。VACE `analyze_reference_video` / `replicate_shots` / `/director/replication/:id` 零改动。CLI 报告保留 Hypit 名称。
-- 受影响文件：`director_hypit.py`、`director_recipe.py`、`director_operations.py`、`main.py`、`models.py`、`storage.py`、导演台首页/工作台前端、测试与三份主文档、`docs/API.md`、`docs/导演台流程与界面结构.md`。
-- 兼容性：不改表结构、端口或 ComfyUI 节点。不新开 8188。旧 `shot_replication` 工程不受影响。
-- 验证命令：`python -m unittest backend.tests.test_director_hypit backend.tests.test_core backend.tests.test_director`；`pnpm --dir frontend exec vitest run src/director/hypit-model.test.ts`。
-- 回滚方式：还原上述文件；首页去掉第四张卡即可，已有 Hypit 工程仍可当普通 payload 删除。
-
-## 2026-09-19 导演台2 配音进成片与 GPU 互斥
-
-- 变更原因：台词轨已能生成，但合成仍只拼接 H3 原片；解说剧缺旁白也能点合成；生成页 worker 空闲 `/free` 可能打在导演台2 H3/TTS 占用期间。
-- 当前基线：工坊「配音」Tab 三栏（角色声线可绑定/试听、台词轨 B1…Bn、配音导演情绪/语速/混音）。`job_type=tts_generation` 在全部任务「配音」Tab。合成默认 `mix_dubbing=true`：内心/旁白叠到对应镜，`mix=replace` 开口句静音该镜原声；开口 overlay 不叠 TTS。半解说包旁白未配音则合成 400。`gpu_runtime.occupy_gpu` 领取前卸载对方引擎；worker 空闲 `/free` 走 `idle_run`，H3/TTS 占用时跳过。
-- 受影响文件：`dubbing_mix.py`、`episode_video_service.py`、`gpu_runtime.py`、`worker.py`、工坊/全部任务前端、测试与三份主文档、`docs/API.md`。
-- 兼容性：不改表结构、端口或 ComfyUI。精品剧不强制旁白配音。旧 Recipe 配音页不改。
-- 验证命令：`python -m unittest backend.tests.test_dubbing_lines backend.tests.test_gpu_runtime backend.tests.media_studio_test_h3_video`；`pnpm --dir frontend exec vitest run src/director2/dubbing-track.test.ts src/director2/director2-job-types.test.ts src/director2/paths.test.ts`。
-- 回滚方式：还原上述文件并重启工作台。
-
-## 2026-09-19 半解说包双稿不再把说明句当正文
-
-- 变更原因：失败已冒泡后，GPT-5 仍把「请先输出 <<<ZH>>> 官方八块中文分秒稿」当成整篇回复；系统提示还灌入 SKILL.md 工作坊章节，`reasoning_effort=low` 又把 `max_completion_tokens` 花在隐藏推理上，校验于是报出一整串缺标题。
-- 当前基线：双稿 system 只保留八块填空骨架，不再 `inject_craft` 工作坊章节。用户提示改为「直接输出两块正文」，禁止复述说明句。中英文 stub（如「官方八块中文分秒稿与」「英文六段稿。」）打回重写，错误只有一句，不再展开缺标题清单。看图写作 `chat_on_endpoint` 对 GPT-5 / o 使用 `reasoning_effort=none`，双稿 `max_tokens=16000`。失败 payload 可带 `author_raw_draft`。半解说包仍 fail-hard，不回退骨架。
-- 受影响文件：`skill_packs/handlers.py`、`llm_service.py`、`vision_runtime.py`、对应测试与三份主文档、`docs/API.md`。
-- 兼容性：不改表结构、端口或 ComfyUI。`LlmService.chat_text` 仍用 `reasoning_effort=low`。未绑技能包仍走默认程序装箱。
-- 验证命令：`python -m unittest backend.tests.test_skill_packs backend.tests.test_vision_runtime backend.tests.media_studio_test_h3_video`。
-- 回滚方式：还原上述文件并重启工作台。
-
-## 2026-09-18 成片后独立 RTX 2x 超分
-
-- 变更原因：12GB 卡不能把 H3 和 RTX VSR 放进同一张 prompt；需要在出片后卸模型，再单独放大。
-- 当前基线：新增隐藏工作流 `nvidia-rtx-vsr`（不进创作页模型列表）。独立 API graph 为 `LoadVideo → GetVideoComponents → RTXVideoSuperResolution（固定 2x / ULTRA）→ CreateVideo → SaveVideo`，输出节点 `24`，不占用 H3 的 SaveVideo `14`。H3 / LightX2V / 八步双加速 / Director 加速 / T8 增加 `upscale_after`（`advanced` 布尔，默认关）。创作页勾选后，原片写入 `outputs[0]`，强制 `POST /free`，再跑 VSR，结果为 `outputs[1]`「2x 超分」；失败时任务仍成功并保留原片。`POST /api/jobs/{job_id}/upscale` 按已成功成片新建独立超分任务（可带 `source_job_id`），同一原片已有进行中超分返回 409。`comfy_phase=rtx-vsr` 恢复时只续超分。提交前按宽×高×2×帧数估显存，额度来自当前连接 ComfyUI `/system_stats` 的 `vram_total`（减 2GiB 余量）；读不到显存则不编造限额。
-- 受影响文件：`rtx_vsr_workflow.py`、`workflow_registry.py`、`comfy_service.py`、`worker.py`、`main.py`、创作页结果卡、测试与三份主文档、`docs/API.md`。
-- 兼容性：不改已接入 H3/LightX2V 节点 ID；不装 DLSS5；不打开 LightX2V 侧栏已 bypass 的 RTX 节点。超分失败不影响原片。
-- 验证命令：`python -m unittest backend.tests.test_rtx_vsr backend.tests.test_core`；`pnpm --dir frontend exec vitest run src/video-upscale.test.ts src/director2/director2-video-settings.test.ts`。
-- 回滚方式：还原上述文件。
-
-## 2026-09-18 导演台2 接入 IndexTTS-2.5 配音旁路
-
-- 变更原因：导演台2 需要角色参考音克隆和逐句情绪/语速，OpenAI 兼容 CosyVoice 系统音色做不到；IndexTTS 也不能装进 FastAPI 或塞进 ComfyUI 8188 队列。
-- 当前基线：独立旁路进程默认 `http://127.0.0.1:7866`（`tools/indextts_sidecar/`，`启动 IndexTTS 旁路.bat`），权重在工作台父级 `整合包及模型/index-tts/checkpoints`。管理设置 `/admin/tts` 增加「本机 IndexTTS-2.5」预设；测试连接打 `/health`。角色资产 `extra.voice` 存参考音；工坊「配音」Tab 从 Beat `ordered_speech_events` 展开台词轨，写入 `data_json.beats[].dubbing_lines`；`job_type=tts_generation` 单句/批量生成。H3 与 TTS 经 `gpu_runtime.occupy_gpu` 互斥卸载。合成默认混入内心/旁白，开口 overlay 保留 H3 口型声。
-- 受影响文件：`tools/indextts_sidecar/`、`tts_provider.py`、`gpu_runtime.py`、`dubbing_*.py`、`tts_generation_job_service.py`、资产/工坊/任务前端、测试与三份主文档。
-- 兼容性：不改表结构、不改 ComfyUI 端口。CosyVoice 仍可作无 GPU 降级。旧 Recipe「配音」页不改。
-- 验证命令：`python -m unittest backend.tests.test_tts_provider backend.tests.test_indextts_sidecar backend.tests.test_dubbing_lines`；`pnpm --dir frontend exec vitest run src/director2/director2-job-types.test.ts src/director2/voice-profile.test.ts src/director2/dubbing-track.test.ts`。
-- 回滚方式：还原上述文件；不要把 IndexTTS 装进工作台 venv。
-
-## 2026-09-18 半解说包 H3 写稿失败不再静默降级
-
-- 变更原因：绑定半解说包后，「生成 H3 提示词」任务会完成，但落库的是骨架八块 + `render_ref2va` 灌水句。双稿系统提示词拼了装箱器「只出英文、不要 `<d>`」，解析把纯英文当中文空稿，裸 `except` 再填骨架并伪造成功。
-- 当前基线：`build_dual_author_system` 不再拼接 `packing_system_prompt`。半解说包 `skip_program_pack` 时，中文八块与英文六段都必须通过校验才写回 Beat；出片英文规范化 `<Picture>` / `<Subject>` 和六段 `name:` 标题，不再 `render_ref2va`、不再灌水句。LLM 或校验失败则 `h3_prompt` 任务 `failed`，`payload` 保留 `author_errors`、`vision_*` 与截断残稿，不覆盖上一版 `h3_prompt` / `timestamped_zh_prompt`，禁止骨架填空当成功。工坊失败 toast 显示真实原因，直播残稿保留，状态芯片为「生成失败」。`fill_timestamped_zh_prompt` 只给模板单测，不进入工坊成功路径。未绑技能包仍走默认程序装箱。
-- 受影响文件：`skill_packs/handlers.py`、`runner.py`、`llm_service.py`、`h3_prompt_job_service.py`、工坊前端直播/失败态、对应测试与三份主文档、`docs/API.md`。
-- 兼容性：不改表结构、端口或 ComfyUI。默认配方不受影响。
-- 验证命令：`python -m unittest backend.tests.test_skill_packs backend.tests.media_studio_test_h3_video backend.tests.test_llm`；`pnpm --dir frontend exec vitest run src/director2/workshop-prompt-live.test.ts src/director2/workshop-vision-status.test.ts`。
-- 回滚方式：还原上述文件并重启工作台。
-
-## 2026-09-18 内容库镜头规划改为结果画布瘦进度
-
-- 变更原因：内容库把工坊「生成 H3 提示词」的思考+逐字正文套进规划任务，用户看到英文 CoT 和残缺 JSON，而交付物其实是镜头卡。
-- 当前基线：SSE 协议不变（`delta` 仍是本集 JSON 正文）。前端 `parsePartialShotPlanJson` 从残缺 JSON / markdown 围栏取出已闭合镜头和当前未闭合对象的已有字段。内容库去掉 `WorkshopPromptLive`，标题下只留一行瘦进度（按集 `Progress` +「本集已写出 K 条镜头」）；思考默认折叠，不渲染 JSON。当前规划集隐藏剧本切镜，网格里用解析中的镜头卡就地长出（至少有标题或动作才出现，字段随 JSON 补全，`duration_sec` 显示为「N 秒」）；`episode_done` 后换成后端归一化结果。集头统一为排队 / 规划中 / `已规划 · N 镜 · N 秒` / 规划失败（失败保留剧本切镜）。完成后 Toast，不钉成功绿卡。未规划只保留标题「未规划」和集头「剧本切镜」。工坊提示词直播不变。
-- 受影响文件：`shot-plan-live.ts`、`ContentLibraryPane.tsx`、`shot-plan-slim-progress.tsx`、`content-library-shot-card.tsx`、对应 vitest 与三份主文档、`docs/API.md`、`docs/导演台流程与界面结构.md`。
-- 兼容性：不改表结构、端口、SSE 事件名或 ComfyUI。
-- 验证命令：`pnpm --dir frontend exec vitest run src/director2/shot-plan-live.test.ts src/director2/panes/shot-plan-slim-progress.test.tsx src/director2/panes/content-library-shot-card.test.tsx`。
-- 回滚方式：还原上述文件。
-
-## 2026-09-18 内容库导入拆成解析落库 + shot_plan 任务直播
-
-- 变更原因：粘贴/文件导入在 `create_document` 同步逐集调大模型，导入弹窗会锁十几分钟，开发代理也可能先断开。
-- 当前基线：`POST /api/projects/{id}/documents` 只跑解析器并立刻落库（解析器镜头可先显示），非 `ai_pipeline` 再入队 `job_type=shot_plan`，响应带 `shot_plan_job_id`，文档 `status` 为 `planning` / `ready`。文档 `ready` 只表示当前没有规划任务，不等于已规划；未规划时内容库标题显示「未规划」，集头显示「剧本切镜」。旧稿可 `POST …/documents/{doc_id}/shot-plan` 触发同一任务。任务线程池逐集 `plan_episode_shots`，每集成功立刻写 `analysis_json`（`shots_source=llm`），失败保留解析器镜头并写 `analysis.logs`。`GET …/jobs/{job_id}/events` 按 `job_type` 分流，`shot_plan` 推 `status` / `reasoning` / `delta` / `episode_done` / `done` / `error`。内容库点导入/规划后自动打开「分集与镜头」，剧本标题下方为按集瘦进度（思考默认折叠，不展示 JSON）；完成后 Toast。规划中禁用「同步至剧集工坊」。全部任务增加「镜头规划」Tab，可跳回 `/director2/projects/:id/content?doc=`。`ai_pipeline` 仍不入队。
-- 受影响文件：`shot_plan_job_service.py`、`project_detail_service.py`、`project_router.py`、`episode_shot_planner.py`、`main.py`、`ContentLibraryPane.tsx`、`JobsCenterPane.tsx`、`shot-plan-live.ts`、`director2-job-types.ts`、对应测试与三份主文档、`docs/API.md`、`docs/导演台流程与界面结构.md`。
-- 兼容性：不改表结构、端口或 ComfyUI。导入接口仍 200；规划从同步改为后台任务。
-- 验证命令：`python -m unittest backend.tests.test_shot_plan_job backend.tests.media_studio_test_storyboard_images backend.tests.test_episode_shot_planner`；`pnpm --dir frontend exec vitest run src/director2/shot-plan-live.test.ts src/director2/director2-job-types.test.ts src/director2/paths.test.ts`。
-- 回滚方式：还原上述文件并重启工作台。
-
-## 2026-09-18 同步剧集工坊不再补跑镜头规划
-
-- 变更原因：旧稿点「覆盖并同步」会在同一 HTTP 请求里逐集调大模型规划出片镜。6 集可能跑十几分钟，Vite 代理 120 秒先断开，弹窗却一直转圈。
-- 当前基线：`POST …/transfer-episodes` 只把内容库已有 `shots` 写成工坊 beats。规划走导入后的 `shot_plan` 任务，不在同步请求里做。开发代理超时改为 15 分钟。
-- 受影响文件：`project_detail_service.py`、`ContentLibraryPane.tsx`、`vite.config.ts`、对应测试与三份主文档、`docs/API.md`、`docs/导演台流程与界面结构.md`。
-- 兼容性：不改表结构、端口或 ComfyUI。未规划文档同步解析器镜头；需要规划时请重新导入。
-- 验证命令：`python -m unittest backend.tests.media_studio_test_storyboard_images`。
-- 回滚方式：还原上述文件并重启工作台。
-
-## 2026-09-18 导入按集规划出片镜头，生成 H3 不再程序拆镜
-
-- 变更原因：导入只正则抄写 `### 镜头`，生成 H3 时再用口型/内心/近景规则把一条剧情镜炸成三条，既不准也太晚。集数已写在台本 `# 第N集` 里，不该让大模型再切集。
-- 当前基线：解析器仍只认 `# 第N集`（无集头则整篇第 1 集），每集补 `body`。粘贴/文件导入在 `create_document` 只解析落库，再入队 `shot_plan` 逐集调用 `LlmService.plan_episode_shots`（单镜 5–15 秒），覆盖 `shots` 并标记 `shots_source=llm`；失败保留解析器镜头并写 logs，不让整单失败。`input_mode=ai_pipeline` 跳过规划。同步工坊只拷贝文档已有出片镜，不再补跑规划。`POST …/h3-prompt` 点哪条入队一个任务，不再 `should_split_beat`；工坊已有拆开镜仍可 `merge_as_one`。澄清题 `shots_per_episode` 说明改为导入时规划镜头。
-- 受影响文件：`script_parser.py`、`episode_shot_planner.py`、`llm_service.py`、`project_detail_service.py`、`h3_take_split.py`、内容库/澄清题前端、对应测试与三份主文档、`docs/API.md`、`docs/导演台流程与界面结构.md`。
-- 兼容性：不改表结构、端口或 ComfyUI。未规划文档同步解析器镜头；AI 流水线文档不二次拆镜。
-- 验证命令：`python -m unittest backend.tests.test_standard_script_parser backend.tests.test_episode_shot_planner backend.tests.media_studio_test_storyboard_images backend.tests.test_h3_coverage`；`pnpm --dir frontend exec vitest run src/director2/director2-stage-choices.test.ts`。
-- 回滚方式：还原上述文件并重启工作台。
-
-## 2026-09-18 内容库同步剧集工坊可覆盖或只补新集
-
-- 变更原因：内容库可保存多份剧本，但「同步至剧集工坊」原先只改 `title` / `script_text` / `shots_count`，不重写 `data_json.beats`；工坊详情只要已有 beats 就不会按新剧本重建，同一部剧再导入看起来像没同步。
-- 当前基线：`POST /api/projects/{project_id}/documents/{doc_id}/transfer-episodes` JSON `{ mode }`，缺省 `overwrite`。覆盖按本剧本重写对应集的镜头（新 beat id，不带旧草图/视频），并删除这份剧本里没有的旧集。`append` 跳过已有集号，只创建还没有的集。工坊为空时前端直接覆盖；已有集时弹出单选「覆盖已有集数 / 只补新集」。
-- 受影响文件：`project_detail_service.py`、`project_router.py`、`frontend/src/director2/api.ts`、`ContentLibraryPane.tsx`、`EpisodeWorkshopPane.tsx`、`backend/tests/media_studio_test_storyboard_images.py`、三份主文档、`docs/API.md`、`docs/导演台流程与界面结构.md`。
-- 兼容性：不改表结构、端口或 ComfyUI。旧客户端不传 `mode` 时按覆盖处理（含重写 beats）。
-- 验证命令：`python -m unittest backend.tests.media_studio_test_storyboard_images`；`pnpm --dir frontend exec tsc -b --pretty false`。
-- 回滚方式：还原上述文件并重启工作台。
-
-## 2026-09-18 半解说包暂时旁路本地 H3 装箱
-
-- 变更原因：中文八块分秒是 Hub 给 MiniMax Design 的导演文档，不是本地 `MiniMaxH3Director` 出片格式。`polish_ref2va` / `prepare_generated_prompt` 会把 GPT 英文六段盖成骨架 + 中文 `00:00–` + 灌水句 + 轿厢句。
-- 当前基线：配方 `packing_overrides.skip_program_pack`。半解说包临时为 `true`。打开后：`polish_ref2va` 只有合法 `authored_en_prompt`（六段标题且校验通过）才出片，不再 `render_ref2va` + 灌时间码；英文缺失、无六段标题或校验失败则任务失败，不回退无时间码骨架、不覆盖 Beat。`generate_h3_prompt` 与双稿写稿不再 `prepare` / overlay / 第二次装箱 LLM。工坊 `h3_prompt` 落库与出片规范化 `<Picture>` / `<Subject>` 和六段 `name:` 标题。校验放宽到六段标题、台词逐字、`<Picture n>`，280 英文词不再挡短稿。中文分秒仍写入 `timestamped_zh_prompt`。未绑技能包仍走默认程序装箱。把 `meta.yaml` 该行改回 `false` 即恢复。
-- 受影响文件：`skill_packs/recipe.py`、`handlers.py`、半解说包 `meta.yaml`、`llm_service.py`、`h3_prompt_job_service.py`、`episode_video_service.py`、对应测试与三份主文档、`docs/API.md`。
-- 兼容性：不改四阶段 ID、表结构、端口或 ComfyUI。默认配方不受影响。
-- 验证命令：`python -m unittest backend.tests.media_studio_test_h3_video backend.tests.test_skill_packs`。
-- 回滚方式：半解说包 `skip_program_pack` 改回 `false`，或还原上述文件。
-
-## 2026-09-18 工坊生成提示词直播思考与正文
-
-- 变更原因：工坊「生成 H3 提示词」虽已对流式读取上游，界面仍只显示「正在生成…」，看不到 GPT-5 思考过程和逐字成稿。
-- 当前基线：上游 SSE 把 `reasoning_content` / `<think>` 与正文分开回调。`h3_prompt` 任务经 `GET /api/projects/{project_id}/jobs/{job_id}/events` 推送 `status` / `reasoning` / `delta` / `done`。工坊素材组按 beautifului Thinking + Streaming Text 语法直播（可折叠思考轨迹、正文 blur-in 与光标）。任务 payload 另存 `stream` 快照，轮询可兜底。不改表结构。
-- 受影响文件：`llm_client.py`、`llm_service.py`、`h3_prompt_job_service.py`、`project_router.py`、工坊前端直播组件、对应测试与三份主文档、`docs/API.md`、`docs/导演台流程与界面结构.md`。
-- 兼容性：导演台既有 `on_chunk` 仍只收正文。无思考字段的模型只直播正文。
-- 验证命令：`python -m unittest backend.tests.test_llm backend.tests.media_studio_test_h3_video`；`pnpm --dir frontend exec vitest run src/director2/workshop-prompt-live.test.ts`。
-- 回滚方式：还原上述文件并重启工作台。
-
-## 2026-09-18 写稿看图走多模态 LLM，工坊一次产出中英双稿
-
-- 变更原因：工坊第一次看图走独立弱 VLM，装箱再走纯文本 LLM；`gpt-5.6-sol` 配在 LLM 页也看不到图。看图失败还会静默改成纯文本。
-- 当前基线：`vision_runtime.py` 统一解析。写稿/润色（工坊 H3、生成页优化、导演台最终润色）优先用名称可看图的 LLM，否则用已启用的 VLM；7B 等纯文本模型不发 `image_url`。反推/拉片/主体分析仍默认 VLM，VLM 未开且 LLM 可看图时才回退 LLM。工坊一次多模态请求按 `<<<ZH>>>` / `<<<EN>>>` 同时写中文八块和英文六段；英文通过校验则跳过第二次 `_request_h3_prompt`。半解说包 `skip_program_pack` 时中文或英文未过即任务失败；未绑包时中文过、英文不过仍可用 `polish_ref2va` 六段壳叠加细节。任务记录 `vision_status`（`used` / `failed_text_fallback` / `unavailable`），工坊提示词旁显示看图状态。`GET /api/llm/status.supports_vision` 表示写稿路径能否附图。VLM 页可复用 LLM 凭据（默认关）。本地 H3 仍只吃角色卡、场景卡、起幅。
-- 受影响文件：`vision_runtime.py`、`llm_service.py`、`skill_packs/handlers.py`、`vlm_provider.py`、`llm_provider.py`、`models.py`、`main.py`、管理页 LLM/VLM、工坊前端、对应测试与三份主文档、`docs/API.md`、`docs/导演台流程与界面结构.md`。
-- 兼容性：不改技能包四阶段 ID；不把整张三联送进本地 H3。`vlm_provider_settings.use_llm_credentials` 默认 0。未绑技能包仍走默认程序装箱。
-- 验证命令：`python -m unittest backend.tests.test_vision_runtime backend.tests.test_skill_packs backend.tests.media_studio_test_h3_video backend.tests.test_llm backend.tests.test_vlm`；`pnpm --dir frontend exec vitest run src/director2/workshop-vision-status.test.ts`。
-- 回滚方式：还原上述文件并去掉 `use_llm_credentials` 列。
-
-## 2026-09-18 工坊生成提示词走流式并识别中转站 504
-
-- 变更原因：自定义中转站写长 H3 提示词时 nginx 返回 HTML `504 Gateway Time-out`，工坊任务把整页 HTML 当成失败原因。
-- 当前基线：工坊 `LlmService.chat_text` 与看图写作 `chat_on_endpoint` 改走 `OpenAICompatibleClient`，流式读取以免中转站 60 秒掐断；GPT-5 / o 系列测试外的长写使用 `reasoning_effort=low`，并与连接测试一样不传 `temperature`。504/网关超时改写为中文说明，超时会自动再试一次。
-- 受影响文件：`llm_client.py`、`llm_service.py`、`vision_runtime.py`、对应测试与三份主文档。
-- 兼容性：不改表结构、端口或 ComfyUI。Qwen 等非 GPT-5 模型不传 `reasoning_effort`。
-- 验证命令：`python -m unittest backend.tests.test_llm backend.tests.media_studio_test_h3_video`。
-- 回滚方式：还原上述文件并重启工作台。
-
-## 2026-09-18 LLM 测试连接改用完整创作请求
-
-- 变更原因：自定义 OpenAI 兼容中转站能拉 `/v1/models`，但「测试连接」发送「请仅回复两个字：收到」会被上游判为非法短输入 / 心跳探测（HTTP 400）。
-- 当前基线：LLM / VLM「测试连接」只发一句略长的身份询问（「你好，你是什么模型」），模型有回复即成功；`max_tokens` 为 128。GPT-5 / o 系列不传 `temperature`、改用 `max_completion_tokens`，测试时带 `reasoning_effort=none`。若上游仍返回 short-input / heartbeat probing，错误文案说明「目录可通 ≠ 对话可通」。
-- 受影响文件：`backend/app/llm_client.py`、`backend/tests/test_llm.py`、`frontend/src/admin/LlmProviderSettings.tsx`、三份主文档。
-- 兼容性：不改数据库、端口、ComfyUI 或已保存的 LLM 配置。
-- 验证命令：`python -m unittest backend.tests.test_llm`。
-- 回滚方式：还原上述文件并重启工作台。
-
-## 2026-09-18 工坊 LLM 写中文分秒稿并忠实装箱
-
-- 变更原因：半解说包工坊只把 heading/action/camera/dialogue 填进官方八块，没有 LLM 看三联写分秒；后面又按「一句对白一个运镜」重排，对不上 Design 成稿。
-- 当前基线：绑定半解说包时，`write_timestamped_zh_prompt` 用 LLM 按官方第 8 / 8.1 步与八块模板写中文分秒稿（管理后台 VLM 启用时附角色卡、场景卡、整张三联或左中右裁切）。校验失败重试一次，再失败则任务失败，不回退骨架填空、不覆盖 Beat。有 `timestamped_zh_prompt` 时六段装箱以中文稿为 `detailed_description` 唯一调度权威：`render_ref2va` 不再一句一运镜，`build_packing_user_prompt` 不再下发 COVERAGE LANDINGS 重写指令，`prepare_generated_prompt` 不再把 tilt-up / push-in 整句硬插到 `<d>` 前（门禁修补仍保留）。`packing_overrides.faithful_zh_pack=true`。R2V 末槽仍是起幅，不送整张三联。覆盖合同只在生成后校验，失败只 LLM 重装箱。
-- 受影响文件：`backend/app/skill_packs/handlers.py`、`recipe.py`、`llm_service.py`、`h3_prompt_builder.py`、`half-narrated-live-action-short-drama/meta.yaml`、对应测试与三份主文档、`docs/API.md`。
-- 兼容性：未绑技能包仍走默认程序装箱与覆盖硬插入。不改表结构、端口或 ComfyUI 节点。
-- 验证命令：`python -m unittest backend.tests.test_skill_packs backend.tests.media_studio_test_h3_video`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-18 工坊官方 H3 模板填稿与导台2 章节注入
-
-- 变更原因：半解说包已换成 Hub 原文，但工坊仍可能重建八块稿、R2V 只送角色+场景；导台2 四阶段若按正文关键词截 SKILL.md 会灌进无关章节。
-- 当前基线：工坊 `workshop_shot` 按官方 `h3-video-prompt-template.md` 填中文分秒稿（时间码从本镜 `00:00` 起），再程序润色六段 Ref2VA。R2V 槽位为角色卡 + 场景卡 + 三联**起幅**；有起幅时出片参考图末槽送起幅，整张三联不上传。生成提示词会把 `timestamped_zh_prompt` 写回 Beat。导台2 仍是 `script → assets → episodes → storyboard`，`inject_craft` 按官方标题注入对应章节：剧本双通道（对白/画面分离）、白底 16:9 角色/场景卡、镜头合同 5–15 秒；不注入 Seed Audio。
-- 受影响文件：`backend/app/skill_packs/handlers.py`、`runner.py`、`context.py`、`h3_prompt_builder.py`、`llm_service.py`、`h3_prompt_job_service.py`、`episode_video_service.py`、`director_craft/references.py`、`backend/tests/test_skill_packs.py`、`backend/tests/media_studio_test_h3_video.py` 与三份主文档、`docs/API.md`。
-- 兼容性：未绑技能包仍走默认程序装箱与角色+场景参考图。不改表结构、端口或 ComfyUI 节点。
-- 验证命令：`python -m unittest backend.tests.test_skill_packs backend.tests.media_studio_test_h3_video backend.tests.media_studio_test_storyboard_images`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-18 半解说包改用 Hub 官方原文，三联母图只送起幅
-
-- 变更原因：磁盘上的半解说包仍是重建稿；官方 Hub 包定位后，要用原文约束剧本/定妆/分镜，并避免本地 H3 把 16:9 三联插值成一条画面。
-- 当前基线：`backend/app/skill_packs/half-narrated-live-action-short-drama/` 使用 Hub `v1.0.1` 的 `SKILL.md` 与 `h3-video-prompt-template.md`（`@Image` 改为 `<Picture n>`），`SOURCE.md` 标明路径与适配。`confirm_format` 为 9:16、H3 **5–15** 秒、分辨率 `user-confirmed`（2K / 768P）。工坊 `workshop_shot` 仍为三联 → 裁切 → 填官方模板 → 六段润色 → 绑槽位。`StoryboardImageService` 新增 `stage=triptych`：16:9 / 2K 母图，完成后写 `triptych_url` 并裁切 `triptych_panels.start|mid|end`；R2V 只推进起幅。`POST .../generate-triptych` 入队。提示词任务默认仍不入队三联生图。不做 Seed Audio。
-- 受影响文件：`backend/app/skill_packs/`、`storyboard_image_service.py`、`episode_image_prompts.py`、`h3_prompt_job_service.py`、`project_detail_service.py`、`project_router.py`、工坊前端、`backend/tests/test_skill_packs.py` 与三份主文档、`docs/API.md`。
-- 兼容性：未绑技能包仍走默认程序装箱。不改表结构、端口或 ComfyUI 节点。已有 Beat 无三联字段时行为与原先一致。
-- 验证命令：`python -m unittest backend.tests.test_skill_packs backend.tests.media_studio_test_h3_video backend.tests.media_studio_test_storyboard_images`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-18 技能包步骤注册表与项目 extra.skill_pack_id
-
-- 变更原因：Plaza 短剧模板需要整条制作配方，但不能让 LLM 当 Design Agent 自由调工具；中止前的注册表代码已在磁盘上，需要补完接线而不是推倒重写。
-- 当前基线：`backend/app/skill_packs/` 扫描包目录 `meta.yaml`，步骤 id 必须已在 Python handler 注册。项目 `settings_json.extra.skill_pack_id` 绑定配方（空为默认程序装箱）。工坊 Ref2VA 走 `SkillPipelineRunner`；H3 `packing_system_prompt` 读取配方 `packing_overrides`（默认仍禁止时间码与多段运镜）。导台2 四阶段 ID 不变，只在绑定技能包时 `inject_craft`。`GET /api/skill-packs` 列出配方。提示词任务默认不入队三联生图。
-- 受影响文件：`backend/app/skill_packs/`、`project_service.py`、`llm_service.py`、`h3_prompt_job_service.py`、`h3_prompt_builder.py`、`ai_generation_service.py`、`director_agents.py`、`llm_minimax_skills.py`、`llm_client.py`、`llm_provider.py`、`models.py`、`main.py`、`api_documentation.py`、`frontend/src/director2/api.ts`、`backend/tests/test_skill_packs.py` 与三份主文档、`docs/API.md`。
-- 兼容性：未绑技能包的项目仍走默认 `render_ref2va_default`；不改表结构、端口或 ComfyUI 节点。未知 `skill_pack_id` 创建/更新项目或优化提示词返回 400。
-- 验证命令：`python -m unittest backend.tests.test_skill_packs backend.tests.media_studio_test_h3_video`。
-- 回滚方式：还原上述文件即可；已写入 extra 的项目可把 `skill_pack_id` 清空。
-
-## 2026-09-17 工坊 H3 参考图权威与确定性校验
-
-- 变更原因：Subject 行仍可能抄小传，CAST LOCK 进六段，场景图被当成站位锁；覆盖/内心闭嘴/运镜落点靠模型自觉，独立审片和 I2VA 首尾帧还不能当 v1 前提。
-- 当前基线：工坊编译按 `character_ids` / 上传顺序写短 Subject：角色 `<Picture n>` 只锁身份、不迁移姿势；场景 Picture 声明不锁站位。资产索引只映射编号与资产，不把造型小传写进装箱 user 或六段。`_validate_h3_prompt` / `validate_prompts` 用正则检查覆盖主体是否在内心段、`follows his gaze`、内心是否开口、已站定是否写开门、上摇/推近落点。独立 LLM 审片、失败 retake、I2VA 首尾帧控制等级仍下一波。
-- 受影响文件：`director_craft/references.py`、`director_craft/coverage.py`、`h3_prompt_builder.py`、`llm_service.py`、`h3_prompt_job_service.py`、`llm_minimax_skills.py`、对应测试与三份主文档。
-- 兼容性：不改表结构或 API；`h3_prompt_source=manual` 仍按原文出片。重新点「生成 H3 提示词」即可换上身份短定义。
-- 验证命令：`python -m unittest backend.tests.media_studio_test_h3_video backend.tests.test_h3_coverage`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-17 工坊 H3 从动作编译并可拆出片镜
-
-- 变更原因：工坊仍从文学 visual_prompt 抠 `follows his gaze`，口型、内心钉构图和二次运镜抢同一次采样；`shots_per_episode=6` 被当成硬顶。
-- 当前基线：工坊「生成 H3 提示词」从 Beat 的动作/运镜/台词编译六段 Ref2VA（官方 `tilts up/down|pushes in` + `with small amplitude at slow speed`；内心钉胸腰闭嘴；最后开口才推近）。旧英文 visual_prompt 只作补丁，不再默认文学 gaze。`h3_prompt_source=manual` 仍按原文出片。同一剧情镜若同时有开口对白、内心覆盖和第二次运镜，当时默认拆成多条出片镜（`parent_beat_id` + `take_role`，`story_shot` 保留剧情号）；`POST …/h3-prompt` 可带 `merge_as_one=true` 合并回一条再生成。剧本/分镜只加一屏覆盖合同，不新增 Markdown 标签。`shots_per_episode` 只作节奏建议。**2026-09-18 起**：生成 H3 不再调用 `should_split_beat`，出片镜改在导入时按集规划，见文首。
-- 受影响文件：`director_craft/coverage.py`、`h3_prompt_builder.py`、`h3_take_split.py`、`project_detail_service.py`、`llm_minimax_skills.py`、工坊前端、对应测试与三份主文档、`docs/API.md`、`docs/导演台流程与界面结构.md`。
-- 兼容性：不改表结构；旧 Beat 无 take 字段时仍按单镜生成。重新点「生成 H3 提示词」即可拆镜或覆盖旧六段。
-- 验证命令：`python -m unittest backend.tests.media_studio_test_h3_video backend.tests.test_h3_coverage backend.tests.test_director_clarify`；`pnpm --dir frontend exec vitest run src/director2/workshop-beat-label.test.ts`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-17 工坊 H3 提示词支持手动编辑
-
-- 变更原因：工坊素材组提示词面板只读，外部 AI 写好的六段无法贴回本镜。
-- 当前基线：`PUT …/beats/{beat_id}` 可写 `h3_prompt` 与 `h3_prompt_source`。素材组可编辑、粘贴并保存；系统生成仍走原任务并标记 `generated`。手动保存标记 `manual`，出片只规范化 `<Picture>`/`<Subject>` 大小写，不再 `prepare` 改写正文，也不因厚度/对白校验失败而重渲染该镜。
-- 受影响文件：`EpisodeWorkshopPane.tsx`、`episode-workshop.css`、`api.ts`、`project_detail_service.py`、`h3_prompt_job_service.py`、`episode_video_service.py`、`media_studio_test_h3_video.py`、三份主文档、`docs/API.md` 与 `docs/导演台流程与界面结构.md`。
-- 兼容性：不改表结构；旧 Beat 无 `h3_prompt_source` 时仍走生成路径的 prepare + 校验。
-- 验证命令：`python backend/tests/media_studio_test_h3_video.py`；`pnpm --dir frontend exec vitest run src/director2/h3-prompt-display.test.ts`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-17 内心戏画面停在被看的人身上
-
-- 变更原因：抽帧显示「浓妆艳抹 / 黑色小短裙」时画面是沙丽丽胸腰铺满竖屏（吴耐不出画）；生成片却先推吴耐近景，变成双人中景再切他的脸。
-- 当前基线：内心节拍只接下摇/钉住对方身子，并写明衣服铺满画面、思考者不出画；推思考者近景放在内心 `<d>` 之后。动作与 PERFORMANCE 按「画面停在谁身上」写，不先写「推到谁脸上」。
-- 受影响文件：`h3_prompt_builder.py`、`media_studio_test_h3_video.py`、`tmp/huajia/花甲正少年-剧本.md`、三份主文档与 `docs/导演台流程与界面结构.md`。
-- 兼容性：不改表结构或 API；重新点「生成 H3 提示词」覆盖旧六段。
-- 验证命令：`python -m unittest backend.tests.media_studio_test_h3_video`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-17 内心戏把视线下摇接到被看的人身上
-
-- 变更原因：镜头 1 吴耐内心「浓妆艳抹」时，程序按 FIFO 把「推房东 + 下摇衣服」捆成一句，PERFORMANCE 里「顺着他的视线下摇过红吊带和短裙」被丢掉，画面停在吴耐脸上。
-- 当前基线：内心节拍优先使用 gaze / tilt-down-outfit 运镜，可先落到思考者近景再顺着视线看到对方衣服；最后一句开口优先 push back。不是切到对方主观视角。
-- 受影响文件：`h3_prompt_builder.py`、`media_studio_test_h3_video.py`、三份主文档与 `docs/导演台流程与界面结构.md`。
-- 兼容性：不改表结构或 API；重新点「生成 H3 提示词」覆盖旧六段。
-- 验证命令：`python -m unittest backend.tests.media_studio_test_h3_video`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-17 工坊 Ref2VA 拆开工坊模板再渲染时间轴
-
-- 变更原因：按句顺序装箱会把人物小传写进 Subject、把构图说明当运镜、把 PERFORMANCE 英文复述整段堆在开口后面，内心也会出现两句 thinks。
-- 当前基线：`<Subject n>` 只锚参考图，不抄角色小传。COMPOSITION 按 then 切开，一句运镜接一句锁定台词；LOCATION/LIGHTING/CAST LOCK 作锁定层；PERFORMANCE 里的英文台词复述、花字旁注和 Lip-sync 粘贴丢掉。音效从 SYNCHRONIZED SOUND 写入 overall_soundscape。
-- 受影响文件：`h3_prompt_builder.py`、`media_studio_test_h3_video.py`、三份主文档。
-- 兼容性：不改表结构或 API；重新点「生成 H3 提示词」覆盖旧六段。
-- 验证命令：`python -m unittest backend.tests.media_studio_test_h3_video`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-17 工坊 Ref2VA 由程序渲染 [Shot 1]
-
-- 变更原因：让模型写六段正文再靠规则修补，会出现自造场景标签、重复 thinks、开口后再推镜；继续加正则只会换皮复发。
-- 当前基线：工坊「生成 H3 提示词」和出片回退的 Ref2VA 不再调大模型写时间轴。程序按参考图写 `<Subject n>`（不抄人物小传），按剧本写入锁定 `<d>`，COMPOSITION 运镜句与台词交错，冻结放最后。LOCATION/LIGHTING/CAST LOCK 保留为锁定层，不把 PERFORMANCE 英文复述当正文。T2VA/I2VA 仍走装箱。不安装 open-h3-ir，不接官方 Context-IR。
-- 受影响文件：`h3_prompt_builder.py`、`llm_service.py`、`media_studio_test_h3_video.py`、三份主文档与 `docs/导演台流程与界面结构.md`。
-- 兼容性：不改表结构或 API；点「生成 H3 提示词」即可覆盖旧六段。厚草稿不依赖大模型。
-- 验证命令：`python -m unittest backend.tests.media_studio_test_h3_video`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-17 工坊 H3 对白按 open-h3-ir 占位渲染
-
-- 变更原因：禁止模型写 `<d>` 后再整段删 `says`、把锁定台词接到 `[Shot 1]` 末尾，会把运镜撕成 `medium-clos in a casual young female voice`，冻结也跑到开口之前。
-- 当前基线：装箱只把 `{{D1}}` token 放在对应运镜节拍，编号对照单独写、禁止抄进正文；(Sn) 必须等于 `<Subject n>`，场景只用 `<Subject n>`。`fill_speech_placeholders` 填回锁定开口/内心，清掉 `then speaks` / `spoken lip-sync —` / `speaks with` 残句、错位 hold 和 `<Location n>`。多句对白若把全部运镜堆在开口前会校验失败并重写 `[Shot 1]`。不接入 open-h3-ir 的 Comfy 节点。
-- 受影响文件：`h3_prompt_builder.py`、`media_studio_test_h3_video.py`、三份主文档、`docs/API.md` 与 `docs/导演台流程与界面结构.md`。
-- 兼容性：不改表结构或 API；重新生成即可。不安装 open-h3-ir，不新增 ComfyUI。
-- 验证命令：`python -m unittest backend.tests.media_studio_test_h3_video`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-17 工坊 H3 对白由程序锁进 [Shot 1]
-
-- 变更原因：装箱后模型仍在英文正文里写 `<d>`，把「大爷」写成「八字」，吴耐开口留在散文里，`[Shot 1]` 合同缺句。汉字已在任意标签里就不补说话人合同。
-- 当前基线：`prepare_generated_prompt` 先删掉模型写的全部 `<d>` 和正文里的锁台词汉字，再按剧本演出顺序写入 `[Shot 1]`（开口 / 闭嘴内心交错）。Packer 禁止输出 `<d>`。校验拒绝多余标签和顺序错误。
-- 受影响文件：`h3_prompt_builder.py`、`llm_service.py`、`media_studio_test_h3_video.py`、三份主文档与 `docs/API.md`。
-- 兼容性：不改表结构；重新生成或出片复用时覆盖模型假台词。
-- 验证命令：`python -m unittest backend.tests.media_studio_test_h3_video`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-17 工坊 H3 收拢英文夹杂的复读台词
-
-- 变更原因：第一集第二镜「啊？大爷你不要房租？该不会想让我那啥吧？我是正经人，卖艺不卖身的。」生成失败。动作把一句台词拆成多段，模型装箱时夹在英文中间；校验按汉字序列判定复读，旧收拢只删连续原文，Lip-sync 英文正则又因非贪婪+可选结尾只删了前缀。
-- 当前基线：`collapse_repeated_speech` 按汉字序列从 `<d>` 以外删掉同一句；`_flexible_line_re` 允许分句之间夹非汉字。草稿清洗会删 Lip-sync 整段和 4 字以上分句。生成、落库、出片仍先 `prepare_generated_prompt` 再校验。
-- 受影响文件：`h3_prompt_builder.py`、`media_studio_test_h3_video.py`、三份主文档。
-- 兼容性：不改表结构或 API；已失败任务点「生成 H3 提示词」重试即可。
-- 验证命令：`python -m unittest backend.tests.media_studio_test_h3_video`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-17 工坊 H3 提示词按 MiniMax Design 装箱
-
-- 变更原因：工坊「生成 H3 提示词」把已有厚 `visual_prompt` 交给模型后，system 仍要求「展开 320 词」另写一场戏；校验失败再整份重写。质量在第二跳丢失，出片回退 `H3PromptBuilder.build_prompts` 也会对冲工坊结果。
-- 当前基线：Ref2VA system 改为 packer 短合同（官方 Workflow/Output Rules/Tips + Complete Example + 标签纪律）。清洗后的英文草稿放进 `SOURCE VISUAL DRAFT` 作为画面正文权威；厚草稿只装箱保住构图/光/调度/运镜/禁止项，薄草稿只补缺失的 camera/lighting/sound/时序。有参考图时 `subject_definitions` 写 appearance from `<Picture N>`，正文不再小说式重描五官。草稿或 `aspect_ratio` 已写 9:16/16:9 则原样保留。校验失败只修合同项（`Keep the same detailed_description; only fix these contract issues.`），禁止 Rewrite the complete prompt。出片回退走同一套装箱 user。词数仍是输出门槛，不再当改写压力。
-- 受影响文件：`llm_service.py`、`h3_prompt_builder.py`、`episode_video_service.py`、`EpisodeWorkshopPane.tsx`、`media_studio_test_h3_video.py`、三份主文档与 `docs/导演台流程与界面结构.md`。
-- 兼容性：不改表结构、工坊默认 16:9、导演台四步流程或 MiniMax Design 产品接入。已保存超薄 `h3_prompt` 出片时仍会装箱重写。
-- 验证命令：`python -m unittest backend.tests.media_studio_test_h3_video`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-17 工坊 Director 整集直出也可生成选中镜头
-
-- 变更原因：H3 Director 加速版（整集直出）镜头卡没有勾选，「一键生成视频」只会提交 1 个整集 Timeline；用户想先出某一镜时只能改用逐镜工作流。
-- 当前基线：「一键生成视频」在 Director 下仍是 1 个 `render_scope=episode` 任务。镜头卡始终可勾选；「生成选中」把 `beat_ids` + `force` 交给同一 `POST …/generate-video`。Director 把勾选镜放进 **1 个** Timeline 任务（多镜作为同一 Comfy graph 的分段，超 6 段/1152 帧才在该任务内再切 chunk），`render_scope=selection`（一镜仍是 `shot`）。成片按镜拆开写入各 Beat `video_url`。逐镜工作流仍是每镜一个 graph 任务。未勾选时 Director 仍一次出整集。合成 Tab 在各镜都有 `video_url` 时可拼接，Director 直出的分集成片仍直接播放。
-- 受影响文件：`episode_video_service.py`、`EpisodeWorkshopPane.tsx`、`media_studio_test_h3_video.py`、三份主文档与 `docs/导演台流程与界面结构.md`。
-- 兼容性：不改表结构、端口或节点 ID；不传 `beat_ids` 的 Director 一键生成行为不变。
-- 验证命令：`python -m unittest backend.tests.media_studio_test_h3_video`、`pnpm --dir frontend test`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-17 工坊 H3 先补全再校验
-
-- 变更原因：模型输出常缺句号、漏 `<Picture N>`、同一句中文再抄一遍。旧链路先按原文精确匹配校验，失败则不跑 normalize；宽松正则又把标点变体计成复读，同一镜同时报 missing 和 duplicated。
-- 当前基线：`generate_h3_prompt`、落库 `_finalize_prompt`、出片 `_workshop_prompts_usable` 都先 `H3PromptBuilder.prepare_generated_prompt`（规范化标题与参考标签、补合同行、按汉字收拢重复台词、内心改闭嘴画外音），再校验。逐字与唯一性比较汉字序列，`<Picture N>` 大小写不敏感。
-- 受影响文件：`h3_prompt_builder.py`、`llm_service.py`、`h3_prompt_job_service.py`、`episode_video_service.py`、`media_studio_test_h3_video.py`、三份主文档与 `docs/API.md`。
-- 兼容性：不改表结构；重新生成或出片复用时自动补标签并去掉第二份中文。
-- 验证命令：`python -m unittest backend.tests.media_studio_test_h3_video`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-17 工坊 H3 内心不口型同步、中文台词不复读
-
-- 变更原因：第一镜内心「浓妆艳抹，昼伏夜出，红色吊带，黑色小短裙」被动作、visual_prompt、video_prompt_zh、对白原文、多轮对白各贴一遍，且 `吴耐（内心）` 被当成必须 `<d>` 口型同步的开口台词；重新生成还会把旧提示词整段塞回 user。成品里同一句中文出现两次。
-- 当前基线：`H3PromptBuilder.split_spoken_and_inner` 把「内心/旁白/画外音」从开口对白里拆出。组装 user 时剥掉「本镜对白必须口型同步 / Lip-sync the exact Chinese line(s)」粘贴块，并跳过与动作重复的 `video_prompt_zh`；不再把 `existing_prompt` 交给模型。校验要求开口台词与内心原文各只出现一次，内心必须闭嘴画外音、禁止口型同步。生成结果的补标签与收拢复读见上一条 `prepare_generated_prompt`。
-- 受影响文件：`h3_prompt_builder.py`、`llm_service.py`、`h3_prompt_job_service.py`、`EpisodeWorkshopPane.tsx`、`media_studio_test_h3_video.py`、三份主文档与 `docs/API.md`。
-- 兼容性：不改表结构；旧 Beat 动作里若仍粘着整段台词，生成时会剥掉。已保存的复读提示词需重新生成。
-- 验证命令：`python -m unittest backend.tests.media_studio_test_h3_video`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-16 云端 LLM 测试连接等待推理模型
-
-- 变更原因：自定义 OpenAI 兼容接口能拉到 `/v1/models`，但「测试连接」只等 15 秒并只给 8 个 completion token。GPT-5 / R1 等推理模型和中转站首字经常超过 15 秒，被误报成连接失败。
-- 当前基线：LLM / VLM「测试连接」统一等待 90 秒（本地冷启动与云端推理模型相同）。探测对话使用 256 个 token，避免思考过程把额度吃光后写不出「收到」。超时文案区分「目录可通 ≠ 对话可通」。
-- 受影响文件：`backend/app/llm_client.py`、`llm_provider.py`、`vlm_provider.py`、`backend/tests/test_llm.py`、`frontend/src/admin/LlmProviderSettings.tsx`、三份主文档。
-- 兼容性：不改数据库、端口、ComfyUI 或已保存的 LLM 配置；快模型仍会立刻返回。
-- 验证命令：`python -m unittest backend.tests.test_llm`。
-- 回滚方式：还原上述文件并重启工作台。
-
-## 2026-09-16 出片复用工坊 H3 提示词前先 normalize
-
-- 变更原因：工坊已生成的 Ref2VA 只缺 `<Subject 3>` 或 `<d>[Chinese]` 标签时，出片校验直接失败并现场再调一次 LLM；任务详情又只读 `shots[].prompt`，工坊已有 `h3_prompt` 会被显示成「提示词尚未生成」。
-- 当前基线：`EpisodeVideoService._workshop_prompts_usable` 先走与现场生成相同的 `H3PromptBuilder._normalize_prompt`（补 Subject/Picture 合同行、对白标签、hold 句），再跑 `validate_prompts`。通过则 `prompt_source=workshop_material`，跳过 `prompt_generation` 调 LLM。过薄或对白对不上仍重写。`H3PromptJobService` 落库前同样 normalize。全部任务详情读 `prompt || h3_prompt`。
-- 受影响文件：`episode_video_service.py`、`h3_prompt_job_service.py`、`JobsCenterPane.tsx`、`director2-job-types.ts`、对应测试与三份主文档。
-- 兼容性：不改表结构与 jobs API 字段；超薄旧提示词仍会重写。
-- 验证命令：`python -m unittest backend.tests.media_studio_test_h3_video`、`pnpm --dir frontend exec vitest run src/director2/director2-job-types.test.ts`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-16 剧集工坊时长与 H3 接入导演台1 timing 预算
-
-- 变更原因：工坊 Beat 常存 `video_duration=5`，H3 只加载官方 `h3-prompt-writing`，导演台1 的 Seedance timing skill 没有接到出片链，厚调度会被压进 5 秒。
-- 当前基线：`resolve_shot_duration_sec` 按对白+调度抬高 2–15 秒（不缩短用户更长设定），工坊打开分集、落库 Beat、「生成 H3 提示词」都会写回 `video_duration`。`LlmService` / `H3PromptBuilder` 注入 `build_workshop_h3_timing_rules`（与导演台1 `load_shot_timing_excerpt` 同一套预算：约 4 字/秒、2–3 秒一拍、禁止 5 秒塞走位+转身+长对白），但 Ref2VA 禁止 `At HH:MM.SSS` 时间码。H3 按已匹配的 N 秒写 `[Shot 1]`，不再写死 8 秒。不复刻导演台1 那轮改 JSON `promptText` 的 LLM 时长润色。
-- 受影响文件：`backend/app/dialogue_timing.py`、`llm_minimax_skills.py`、`media_studio/services/{ai_generation_service,project_detail_service,h3_prompt_job_service,llm_service,h3_prompt_builder,script_parser}.py`、`EpisodeWorkshopPane.tsx`、对应测试与三份主文档。
-- 兼容性：不改表结构；已有工坊项目下次打开分集时，过短的 `video_duration` 会按剧本抬高，不会压短用户已设的更长秒数。
-- 验证命令：`python -m unittest backend.tests.test_dialogue_timing backend.tests.test_director2_ai_generation backend.tests.media_studio_test_h3_video backend.tests.test_standard_script_parser backend.tests.test_director_clarify`、`pnpm --dir frontend exec vitest run src/director2/director2-script-live-view.test.ts`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-16 剧集工坊 H3 提示词按可出片厚度生成
-
-- 变更原因：工坊「生成 H3 提示词」不把 `visual_prompt` / `audio` 传给模型，校验只查六段标题和对白；出片只要已保存 `h3_prompt` 超过 30 字就复用，超薄提示词会直接进 Comfy。
-- 当前基线：`H3PromptJobService.enqueue` 把 Beat 的 `visual_prompt`、`audio`、`video_prompt_zh` 写入 `beat_info`。`LlmService._h3_user_prompt` / `_h3_system_prompt` 要求英文至少 320 词，并把中文动作、英文 visual_prompt、音效展开进 `detailed_description` / `overall_soundscape`；`_validate_h3_prompt` 对齐 `H3PromptBuilder.thickness_errors`（英文词数 ≥280，必须出现 camera / lighting / sound），外加对白原文、Ref2VA `<Picture N>` 与单镜 `[Shot 1]`，失败则带错误重写（仍 2 次尝试）。落库与出片复用前都先 `H3PromptBuilder._normalize_prompt`。`EpisodeVideoService._run_job` 仅在规范化后的已保存提示词通过 `validate_prompts` 时设 `prompt_source=workshop_material`，否则走 `H3PromptBuilder.build_prompts`。
-- 受影响文件：`backend/app/media_studio/services/{h3_prompt_job_service.py,llm_service.py,h3_prompt_builder.py,episode_video_service.py}`、`backend/app/api_documentation.py`、`backend/tests/media_studio_test_h3_video.py`、三份主文档与 `docs/API.md`。
-- 兼容性：不改表结构与 jobs API 字段；过薄的旧 `h3_prompt` 出片时会重写，不再因「超过 30 字」被复用。
-- 验证命令：`python -m unittest backend.tests.media_studio_test_h3_video backend.tests.test_director2_ai_generation backend.tests.test_standard_script_parser backend.tests.test_director_clarify`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-16 导演台剧本与分镜落库加厚
-
-- 变更原因：剧本步把每个镜头教成「一个可见动作变化」并禁止提示词，分镜落库又把内容库压成画面/运镜/对白三行，工坊 Beat 只剩一句话动作。
-- 当前基线：`build_script_agent_prompt` 把一个 `### 镜头` 写成可提交的 8 秒单镜：动作含空间/调度/收束，并写音效与画面/调度英文「提示词」（不是工坊六段 Ref2VA）。`STORYBOARD_JSON_CONTRACT` / `DIRECTOR_STUDIO_ADAPTER` 要求 `description` 承接厚动作、`promptText` 禁止一句话、默认 `durationSec=8`。`_recipe_text` 按内容库标准写出人物/场景/道具/动作/运镜/台词/音效/提示词；若集正文已含 `### 镜头` 则不再前置以免双份镜头卡。`_beat_payload` 把厚 `description` 写入 `action`，`promptText` 写入 `visual_prompt`/`sketch_prompt`，格式化 `camera`，`audio←soundscape`，`video_prompt_zh` 拼接动作+运镜+声音，`video_duration` 用 `durationSec`（默认 8）。直播卡仍隐藏「提示词」标签。
-- 受影响文件：`backend/app/llm_minimax_skills.py`、`ai_generation_service.py`、`script_full_story.py`、`director_agents.py`、`frontend/src/director2/director2-script-live-view.ts`、对应测试与三份主文档。
-- 兼容性：不改表结构与解析器字段名；已导入旧项目不回写，只影响之后「AI 生成 / 重新生成剧本 / 重新生成分镜」。
-- 验证命令：`python -m unittest backend.tests.test_director2_ai_generation backend.tests.test_standard_script_parser backend.tests.test_script_full_story backend.tests.test_director_clarify`、`pnpm --dir frontend exec vitest run src/director2/director2-script-live-view.test.ts`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-16 导演台视频任务进度对齐 ComfyUI
-
-- 变更原因：全部任务里的视频生成进度条不是 ComfyUI 采样步进，而是 `/history` 轮询时从 50% 每次 +1%，和 ComfyUI 页面不一致。
-- 当前基线：`ComfyVideoClient` 提交前连接 `/ws?clientId=`，用 `interpret_comfy_progress` 把 `progress` / `progress_state` 写成 `ai_project_jobs.progress`（采样节点百分比与 ComfyUI 一致，导出封顶 99，完成才 100）。无 WebSocket 时不再假递增。全部任务列表改为 1 秒轮询。
-- 受影响文件：`backend/app/media_studio/services/{comfy_video_client.py,episode_video_service.py}`、`frontend/src/director2/panes/JobsCenterPane.tsx`、`backend/tests/media_studio_test_h3_video.py`。
-- 兼容性：jobs API 字段不变；准备阶段仍可能从上传进度跳到 Comfy 队列/采样进度。
-- 验证命令：`python -m unittest backend.tests.media_studio_test_h3_video`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-16 剧集工坊素材组与 H3 对白清洗
-
-- 变更原因：检视器里的高精渲染图 / 分镜动态视频不参与 H3 Director 出片；用户需要按镜头编辑参考图并预生成 H3 提示词。模型常把「沙丽丽：」写进 `<d>` 对白标签，成片会念出角色名。
-- 当前基线：镜头检视器保留分镜草图，去掉渲染图与单镜视频检视（顶栏「一键生成视频」和合成 Tab 仍可用）。新增「素材组」：最多 9 张参考图（角色造型 → 场景 → 道具）+ H3 提示词面板。`POST /api/projects/{project_id}/episodes/{episode_id}/beats/{beat_id}/h3-prompt` 入队 `job_type=h3_prompt`，`LlmService.generate_h3_prompt` 按官方 skill 生成后清洗 `<d>`（台词不含说话人姓名）。`H3PromptBuilder` 从 `姓名："台词"` 解析对白轮次。整集/逐镜视频若每镜已保存且通过厚度校验的 `h3_prompt` 则 `prompt_source=workshop_material`，不再现场调 LLM。全部任务增加「H3 提示词」Tab。
-- 受影响文件：`backend/app/media_studio/services/{h3_prompt_builder.py,llm_service.py,h3_prompt_job_service.py,episode_video_service.py,project_detail_service.py}`、`project_router.py`、`main.py`、`frontend/src/director2/{api.ts,h3-prompt-display.ts,director2-job-types.ts,panes/EpisodeWorkshopPane.tsx,panes/episode-workshop.css}`、测试与三份主文档。
-- 兼容性：草图/渲染图/单镜视频 API 仍在；渲染图与单镜视频只是工坊检视器不再展示。不改表结构。旧 Beat 无 `h3_prompt` 时视频仍走 `H3PromptBuilder.build_prompts`。
-- 验证命令：`python -m unittest backend.tests.media_studio_test_h3_video`、`pnpm --dir frontend test`。
-- 回滚方式：还原上述文件即可；已写入的 `h3_prompt` 可忽略。
-
-## 2026-09-16 剧集工坊整集直出 / 逐镜生成分流
-
-- 变更原因：剧集工坊「一键生成视频」原先无论选什么工作流都走 MiniMaxH3Director Timeline，且整集只能有 1 个进行中视频任务；官方 H3 / LightX2V / 八步双加速 / T8 无法逐镜出片，合成 Tab 也没有后端接口。
-- 当前基线：`episode_video_render_mode(workflow_id)` 只读注册表 `supports_timeline && supports_multi_segment`。Director 加速版 R2V 仍是 1 个整集 Timeline 任务（超 6 段/1152 帧继续 `plan_timeline_chunks` + ffmpeg）；完成后把 `episode_video_url` / `episode_video_source=director_direct` 写入 `ai_project_episodes.data_json`。其它多参考 R2V 的一键生成改为每个缺成片的 Beat 各建 1 个 `render_scope=shot` 任务，graph 走现有 `build_minimax_h3_workflow` / LightX2V / dual accel / T8，时长取该镜 `video_duration`。并发锁：整集/合成互斥；单镜只锁同一 `beat_id`。新增 `POST /api/projects/{project_id}/episodes/{episode_id}/compose`：全镜 `video_url` 就绪后 ffmpeg 拼接并回写 `episode_video_source=composed`；Director 直出且各镜未逐镜出片时 400。工坊「生成设置」列出全部未隐藏多参考 R2V（`reference_mode=collection` 且 `max_references>=3`），按 `catalog_group_label` 分组并标注「整集直出 / 逐镜」。`GET /api/modes` 的 `ModeResponse` 现回传 `supports_timeline` / `supports_multi_segment`，前端据此判定模式，不自行声明。一键生成按模式提示「已创建 1 个整集任务」或「已提交 N 镜（跳过 M 镜已有成片）」；逐镜模式镜头卡可勾选，工具条「生成选中（N）」把 `beat_ids` + `force` 交给同一接口，只提交勾选镜（已有成片也会重跑），`_prepare_shots` 前置检查也只校验这些镜；检视器「生成本镜」同样只检查当前 Beat。合成 Tab 在逐镜下显示已出片 x/n 并可点「一键合成全集成片」，Director 直出则隐藏合成按钮、直接播 `episode_video_url`。3 秒轮询覆盖视频/合成任务，完成后刷新分集详情。
-- 受影响文件：`backend/app/models.py`、`backend/app/media_studio/services/{timeline_rendering.py,episode_video_service.py,comfy_video_client.py,project_detail_service.py}`、`backend/app/media_studio/routers/project_router.py`、`frontend/src/director2/{director2-video-settings.ts,api.ts,panes/Director2VideoSettingsPopover.tsx,panes/EpisodeWorkshopPane.tsx,panes/episode-workshop.css}`、`backend/tests/{test_timeline_rendering.py,media_studio_test_h3_video.py}`、`frontend/src/director2/director2-video-settings.test.ts`。
-- 兼容性：旧 `job_id` 字段保留；一键生成额外返回 `render_mode` / `job_ids` / `submitted` / `skipped`。不改表结构、端口或 Comfy 节点 ID。T2V/I2V/T8 双时钟/VACE 不进入工坊列表。
-- 验证命令：`python -m unittest backend.tests.test_timeline_rendering backend.tests.media_studio_test_h3_video`、`pnpm --dir frontend test`。
-- 回滚方式：还原上述前后端文件即可；已写入 `data_json` 的成片字段可忽略。
-
-## 2026-09-16 导演台2取消后重试会清掉取消标记
-
-取消任务落为 `cancelled` 后，payload 里仍保留 `cancel_requested`。`_update` 原先无条件锁住该标记，导致「从当前阶段重试」把任务重新入队后，新 worker 立刻再次取消。现仅在仍有活跃 worker（queued/running/clarifying/revising）时锁住该标记；从终态入队时允许清掉。页头「正在停止当前生成」只在进行中显示。验证：`python -m unittest backend.tests.test_director2_ai_generation`、`pnpm --dir frontend test`。回滚：还原 `ai_generation_service.py` 与 `director2-ai-operation-state.ts`。
-
-## 2026-09-16 TTS 供应商预设（硅基流动 CosyVoice2）
-
-TTS 管理页新增与 LLM/VLM 同级的「快速服务预设」：默认推荐 SiliconFlow CosyVoice2（按 UTF-8 字节计费，非 LLM 永久免费档）、OpenAI 官方与自定义接口。后端 `tts_provider.py` 按上游返回对应音色目录；旧 Recipe 中 OpenAI 音色 ID（onyx/nova）在硅基流动配置下会自动映射。验证：`python -m unittest backend.tests.test_tts_provider backend.tests.test_director.DirectorAvExportTests.test_tts_writes_succeeded_status`。
-
-## 2026-09-16 TTS 独立管理页
-
-TTS 语音合成从 LLM 管理页拆出，新增管理页签「TTS 语音合成」：`/admin/tts`，组件 `frontend/src/admin/TtsProviderSettings.tsx`。后端 API（`GET/PUT /api/admin/providers/tts`、`POST …/tts/test`）与 `tts_provider_settings` 表不变；仍支持「复用大模型凭据」。用户可见未就绪提示由「管理设置 → LLM」改为「管理设置 → TTS」。验证：`pnpm --dir frontend build`、打开 `http://127.0.0.1:5173/admin/tts` 自查；`python -m unittest backend.tests.test_director`（TTS 相关用例）。回滚：删除 TTS 页签与组件，将表单迁回 `LlmProviderSettings.tsx`。
-
-## 2026-09-16 独立 VLM 视觉模型配置
-
-看图推理不再占用 LLM 配置。新增 `vlm_provider_settings` 与管理页签「VLM 视觉模型」：`GET/PUT /api/admin/providers/vlm`、`POST …/vlm/test`、`POST …/vlm/models`、`GET /api/vlm/status`。资产库 `infer-prompts`、`POST /api/llm/analyze-subject`、复刻台拉片只走 VLM；提示词优化、拆剧本、导演 Agent 仍走 `llm_provider_settings`。`GET /api/llm/status.supports_vision` 表示 VLM 是否可用，不再看 LLM 模型名。保存 VLM 时校验名称含 VL/Vision（含 `glm-4.6v`）。默认关闭，推荐智谱 `glm-4v-flash`。验证：`python -m unittest backend.tests.test_vlm backend.tests.test_director.DirectorAnalyzeEndpointTests backend.tests.test_llm.LLMAppEndpointsTests`。回滚：删表与 VLM 页，视觉调用改回 LLM。
-
-## 2026-09-16 导演台资产库按原片反推提示词
-
-导演台 `/director2` 资产库在已有 `source_references` 时可 `POST /api/projects/{id}/assets/{id}/infer-prompts`：下载最多 3 张原片图，用独立 VLM 视觉模型反推 JSON，覆盖头像/面部/描述/当前造型服装（角色）或场景/道具提示词。VLM 未启用返回 400。验证：`python -m unittest backend.tests.test_asset_prompt_inference backend.tests.test_vlm`。回滚：还原 inference 模块、llm_service、project_detail_service、路由与资产库面板。
-
-## 2026-09-16 导演台资产库原片参考图优先于旧提示词
-
-导演台 `/director2` 资产生图在存在 `source_references` 时：头像不再把 `avatar_prompt`/描述写进 GRS；造型图不再把衣装正文当服装源，也不再把已生成头像混进参考图。原片截图最高优先级，禁止按文字加外套。验证：`python -m unittest backend.tests.test_asset_source_references`。回滚：还原 `asset_source_references.py`、`asset_image_prompts.py`、`project_detail_service.py` 与资产库面板。
-
-## 2026-09-16 导演台资产库原片参考图
-
-导演台 `/director2` 资产库角色、场景、道具均可上传最多 9 张原片截图，写入 `ai_project_assets.extra_json.source_references`（七牛 `asset-ref/`）。生成头像、造型、场景主视角、道具概念图时，这些图排在 GRS `images` 最前并追加身份锁定提示词；反打/全景/转面/特写仍只吃已生成的主图链。新增 `POST/DELETE /api/projects/{id}/assets/{id}/references`。验证：`python -m unittest backend.tests.test_asset_source_references`、`pnpm --dir frontend test`。回滚：还原参考图 helper、项目详情服务、资产库面板与文档。
-
-## 2026-09-16 导演台2创意确认增加每集镜头数
-
-导演台2 创意确认在方向问题之后固定两道控制题：`episode_count`（分多少集）和 `shots_per_episode`（每一集默认拍多少个镜头，档位 4/6/8/12，推荐 6）。剧本按每集默认镜数拆写，分集缺省 `targetShots` 填该值，分镜消费已确认集大纲。旧 `/director` 仍用全剧 `beat_count`。验证：`python -m unittest backend.tests.test_director_clarify backend.tests.test_director2_ai_generation`。回滚：还原澄清题与 script/episodes agent 约束。
-
-## 2026-09-16 导演台剧集工坊视频生成设置
-
-剧集工坊「一键生成视频」与「生成本镜」共用 `/api/modes` 注册表里的 H3 Director 加速版参数，不再写死 0.4 MP / 20 步。`POST …/generate-video` 现接收 options（`aspect_ratio` / `quality` / `speed` / `weight_profile`）；`EpisodeVideoService.resolve_generation_options` 经 `normalize_options` 校验后写入任务 payload，`ComfyVideoClient` 按注册表计算画布（如 0.4 MP 16:9 = 864×480，1.0 MP = 1376×768）并映射步数、精简/完整 UNET。时长仍按 Beat，不在整集设置里覆盖。默认 16:9、0.4 MP、均衡 20 步、精简 20 GB。旧客户端不传 body 时走同一默认值。验证：`python -m unittest backend.tests.test_timeline_rendering backend.tests.media_studio_test_h3_video`、`pnpm --dir frontend test`。回滚：还原工坊前后端与 Comfy Timeline 客户端。
-
-## 2026-09-16 剧本确认卡按标准台本排版
-
-导演台2 剧本步 `fullStory` 按内容库标准 Markdown 台本生成（`build_script_agent_prompt`：`# 第N集` / `### 镜头` / 真实换行，每个镜头为 8 秒单镜厚动作并写音效与画面英文提示词），落库前 `normalize_script_full_story` 把 Beat 账本和无换行糊墙字整理成可切分镜头块；场景切分同时认 `【` 与 `### 镜头`。前端 `parseScriptLiveView` + `groupScriptLiveView` + `Director2ScriptLiveBody` 把直播/确认卡渲染为 `.director-stream-article`：定位/人物常驻，集层用与分镜共用的 `DirectorEpisodeCapsule`（确认默认收起、直播展开当前集）；刷新回填 `recipe.script`；旧导演台 `StoryParagraphs` / `DirectorScriptDocument` 共用解析高亮、不加集胶囊。SSE 仍是 `title` / `summary` / `fullStory`。验证：`python -m unittest backend.tests.test_director backend.tests.test_director2_ai_generation backend.tests.test_script_full_story`、`pnpm --dir frontend test`。回滚：还原 prompt、`script_full_story.py` 与导演台2 剧本卡渲染。
-
-## 2026-09-16 剧本确认卡按集折叠
-
-导演台2 剧本确认卡过长滚动问题：`Director2ScriptLiveBody` 改为 preamble（片名/定位/人物）常驻 + 按 `# 第N集` 的集胶囊手风琴；分镜与剧本共用 `DirectorEpisodeCapsule`。无集头旧稿仍线性手稿。不改 SSE/API。验证：`pnpm --dir frontend test`；5173 待确认剧本卡不用滚完全文即可看到集清单。回滚：还原 `Director2ScriptLiveBody`、`groupScriptLiveView` 与文档对「剧本不加集胶囊」的约束。
-
-## 2026-09-16 导演台入口互换与 /director2 新首页
-
-侧边栏「导演台」入口改指 `/director2`（新导演台），「导演台2」（原「导台2」）指向 `/director`（旧导演台）；URL 不变，旧工程深链不受影响，`App.tsx` 新增 `lastDirector2PathRef` 记录最近 `/director2` 路径用于导航回跳。`/director2` 首页由 `Director2Home.tsx`（创作项目列表页，已删除）替换为 `Director2StudioHome.tsx`：逐像素复刻旧导演台首页（复用 `index.css` `.director-home-v2`/`.dh-*` 双主题样式），列表接 `/api/projects`；「导演创作」直接创建「未命名导演工程」进入内容库；「短视频批量 / 参考片复刻」沿用旧导演台 `/api/director/projects` 创建并跳转 `/director/batch/:id`、`/director/replication/:id`；卡片仅「打开/删除」（导演台2 无复制接口）。首页分支不渲染 AI Media Studio 顶导航、不套 director2 强制亮色 antd 主题（`Director2App.tsx` 拆分，暗色主题正确）；旧导演台首页标题改为「导演台2」。验证：`pnpm --dir frontend build`（内含 vitest 与 tsc）；5173 浅色/暗色、390×844 移动宽度与创建/删除/跳转闭环自查。回滚：还原前端文件即可，`Director2Home.tsx` 可从 Git 历史恢复。
-
-## 2026-09-16 导演台2 AI 逐步卡点确认
-
-导演台2 AI 流水按四个真实卡点推进：`script → assets → episodes → storyboard`。每个 leg 只跑该阶段 agents（`script`；`characters+locations`；独立 `episodes`；`storyboard` 消费已确认的 `recipe["episodes"]`），跑完写入 `awaiting_stage` 并进入 `awaiting_review`（暂停、不占 worker、不发 terminal）。「采纳」`POST …/advance` 把当前步记入 `completed_stages` 并启动下一 leg，最后一步采纳后 `succeeded`。「不满意」`POST …/revise` 进入 `revising`，按该阶段 `feedback` 流式出澄清卡，作答后 `POST …/rerun` 只重跑当前步并回到确认卡。`ACTIVE` 不含 `awaiting_review`，`OCCUPYING` 含 `awaiting_review/revising`；`create` / `GET …/ai/operations/active` 按占用槽位判重与接管。进程重启只收敛 `queued/running/clarifying/revising`，待确认任务保留给用户继续审核。GET 公开载荷额外回传 `stage_clarifications`，供完成步骤行回显已选选项；SSE 协议不变。验证：`python -m unittest backend.tests.test_director2_ai_generation`、`pnpm --dir frontend test`、`pnpm --dir frontend build`。回滚：还原 `AiGenerationService` 状态机、路由、episodes agent 与导台2 卡点 UI。
-
-## 2026-09-16 导演台2完成步骤选项回显
-
-导演台2 AI 创作室完成步骤行不再只显示笼统摘要。`AiGenerationService._public` 把 payload 里的 `stage_clarifications` 带回 GET / 接管；前端 `director2-stage-choices.ts` 把创意确认的 `request.clarifications` 与各阶段修订答案去重后映射为只读 chip。记录流在用户创意气泡下方增加按阶段分组的「创作路径」Tool Chips（chip 文案为答案、`title` 为 `问题 → 答案`；无答案则不渲染）。`DirectorLiveStepRow` 在 30px 行头下方始终展示 `问题 → 答案`（或「已采纳本次生成」/「已跳过，沿用默认」），不增加 `aria-expanded` 或集胶囊手风琴。阶段抽屉顶部同步列出同一组选项。验证：`python -m unittest backend.tests.test_director2_ai_generation`、`pnpm --dir frontend test`。回滚：还原 `_public`、helper、路径条与步骤行接线。
-
-## 2026-09-15 导演台2 AI 生成模式 v1
-
-导演台2项目详情新增 `AI 生成 / 手动编辑` 双模式。AI 模式通过 `/api/projects/{project_id}/ai/operations` 创建项目级流水线，首期覆盖创意澄清、剧本、角色/场景/道具文本、分集和 Beat 分镜；2026-09-16 起改为四步卡点确认，见上一节。结果通过适配层写入导台2现有表，不改变导演台 Recipe 存储。角色/场景/道具会写入内容库文档的人物、场景、道具章节与 `analysis`，切换「手动编辑」后内容库与资产库都能看到同一批数据。任务以 `ai_pipeline` 写入 `ai_project_jobs`，复用导演台 SSE 事件格式；手动模式和既有逐项生成接口保持兼容。同一项目同时只允许一个活跃 AI 任务（含待确认与调整中）；后端启动时把重启遗留的 worker 活跃 `ai_pipeline` 任务收敛为 `failed`（可重试），前端通过 `GET /api/projects/{project_id}/ai/operations/active` 自动接管进行中的任务。验证：`pnpm --dir frontend build`、`python -m unittest discover -s backend/tests -p 'test_*.py'`。回滚：隐藏 AI 模式入口，不删除已有数据。
-
-AI 工作区视觉接线复用导演台现有 `DirectorPromptBar`、`DirectorTaskRows` 和 `guided-flow.css` 的 `director-recipe-shell[data-look="cinema"]` 结构；不再维护一套独立的 Director2 Card 样式，顶部模式切换也复用 `DirectorCreationModeSwitch`。澄清问答进一步抽为双方共用的 `DirectorClarificationCard` 与纯状态机：预置项高亮后 480ms 自动进入下一题，自定义输入与预置答案严格分离，同时统一支持上一题/下一题、进度点、跳过本题和「跳过全部，直接生成」。
-
-## 组件关系
-
-```text
-React/Vite frontend
-        -> FastAPI session + CSRF + RBAC
-        -> MySQL ai-media（users/sessions/audit_logs/jobs/director_* / xiaji_* / provider settings）
-        -> 单任务 Worker
-        -> ComfyUI API（默认 http://127.0.0.1:8188，管理后台可改）
-        -> OpenAI 兼容 TTS（/v1/audio/speech，可复用 LLM 凭据或独立配置）
-        -> 本机 ffmpeg/ffprobe（成片 concat / 混音 / 可选烧字幕）
-        -> 七牛云对象存储（任务输出与上传素材；管理设置保存 AK/SK）
-        -> 浏览器 File System Access API -> 员工授权目录
-        -> ZLYUN AI Tauri 客户端 -> 受限 Rust 写盘命令 -> 员工授权目录
-        -> POST delivered 回执 -> 标记本机交付完成
-```
-
-Docker 部署：React 在镜像构建阶段生成 `frontend/dist`，运行阶段由同一 FastAPI 容器托管。Linux 服务器 Compose 使用 `host` 网络，FastAPI 仅监听 `127.0.0.1:18189`；Nginx 在 `https://comfyui.zlyun168.com/` 代理前端和 `/api` 后端。ComfyUI 不进入 Compose，也不向公网暴露路径；工作台通过服务器内部 `http://127.0.0.1:18188` 访问唯一实例，该地址可以是 FRP 映射到服务器回环地址的远端 ComfyUI。容器不挂载 ComfyUI `output`，已完成视频不写入服务器磁盘。
-
-Windows 本地开发由 `启动本地视频工作台.bat` 同时启动 Vite（`0.0.0.0:5173`）与 FastAPI（`0.0.0.0:7865`）。浏览器始终打开本机 Vite 地址 `http://127.0.0.1:5173`（含 FastAPI 已在 7865 运行时的重复双击）；同一局域网可用 `http://<本机IPv4>:5173` 或 `http://<本机IPv4>:7865`。`/api` 由 Vite 代理到 FastAPI，以提供 React 热更新。FastAPI 由 `backend/dev_reloader.py` 在独立进程组中拉起 uvicorn（无 `--reload`），监视 `backend/app` 源码变更并在崩溃后重启；`frontend/dist` 继续仅用于 FastAPI 的生产静态托管、局域网访问和 Docker 镜像，启动脚本不再自动打开 7865。双击 `关闭本地视频工作台.bat` 结束 `5173` 与 `7865` 上的工作台进程树及启动控制台，不停止固定 ComfyUI `8188`。
-
-## 目录职责
-
-| 路径 | 职责 |
-| --- | --- |
-| `frontend/src/Root.tsx` | 按 `/api/auth/status` 做鉴权闸门：初始化、登录、强制改密后进入创作台或管理设置 |
-| `frontend/src/paths.ts` | 前端路径常量、管理 Tab 权限与登录回跳规则 |
-| `frontend/src/router.tsx` | `BrowserRouter` 路由表：登录/改密、管理设置、创作台壳 |
-| `frontend/src/auth/AuthScreens.tsx` | 登录、首次超级管理员初始化与强制改密界面 |
-| `frontend/src/admin/AdminSettings.tsx` | 管理设置（账号 / AI 供应商 / LLM / VLM / TTS / 媒体存储） |
-| `frontend/src/App.tsx` | 已登录创作台壳：由 URL 驱动生成 / 导演台（`/director` 首页与项目壳，`/director/batch|replication|hypit` 三项工作室）/ 资产；图/视频与选中任务；工作流、参考图草稿仍在组件 state |
-| `frontend/src/xiaji/XiajiStudioModule.tsx` | 导台2：项目内内容库、资产库、剧集工坊、全部任务 |
-| `frontend/src/xiaji/XiajiHome.tsx` | 导台2 项目列表与新建 |
-| `frontend/src/xiaji/XiajiAssetsModule.tsx` | 导台2 资产库：角色/场景/道具/声线定义与生成 |
-| `frontend/src/xiaji/XiajiWorkshopModule.tsx` | 导台2 剧集工坊：规划落库、脚本 Beat、镜头与成片合成 |
-| `frontend/src/xiaji/XiajiShotsWorkbench.tsx` | 导台2 镜头工作台：左 Beat 网格、右文案/单帧/参考图 |
-| `frontend/src/director2/Director2StudioHome.tsx` | 导演台首页：四入口 + 合并最近工程 |
-| `frontend/src/director2/Director2ProjectDetail.tsx` | 导演创作项目壳：内容库 / 资产库 / 剧集工坊 / 全部任务 |
-| `frontend/src/director/DirectorStudioModule.tsx` | 短视频批量 / 参考片复刻 / Hypit 复刻装配 |
-| `frontend/src/director/types.ts` | 批量/画风辅助与 Recipe 类型兼容层（九阶段 UI 已下线） |
-| `frontend/src/local-resource-store.ts` | 目录句柄/资源索引 IndexedDB 持久化及本地文件读写 |
-| `desktop/client/` | ZLYUN AI 客户端本地启动页与品牌图标 |
-| `desktop/src-tauri/` | Tauri Windows 壳、可信 origin capability 与受限本地资源命令 |
-| `backend/dev_reloader.py` | 本机 Windows 开发监督器：无 `--reload` 拉起 uvicorn，源码变更或崩溃后重启 |
-| `backend/app/main.py` | HTTP API、认证依赖、资源交付、上传和静态前端托管 |
-| `backend/app/xiaji_visual_styles.py` | 导台2 内容库六项视觉风格预设与风格说明 |
-| `backend/app/xiaji_store.py` | 导台2 内容库文档/章节/分析持久化（项目隔离） |
-| `backend/app/xiaji_project_store.py` | 导台2 项目 CRUD 与旧数据回填 |
-| `backend/app/xiaji_asset_store.py` | 导台2 资产库角色/场景/道具/声线与媒体版本 |
-| `backend/app/xiaji_episode_store.py` | 导台2 剧集、资产绑定与 Beat |
-| `backend/app/xiaji_episode_prompts.py` | 导台2 草图/精绘/视频提示词与人工 Beat 规范化 |
-| `backend/app/xiaji_literal_script.py` | 导台2 生成脚本：逐行标注，一行一个 Beat |
-| `backend/app/xiaji_episode_api.py` | 导台2 剧集工坊 API |
-| `backend/app/xiaji_compose.py` | 导台2 剧集成片：本机 ffmpeg 拼接、字幕与 SRT/ZIP |
-| `backend/app/xiaji_episode_run_store.py` | 导台2 整集自动生成编排记录 |
-| `backend/app/xiaji_auto_pipeline.py` | 导台2 整集串行草图/精绘/提示词/视频 |
-| `backend/app/auth.py` | scrypt 密码、会话、用户、角色和审计数据访问 |
-| `backend/app/resource_storage.py` | 可替换资源 provider 契约、browser-stream 引用实现与旧版 browser-local 暂存兼容 |
-| `backend/app/workflow_registry.py` | 工作流能力、参考图上下限、H3 参数校验 |
-| `backend/app/minimax_h3_workflow.py` | 根据上传参考图动态生成 H3 API graph |
-| `backend/app/rtx_vsr_workflow.py` | 独立 RTX 2x 超分 API graph（不占用 H3 节点 ID） |
-| `backend/app/minimax_h3_t8_workflow.py` | 生成全能参考多速率与双时钟 T8 API graph |
-| `backend/app/comfy_provider.py` | 超级管理员可配置的 ComfyUI 连接地址、连接测试与运行时解析 |
-| `backend/app/comfy_service.py` | 上传素材、提交 ComfyUI prompt、轮询、下载结果；队列空闲时 `POST /free` 卸载模型 |
-| `backend/app/director_compiler.py` | 导演台按 MiniMax H3 官方 skill 编译提示词、Recipe 参考图装箱，按所选工作流族自动路由 T2V/I2V/R2V |
-| `backend/app/director_catalog/` | 9 类 34 条画风 JSON 种子与查询 |
-| `backend/app/director_recipe.py` | Recipe / 批量 payload 规范化、画风目录校验、旧时间轴转 Recipe |
-| `backend/app/director_library.py` | 员工级人物/场景/道具资产库规范化、从 Recipe 快照、插入工程 |
-| `backend/app/voice_bank/` | 内置短剧配音声线：IndexTTS 官方示例 wav + 产品侧角色名 |
-| `backend/app/tts_provider.py` | 独立 TTS 供应商；硅基 CosyVoice 走 OpenAI 兼容 `/audio/speech`；本机 IndexTTS-2.5 走旁路 `/v1/tts/clone` 与 `/health` `/free` |
-| `backend/app/gpu_runtime.py` | H3（ComfyUI）与 IndexTTS 同卡互斥：领取前卸载对方；空闲 `/free` 不得打断占用中的一方 |
-| `backend/app/media_studio/services/dubbing_mix.py` | 台词混音策略与 ffmpeg 叠轨；半解说包旁白门闩 |
-| `backend/app/worker.py` | 单任务串行执行；Comfy 跑前 `occupy_gpu("comfy")` 卸载 IndexTTS；队列空闲且 GPU 未被 TTS/H3 占用时才 `POST /free` |
-| `tools/indextts_sidecar/` | IndexTTS-2.5 旁路 HTTP 服务（不进 FastAPI venv，权重在父级整合包） |
-| `backend/app/media_studio/services/dubbing_service.py` | 导演台2 台词轨展开、单句导演参数、配音生成调度 |
-| `backend/app/director_export.py` | 逐镜 TTS、BGM、ffmpeg 成片、FCPXML/EDL；失败镜头不进入成片 |
-| `backend/app/director_agents.py` | 顺序调度；导演对话走 SSE 流式读取（连接 20 秒、分块空闲 300 秒）；独立 `episodes` agent 写集大纲，分镜优先消费已确认结构；分镜读取官方 h3-prompt-writing，并依次做时长润色与 Seedance 风格衔接润色；配音/配乐写可播放媒体元数据；绑定技能包时 `_system` 注入 `inject_craft` |
-| `backend/app/skill_packs/` | 技能包配方（Hub 官方 Markdown + `meta.yaml` + `summary`）与步骤注册表；首页/顶栏绑定项目 `extra.skill_pack_id`；工坊一次写官方八块中文分秒稿和英文六段；半解说包临时 `skip_program_pack` 出片用 GPT 英文、不程序装箱；R2V 绑角色卡+场景卡+三联三格 9:16 裁切（不送 16:9 母图）；导台2 四阶段按官方标题 `inject_craft` |
-| `backend/app/media_studio/services/ai_generation_service.py` | 导台2 项目级 AI 流水：澄清 → 四步卡点（`awaiting_review` / `advance` / `revise` / `rerun_stage`）；`retry(stage=…)` 可从已完成的更早阶段重跑并作废后续步骤；结果适配写入内容库/资产库/剧集工坊；阶段生成套 `skill_pack_scope` |
-| `backend/app/llm_minimax_skills.py` | MiniMax H3 风格技能、官方 prompt-writing、shot-timing 与 shot-continuity 加载器，供生成页优化和导演台分镜共用 |
-| `backend/app/script_full_story.py` | 剧本 `fullStory` 规范化与按 `【` / `### 镜头` 切场景，供导演台与导台2 共用 |
-| `backend/app/shot_continuity_skill/` | Seedance 2.5 改编的 scene ledger / 相邻镜交接方法，供剧本与分镜 Agent 使用 |
-| `backend/app/h3_prompt_writing/` | MiniMax 官方 `h3-prompt-writing` skill 原文（SKILL.md、T2VA/Ref2VA 参考） |
-| `backend/app/director_jobs.py` | Recipe 定妆 GRS 入队、七牛地址回写、分镜/批量按所选工作流族入队 |
-| `backend/app/db.py` | MySQL 连接池与 SQLite 测试适配；连接信息读取 `docs/存储配置.md` |
-| `backend/app/storage.py` | 任务、owner、交付状态与导演工程元数据（生产 MySQL，unittest SQLite） |
-| `frontend/dist/` | FastAPI 生产环境托管的前端构建产物 |
-| `frontend/scripts/clean-dist.mjs` | `pnpm build` 前清空 `dist` 的构建脚本（本机 Node `fs.rmSync` 会静默失败，改走 shell 删除） |
-| `Dockerfile` | 前端多阶段构建和 FastAPI 运行镜像定义 |
-| `compose.yaml` | 工作台容器、数据卷及服务器本机 ComfyUI 地址配置 |
-| `deploy-server-image.sh` | Linux 服务器离线 tar 镜像加载、容器重建和健康检查脚本 |
-| `docker/nginx/zly-ai-video-studio.conf.example` | 同域名根路径、`/api` 后端代理与首次初始化访问限制示例 |
-
-## 2026-08-12 本地 Vite 热更新启动
-
-`启动本地视频工作台.bat` 不再按需构建并由 FastAPI 直接打开 `frontend/dist`，而是以独立终端启动 Vite 开发服务器并在确认 `5173` 端口已监听后打开它。重复双击时若 7865 已健康，脚本补齐或复用 Vite 后仍打开 `127.0.0.1:5173`，不再打开 7865 生产静态页。Vite 固定绑定回环地址、固定端口，并将 `/api` 代理到固定的工作台 FastAPI `7865`；前端修改因此可热替换。若设置了现有 SSL 证书环境变量，Vite 会读取同一证书并以 HTTPS 运行。
-
-- 原因：本地开发修改 React、TypeScript 或 CSS 后无需手动停止、构建并重启工作台。
-- 受影响文件：`启动本地视频工作台.bat`、`frontend/vite.config.ts`、`README.md`、`功能说明与扩展指南.md` 和本文件。
-- 兼容性：FastAPI 仍监听 `7865`，ComfyUI 仍仅为 `127.0.0.1:8188`；`frontend/dist`、Docker 镜像和服务器部署路径不变。Vite 仅对本机开放，局域网客户端仍使用 FastAPI 的生产静态入口。
-- 验证命令：`pnpm --dir frontend build`，然后双击启动脚本并访问 `http://127.0.0.1:5173`，修改 `frontend/src` 文件确认浏览器自动更新。
-- 回滚方式：恢复启动脚本、Vite 配置和三份文档；重新构建 `frontend/dist` 后即可继续由 FastAPI 托管前端，无需迁移或清理数据库、任务、媒体或模型。
-
-## 2026-09-18 本机 Vite 对局域网 IPv4 开放
-
-- 当前基线：`启动本地视频工作台.bat` 将 Vite 绑到 `0.0.0.0:5173`（`--host 0.0.0.0`，`allowedHosts: true`），FastAPI 仍为 `0.0.0.0:7865`。本机浏览器仍打开 `http://127.0.0.1:5173`；启动窗口打印 `http://<本机IPv4>:5173` 与 `http://<本机IPv4>:7865`。脚本尝试在 Windows 防火墙 Private/Domain 配置文件放行 `5173/tcp` 与 `7865/tcp`（无管理员权限时跳过，不中断启动）。`/api` 仍由 Vite 代理到本机 `127.0.0.1:7865`。首次 `/api/auth/setup` 仍仅允许工作站回环地址。ComfyUI 仍只由本机工作台访问 `127.0.0.1:8188`，不向局域网暴露。
-- 原因：开发入口先前只绑回环地址，同一台机器的局域网 IPv4 或同网设备无法打开 5173。
-- 受影响文件：`启动本地视频工作台.bat`、`frontend/vite.config.ts`、`AGENTS.md`、`README.md`、`功能说明与扩展指南.md` 和本文件。
-- 兼容性：本机 `127.0.0.1:5173` / `127.0.0.1:7865`、端口号、API、Cookie、任务队列和 Docker 部署路径不变。已在运行且绑在 `127.0.0.1` 的旧 Vite 需先关闭再启动。
-- 验证命令：双击 `关闭本地视频工作台.bat` 后重新启动；本机访问 `http://127.0.0.1:5173`，再用 `http://<本机IPv4>:5173` 打开同一登录页。
-- 回滚方式：将启动脚本 Vite `--host` 恢复为 `127.0.0.1`，去掉 `allowedHosts: true`，删除 `ZLY AI Video Studio LAN 5173` / `7865` 防火墙规则（如已创建）。
-
-## 工作流协议
-
-## 2026-08-31 导演台结构化角色定妆与资产版本协议
-
-- 当前基线：导演 Recipe 使用 `assetSchemaVersion: 2`。角色由 `identitySpec`（年龄、脸型、发型、肤色、体态、不可变配饰等）+ `portrait` 身份肖像 + 一个或多个 `looks[].sheet` 四联定妆板组成；地点使用 `plate` 空场景母版，道具使用 `props[].turnaround` 四视图转面图。每个 rendition 保存 `versions[]`、`activeVersionId`、`approvedVersionId`、提示词快照、工作流和执行选项。
-- 生成协议：`POST /api/director/recipes/{project_id}/generate-assets` 先生成身份肖像；批准后，定妆板以批准肖像作为唯一 `<Picture 1>` 参考。地点、道具分别生成空场景母版和四视图转面图。生成候选不会自动批准，`POST /api/director/recipes/{project_id}/approve-asset-version` 才能将版本投入分镜参考图和资产库。
-- 绑定协议：分镜镜头优先写入稳定的 `characterBindings`、`locationId`、`propIds`，名称字段只作为旧工程兼容。编译器按资产 ID 装箱，并在 stable 绑定模式下超过 MiniMax H3 的 9 张参考图上限时返回可操作错误，不再静默截断；旧名称模式继续保留历史最多 9 张的兼容行为。
-- 调度顺序：创作方案默认按 `research -> script -> art_style -> characters -> locations -> storyboard -> voice -> music -> media` 执行，使分镜能读取已规范化的人物、场景和道具目录；公开的旧 `AGENT_IDS` 顺序和历史 `agentStatus` 仍兼容。
-- 兼容性：旧工程的 `imageUrl/imageJobId` 会投影成已批准的单一 rendition；旧时间轴和旧资产库字段无需迁移。新结构化资产必须先批准候选图才能导入资产库，旧无版本资产仍按历史规则可读。未修改端口、SQLite 表、ComfyUI 节点 ID、模型路径和工作流外部协议。
-- 受影响文件：`backend/app/director_recipe.py`、`director_jobs.py`、`director_compiler.py`、`director_agents.py`、`director_library.py`、`director_project_service.py`、`models.py`、`main.py`，`frontend/src/director/recipe-model.ts`、`recipe-execution.ts`、`director-api.ts`、`DirectorRecipeStudio.tsx`、`components/RecipeAssetWorkbench.tsx`、`index.css` 及对应测试。
-- 验证命令：`python -m pytest backend/tests -q`、`pnpm --dir frontend build`。浏览器检查导演台桌面 1440×900 与手机 390×844：身份肖像→定妆板、版本历史批准、资产库门禁、角色/地点/道具稳定绑定、超过 9 张参考图的提示和双主题弹层。
-- 回滚方式：恢复上述代码和前端构建产物后重启工作台；Recipe schema 2 为增量规范化，不需要数据库回滚。若需保留已生成候选图，可只回滚 UI/API 入口，历史 `imageUrl` 投影仍可读取。
-
-当前 `/api/modes` 注册以下视频工作流，并下发 `catalog_group` / `catalog_group_label` / `catalog_group_order` 供创作页分组：
-
-- LightX2V：`minimax-h3-lightx2v-t2v`（0 张）、`minimax-h3-lightx2v-i2v`（1-2 张首尾帧）、`minimax-h3-lightx2v-r2v`（1-9 张参考图）。默认 1.0 MP、快速 4 步、euler 采样，加载 `G:\ComfyUI-Models\lightx2v` 下的 LightX2V LoRA；官方 H3 三个模式的节点 ID 不改动。
-- 八步双加速：`minimax-h3-dual-accel-t2v`（0 张）、`minimax-h3-dual-accel-i2v`（1-2 张首尾帧）、`minimax-h3-dual-accel-r2v`（1-9 张参考图）。复用参考 JSON 的加速链：`LoraLoaderModelOnly`（`minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors`，强度 1.0）→ `PathchSageAttentionKJ`（`auto` / 禁止 compile）→ `MiniMaxH3MemoryEfficientSageAttentionPatch`，默认 0.4 MP、8 步 `res_multistep` 与 video/audio Shift 12/3。不接入 `MiniMaxH3Director` 节点；文生/首尾帧用全量 INT8 FL2VA，多参考用全量 INT8 Ref2VA。
-- 官方 MiniMax H3：`minimax-h3-t2v`、`minimax-h3-i2v`、`minimax-h3-r2v`。动态 API graph 在既有节点 1–15 之后接入 `ReservedVRAMSetter`（预留 3 GB 并在采样前清缓存）与 `MiniMaxH3MemoryEfficientSageAttentionPatch`，避免 16GB 显卡在 `SamplerCustomAdvanced` 的 INT8 QKV 上 OOM。既有节点 ID 不变。
-- 自定义：`minimax-h3-t8-all-reference`（0-9 张；无图 `T2VA`+FL2VA，有图 `Ref2VA`+Ref2VA，`MiniMaxH3MultiRateSamplerEXPT8`）、`minimax-h3-t8-dual-clock`（0-1 张；无图 `T2VA`，单图 `I2VA` 首帧，`MiniMaxH3DualClockSamplerT8`）。
-- 隐藏：`nvidia-rtx-vsr` 不出现在创作页模型列表。把已成功成片交给当前连接 ComfyUI 的 `RTXVideoSuperResolution`（固定 2x / ULTRA），由创作页「出片后 2x 超分」、`POST /api/jobs/{job_id}/upscale`、工坊逐镜 `upscale_after` / `POST …/beats/{id}/upscale`，或全部任务 `POST …/projects/{id}/jobs/{job_id}/upscale` 触发。整集直出与拼接片不自动超分，可在全部任务手动点。显存门闸读当前连接 GPU 的 `vram_total`，过长可能被拒绝。
-
-H3 options 使用 JSON：`aspect_ratio`、`quality`、`duration`、`speed`、`weight_profile`，以及自定义时的 `custom_steps`，可选 `upscale_after`。比例接受任意有限正数的 `宽:高` 格式；分辨率由注册表提供可用尺寸档位并映射到内部 `megapixels`。`speed` 为语义预设：`fast`（4 步加速）、`balanced`（8 步加速，默认）、`quality`（20 步、关闭加速 LoRA）、`custom`（1–40 步）。`weight_profile` 为 `full`（默认，约 32 GB 全量 INT8，可挂加速 LoRA）或 `pruned`（约 20 GB 精简 INT8，强制关闭加速 LoRA，步数仍由 `speed` 决定）。`upscale_after` 为更多设置中的布尔开关，成片成功后卸载 H3 再跑独立 2x 超分（工坊仅逐镜/选中镜自动接跑）。界面按当前比例显示实际输出尺寸，尺寸会按 32 的倍数计算并保持模型画布上限，时长为 2–15 秒，帧数按 H3 的 24fps、17n+5 时间网格对齐。
-
-两个 T8 模式的 options schema 同样由 `workflow_registry.py` 提供，覆盖任务类型、比例、画质预设、内部像素、对齐倍数、时长、种子、音频策略、采样步数、video/audio shift、模型、LoRA、SageAttention、显存策略和 H.264 编码参数。每项使用 `ui_group=primary|advanced|internal` 声明产品可见性；前端只生成主参数与“更多设置”，内部参数由后端默认值托管。随机种子每次由后端自动生成，不接受用户指定。SQLite 保存标准化 options 与显式提交字段；`request_parameters` 返回当前生效的有效值和 `visibility`，并遵守 `ui_visible_when`（例如未选自定义时不回显 `custom_steps`），前端将内部值折叠到“运行参数”。输出文件前缀、`save_output=true` 与 graph 连线属于集成协议，不允许调用方覆盖。
-
-## 2026-08-12 画质预设与随机种子产品化
-
-- 原因：MP 和随机种子属于 ComfyUI 实现参数，直接展示会增加普通用户的理解成本。
-- 受影响文件：`backend/app/workflow_registry.py`、`backend/app/main.py`、`frontend/src/App.tsx`、`backend/tests/test_core.py`、`README.md`、`docs/ARCHITECTURE.md`、`功能说明与扩展指南.md`。
-- 用户可见行为：画质只显示 `1K`、`2K`、`4K`，后端按工作流映射实际 MP；随机种子从创建表单和创作参数中隐藏，每次任务自动随机生成，仅在折叠的运行参数中保留。
-- 兼容性：ComfyUI graph 仍接收 `megapixels` 和 `seed` 内部值；旧任务含 MP 的记录可按最近档位回显质量预设，API、SQLite、节点 ID 和固定端口不变。
-- 验证命令：`python -m unittest discover -s backend/tests -p test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`。
-- 回滚方式：恢复上述代码和文档文件；无需迁移或清理 SQLite、媒体、模型和 ComfyUI。
-
-## 模型路径
-
-推荐将模型放在独立目录，并在固定 ComfyUI 的 `extra_model_paths.yaml` 中配置：
-
-```yaml
-minimax_h3:
-  base_path: G:\ComfyUI-Models
-  diffusion_models: diffusion_models
-  text_encoders: text_encoders
-  vae: vae
-  loras: lightx2v
-```
-
-H3 模型文件包括 `fl2va`、`ref2va`、`qwen3vl`、video VAE 和 audio VAE。LightX2V 加速 LoRA 位于 `G:\ComfyUI-Models\lightx2v`，由 `extra_model_paths.yaml` 的 `loras: lightx2v` 暴露给固定 ComfyUI。不要复制到工作台 `frontend` 或 `backend` 目录。
-
-## 验证基线
-
-```powershell
-& "<ComfyUI Python>" backend\tests\test_core.py
-npm --prefix frontend run build
-Invoke-RestMethod http://127.0.0.1:7865/api/health
-Invoke-RestMethod http://127.0.0.1:7865/api/modes
-```
-
-## 2026-08-05 迁移：移除旧版 Gradio 启动入口
-
-React + FastAPI 工作台已成为唯一支持的启动路径，入口为 `启动本地视频工作台.bat`。已删除 `启动旧版Gradio工作台.bat`，以避免在同一 `127.0.0.1:7865` 端口误启动旧版 Gradio 界面。`local_video_studio.py` 暂时保留，未作为当前架构的一部分运行。
-
-- 原因与影响：移除旧版用户启动入口；不修改 ComfyUI 实例、端口、任务数据库、工作流协议或现有结果目录。
-- 兼容性：唯一支持的界面为 React + FastAPI 工作台，ComfyUI 仍固定在 `127.0.0.1:8188`。
-- 验证：运行本节的后端测试和前端构建命令。
-- 回滚：从 Git 历史恢复已删除的批处理脚本及其文档说明。
-
-## 2026-08-11 启动时清理遗留 Gradio 服务
-
-`启动本地视频工作台.bat` 发现 7865 已监听时，会读取监听进程的命令行。仅当命令行包含旧版入口 `local_video_studio.py`，脚本才会停止该 Gradio 进程并继续以 Uvicorn 启动当前 React + FastAPI 工作台。任何其他占用 7865 的程序均不会被停止，脚本会退出并提示用户释放端口。`local_video_studio.py` 仅作为现有工作流辅助函数的兼容模块，不能再直接启动 Gradio，且不再要求新版后端安装 Gradio。
-
-- 原因：避免端口复用时把浏览器导向已遗留运行的旧 Gradio 页面。
-- 受影响文件：`启动本地视频工作台.bat`、`local_video_studio.py`、`README.md`、`功能说明与扩展指南.md`。
-- 兼容性：唯一支持的工作台仍为 `http://127.0.0.1:7865` 的 React + FastAPI 服务；ComfyUI 仍固定为 `http://127.0.0.1:8188`。
-- 验证：运行 `& "<ComfyUI Python>" backend/tests/test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`，并在存在旧 Gradio 监听进程时执行启动脚本。
-- 回滚：恢复启动脚本端口占用的原有处理逻辑和上述文档记录；无需迁移或清理任何数据。
-
-重大改动必须先更新本文件，再更新功能说明和 README。具体规则见根目录 `AGENTS.md`。
-## 2026-08-05 任务进度同步基线
-
-任务状态链路仍为 `React -> FastAPI /api/jobs -> SQLite JobStore -> 单任务 Worker -> ComfyUI 8188`。本次增加 `jobs.progress` 整数列（0-100）及 API 响应字段。Worker 在提交 ComfyUI graph 前建立 `ws://127.0.0.1:8188/ws?clientId=...` 连接，消费 `progress_state`，并将当前节点 `value/max` 映射到任务进度；HTTP `/history/{prompt_id}` 仍是完成与错误状态的最终来源。
-
-- 兼容性：`JobStore.initialize()` 为既有数据库自动添加 `progress` 列，旧记录默认 0；WebSocket 不可用时任务仍可通过 HTTP 轮询完成。
-- 多阶段映射：Flux 首帧 0-25%，LTX 2.3 视频 25-95%，Worker 完成时写入 100%。
-- 受影响文件：`backend/app/comfy_service.py`、`backend/app/storage.py`、`backend/app/worker.py`、`backend/app/models.py`、`frontend/src/App.tsx`。
-- 验证与回滚：运行 `<ComfyUI Python> backend/tests/test_core.py` 和 `pnpm --filter zly-ai-video-studio-webui build`；恢复上述文件即可回滚，新增列无需删除。
-
-## 2026-08-06 API 文档基线
-
-FastAPI 以当前路由、表单参数和 Pydantic 响应模型自动生成 OpenAPI 3.1 规范。服务端新增以下只读文档端点，均保持在工作台固定地址 `127.0.0.1:7865` 下：
-
-- `/api/docs`：Swagger UI，用于本机交互调用。
-- `/api/redoc`：ReDoc，用于阅读接口定义。
-- `/api/openapi.json`：OpenAPI JSON；是接口定义的唯一来源，可导入 Apifox。
-
-仓库内 `docs/API.md` 记录调用约定、参数限制与示例，但不能替代 OpenAPI schema。Apifox 仅作为可选的团队调试、测试和协作层，不得手工维护与后端脱节的接口副本，也不得为了 URL 导入而将仅本机监听的服务对外暴露。
-
-- 原因：后端已采用 FastAPI，使用其内置 OpenAPI/Swagger UI/ReDoc 可避免新增文档服务和双份接口定义。
-- 受影响文件：`backend/app/main.py`、`backend/app/models.py`、`backend/tests/test_core.py`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md`。
-- 兼容性：不修改现有业务接口、ComfyUI 地址、任务协议或数据库；仅新增文档路由和响应模型声明。
-- 验证命令：`<ComfyUI Python> backend/tests/test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`、`Invoke-RestMethod http://127.0.0.1:7865/api/openapi.json`。
-- 回滚方式：恢复上述文件；无数据库迁移、工作流或媒体文件变更。
-
-## 2026-08-06 局域网访问基线
-
-工作台 FastAPI/Uvicorn 从 `127.0.0.1:7865` 改为监听 `0.0.0.0:7865`，因此保留本机回环访问，并允许可信局域网通过 `http://<本机IPv4>:7865` 访问同一服务。前端静态资源和 API 均为同源访问，不需要增加 CORS 配置。ComfyUI 不受影响，仍由后端通过固定 `http://127.0.0.1:8188` 调用，不对局域网暴露。
-
-由于现阶段 API 无认证，局域网内能够访问该端口的设备可提交任务、读取任务记录和下载结果。Windows 防火墙规则只能开放 `7865/TCP` 给 `Private` 与 `Domain` 配置文件，不能开放给 `Public`；对外部署前必须先增加认证与访问控制。
-
-- 原因：支持同一可信局域网设备使用现有工作台。
-- 受影响文件：`启动本地视频工作台.bat`、`backend/app/main.py`、`backend/tests/test_core.py`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md`。
-- 兼容性：`127.0.0.1:7865` 保持可用；ComfyUI 端口、数据库、任务队列和工作流协议均不变。
-- 验证命令：`<ComfyUI Python> backend/tests/test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`、`Invoke-WebRequest http://<本机IPv4>:7865/api/health`。
-- 回滚方式：恢复 Uvicorn 的 `--host` 值为 `127.0.0.1`，移除 `ZLY AI Video Studio Workbench LAN` 防火墙规则（如已创建），然后重启工作台。
-
-## 2026-08-06 工作流参数接口基线
-
-`workflow_registry.py` 除了模式能力、参考图数量和后端校验外，现负责生成该模式在 `POST /api/jobs` 中的 multipart 参数定义。`GET /api/modes` 的每个模式包含 `parameters`，`GET /api/modes/{mode_id}` 返回单模式详情；两者包含字段名、必填状态、枚举值、参考图上下限，以及 MiniMax H3 `options` 的 JSON schema。前端可以继续消费现有能力字段，外部客户端可直接消费参数 schema。
-
-- 原因：让 API 调用方从后端注册表获得完整工作流参数契约，而不是依赖前端实现或手工文档。
-- 受影响文件：`backend/app/workflow_registry.py`、`backend/app/models.py`、`backend/app/main.py`、`backend/tests/test_core.py`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md`。
-- 兼容性：不改变既有任务提交、ComfyUI、数据库和工作流协议；新增模式响应字段与只读详情端点。
-- 验证命令：`<ComfyUI Python> backend/tests/test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`、`Invoke-RestMethod http://127.0.0.1:7865/api/modes/minimax-h3-r2v`。
-- 回滚方式：恢复上述文件；无数据迁移或媒体清理操作。
-
-## 2026-08-07 H3 自定义比例与任务回显
-
-- 原因：H3 API 需要支持任意合法比例，且 API 创建的任务应在工作台显示参考图与实际参数。
-- 变更：`options.aspect_ratio` 接受任意有限正数的 `宽:高` 字符串；尺寸仍按 32 对齐并受 H3 画布上限约束。任务响应新增 `references[]`，每项提供受控的 `/api/jobs/{job_id}/references/{reference_index}` 预览 URL。
-- 受影响文件：`backend/app/workflow_registry.py`、`backend/app/models.py`、`backend/app/main.py`、`frontend/src/App.tsx`、`backend/tests/test_core.py`、`docs/API.md`、`README.md` 和 `功能说明与扩展指南.md`。
-- 兼容性：既有 `16:9`、`9:16` 与 `1:1` 请求保持有效；新增响应字段不破坏旧客户端。上传素材路径仍不对外暴露。
-- 验证命令：`<ComfyUI Python> backend/tests/test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`。
-- 回滚方式：恢复上述文件；不需要数据库迁移、模型变更或修改 ComfyUI 节点。
-
-## 2026-08-07 任务请求参数完整回显
-
-- 原因：任务详情必须能核对 API 或工作台传入的全部公开参数，避免仅依赖为某个工作流硬编码的展示字段。
-- 变更：`JobStore` 保存显式提交的 `options` 键；任务响应新增 `request_parameters[]`，由 `workflow_registry.py` 的参数定义生成标签和值。前端统一遍历该数组渲染请求参数，参考图继续使用受控预览 URL。
-- 受影响文件：`backend/app/storage.py`、`backend/app/workflow_registry.py`、`backend/app/models.py`、`backend/app/main.py`、`frontend/src/App.tsx`、`backend/tests/test_core.py`、`docs/API.md`、`README.md` 和 `功能说明与扩展指南.md`。
-- 兼容性：`request_parameters` 是新增响应字段；SQLite 启动时自动补充 `submitted_options_json` 和 `options_submitted`，历史任务保持可读。
-- 验证命令：`<ComfyUI Python> backend/tests/test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`、`Invoke-RestMethod http://127.0.0.1:7865/api/jobs/<job_id>`。
-- 回滚方式：恢复上述受影响文件；新增 SQLite 列无需删除。
-
-## 2026-08-07 AI 工作台控件与参考图预览
-
-- 原因：将工作台的选择控件和参考图确认体验对齐 `Smart-Floor-Planner` AI 创作区的成熟交互模式。
-- 变更：前端新增 `StudioSelect`，为工作流、像素规格、时长和图片尺寸提供暗色浮层、选中标记及辅助说明；素材卡和历史任务参考图支持点击打开预览对话框。
-- 受影响文件：`frontend/src/App.tsx`、`README.md`、`功能说明与扩展指南.md`。
-- 兼容性：保持现有 API、SQLite、队列、ComfyUI 地址和工作流节点不变；该变更仅影响前端本地交互状态与呈现。
-- 验证命令：`<ComfyUI Python> backend/tests/test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`，以及 `http://127.0.0.1:7865` 的桌面/390px 视口检查。
-- 回滚方式：恢复上述前端和文档文件；没有数据迁移或资源清理操作。
-
-## 2026-08-07 ComfyUI 任务重启恢复
-
-- 原因：ZLY AI Video Studio 进程重启后，ComfyUI 进程和其 `queue_running`、`queue_pending` 任务仍可能持续执行，原有初始化逻辑会丢失这层关联。
-- 变更：SQLite 记录每个已提交工作流的 ComfyUI `prompt_id`、WebSocket `client_id` 和工作流阶段。工作台启动时读取固定 `http://127.0.0.1:8188/queue` 与 `/history/{prompt_id}`，将仍在队列、运行或已完成但未下载的任务重新入 worker 同步；队列中已不存在且历史也未保存的任务才标记为中断。
-- 迁移：历史库自动新增 `comfy_prompt_id`、`comfy_client_id` 和 `comfy_phase` 三列。旧版本曾标记为“应用已重启”的 H3 任务会在提示词与创建时间和当前 ComfyUI 队列唯一匹配时自动重新关联。
-- 受影响文件：`backend/app/storage.py`、`backend/app/comfy_service.py`、`backend/app/worker.py`、`backend/tests/test_core.py`、`README.md`、`功能说明与扩展指南.md`。
-- 兼容性：不修改公开 API、工作流节点、队列端口或 ComfyUI 实例；任务响应继续仅返回受控媒体和参考图 URL。
-- 验证命令：`<ComfyUI Python> backend/tests/test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`，并重启 `http://127.0.0.1:7865` 验证活动任务恢复。
-- 回滚方式：恢复上述文件；三列 SQLite 元数据保留不会影响旧版本。
-
-## 2026-08-11 账号边界与浏览器本地资源交付
-
-认证链路采用同源服务端会话：随机会话 token 仅存于 `HttpOnly` Cookie，SQLite 只保存 token 的 SHA-256 摘要；写操作额外校验由会话 token 派生的 `X-CSRF-Token`。密码使用带随机 salt 的 `scrypt`。首次超级管理员只能从工作站回环地址初始化，新员工使用管理员分配的初始密码登录后必须改密。RBAC 为 `super_admin`、`admin`、`employee`，`jobs.owner_user_id` 是任务、参考图和结果授权的主边界。
-
-资源链路为 `ComfyUI Save 节点 -> FastAPI 下载到 data/staging -> 受保护下载 URL -> 浏览器写入员工授权目录 -> delivered 回执 -> 删除 data/staging 副本与 ComfyUI output 原始输出`。ComfyUI 的 Save 节点仍会先在固定 ComfyUI 目录产生临时输出，这是现有工作流协议不可绕过的落盘；回执清理仅接受 `type=output`，并把解析后的目标严格限制在固定 `Comfyui/output` 根目录。ZLY AI Video Studio 不再把新结果长期归档到 `results`。浏览器在 IndexedDB 中按用户保存目录句柄和资源相对路径，不上传目录句柄或员工本地绝对路径。
-
-`resource_storage.py` 定义 `store_bytes/resolve/delete` provider 边界和 provider 注册表，`ZLY_AI_VIDEO_STUDIO_RESOURCE_PROVIDER` 选择实现，当前为 `browser-local`；未知 provider 启动失败，不会静默回退。接入七牛云时应新增并注册 provider，将输出写入对象存储并返回受控下载定位；任务响应继续使用 `delivery_status` 和 `download_url`，不得让业务路由直接依赖七牛 SDK。File System Access API 仅在最新版 Chromium 的安全上下文可用，局域网员工端必须使用受信任 HTTPS；不支持时仅提供普通浏览器下载，无法保证自动回执和暂存清理。
-
-- 原因：为企业员工提供账号隔离，并把生成资源最终落到员工电脑而非生成工作站长期保存。
-- 受影响文件：`backend/app/auth.py`、`backend/app/resource_storage.py`、`backend/app/config.py`、`backend/app/storage.py`、`backend/app/models.py`、`backend/app/main.py`、`backend/app/comfy_service.py`、`frontend/src/api.ts`、`frontend/src/local-resource-store.ts`、`frontend/src/Root.tsx`、`frontend/src/App.tsx`、`frontend/src/main.tsx`、`启动本地视频工作台.bat`、测试与文档。
-- 兼容性：`7865`、固定 ComfyUI `8188`、工作流注册表、节点 ID 和单 worker 不变。SQLite 自动增加用户/会话/审计表及 `owner_user_id`；首次管理员接管无归属历史任务。旧 `results` 文件仅对有归属任务兼容读取。
-- 验证命令：`<ComfyUI Python> backend/tests/test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`，并验证桌面与 390px 登录、管理员账号表、本地目录状态和资源交付回执。
-- 回滚方式：恢复上述代码和文档；数据库新增结构可以保留。将未交付的 `data/staging` 文件迁回 `results` 可恢复旧式服务器作品库；已经交付并删除暂存的文件只能从员工授权目录恢复。
-
-## 2026-08-11 MiniMax H3 T8 工作流接入
-
-固定 ComfyUI 的两个前端格式工作流已转换为后端动态 API graph。`minimax-h3-t8-all-reference` 复用源工作流的 `ReservedVRAMSetter -> MiniMaxH3MemoryEfficientSageAttentionPatch -> MiniMaxH3MultiRateSamplerEXPT8` 链路；快速/均衡再接 `LoraLoaderBypassModelOnly`（文生用 FL2VA 全量 INT8，有图用 Ref2VA 全量 INT8）。`minimax-h3-t8-dual-clock` 使用 `LoraLoaderBypassModelOnly -> MiniMaxH3DualClockSamplerT8`。两者统一经 `MiniMaxH3AudioConditioningT8`、`MiniMaxH3AVDecodeT8` 和 `VHS_VideoCombine` 输出，后端固定输出节点为 `14`。Turbo LoRA 只挂在非 pruned 权重上；高质量关闭加速时改用 pruned INT8。
-
-- 原因：源 JSON 是 ComfyUI 前端工作流格式，不能直接由 `/prompt` 提交，也无法自动向工作台公开参数。
-- 受影响文件：`backend/app/models.py`、`backend/app/workflow_registry.py`、`backend/app/minimax_h3_t8_workflow.py`、`backend/app/main.py`、`backend/app/comfy_service.py`、`backend/tests/test_core.py`、`frontend/src/App.tsx`、`docs/API.md`、`README.md` 和 `功能说明与扩展指南.md`。
-- 兼容性：原有 `minimax-h3-t2v/i2v/r2v` graph 和节点 ID 不变；新模式复用固定 `8188` 实例中已安装的 T8、KJNodes、VideoHelperSuite 与 LoRA 节点。无数据库迁移，不修改 ComfyUI 源 JSON。
-- 验证命令：`<ComfyUI Python> backend/tests/test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`、对照 `http://127.0.0.1:8188/object_info` 静态验证新 graph，并在 `http://127.0.0.1:7865` 检查桌面和 390px 交互。
-- 回滚方式：移除两个新模式与 T8 graph 构建器，恢复分发、动态控件、测试和文档；SQLite 中已保存的新模式任务可保留但旧代码无法再次执行这些任务。
-
-## 2026-08-11 工作流参数产品化分层
-
-`workflow_registry.py` 是参数契约与展示层级的唯一来源。所有 option 必须归入 `primary`、`advanced` 或 `internal`；`option()` 默认使用 `internal`，因此遗漏层级只会隐藏技术参数，不会扩大用户界面。创建页只消费前两层，任务提交与 graph 构建仍使用完整标准化 options。任务响应的 `request_parameters[].visibility` 复用同一元数据，并跳过当前不满足 `ui_visible_when` 的字段；详情页默认展示创作参数，并将内部有效参数放入折叠运行信息。
-
-- 原因：将 ComfyUI 节点能力与普通用户的创作决策分离，同时保留任务复现和排障所需的完整参数快照。
-- 受影响文件：`AGENTS.md`、`backend/app/workflow_registry.py`、`backend/app/models.py`、`backend/app/main.py`、`frontend/src/App.tsx`、`backend/tests/test_core.py`、`docs/API.md`、`README.md` 和 `功能说明与扩展指南.md`。
-- 兼容性：既有 `POST /api/jobs` 参数、SQLite、ComfyUI graph、节点 ID、模型路径和固定端口不变；模式与任务响应仅增加展示元数据，旧客户端可以忽略。
-- 验证命令：`<ComfyUI Python> -m unittest discover -s backend/tests -p test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`，并在桌面和 390px 视口验证参数层级与折叠回显。
-- 回滚方式：恢复上述文件；不需要数据库迁移、任务清理或模型变更。
-
-## 2026-08-11 密码可见性与重置解锁
-
-登录失败窗口仍以 `来源 IP:标准化账号` 为键保存在进程内存中。管理员通过既有重置密码接口成功更新账号后，后端按标准化账号清除所有来源 IP 对应的失败记录；清除数量写入 `reset_password` 审计明细。失败记录的读取、追加和清除由同一进程锁保护。前端所有密码字段复用同一个可见性切换组件，按钮具备 `aria-label`、按压状态和键盘焦点样式。
-
-- 原因：让密码重置真正恢复员工登录能力，并提供一致、可访问的密码录入交互。
-- 受影响文件：`frontend/src/Root.tsx`、`backend/app/main.py`、`backend/tests/test_core.py`、`README.md` 和 `功能说明与扩展指南.md`。
-- 兼容性：不改变 API schema、SQLite、Cookie、CSRF、RBAC、端口、任务队列或 ComfyUI 工作流；清理范围只覆盖被重置账号。
-- 验证命令：`<ComfyUI Python> -m unittest discover -s backend/tests -p test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`，并验证密码切换和跨 IP 失败记录清除。
-- 回滚方式：恢复上述文件；现有账号、会话和数据库无需迁移。
-
-## 2026-08-11 首次目录配置强制引导
-
-首次改密成功后，`Root.tsx` 才会渲染工作台 `App.tsx`。`App.tsx` 在按当前 `user.id` 从 IndexedDB 恢复目录句柄及其权限状态前显示检查态；若没有已授权目录、目录权限失效、浏览器不支持 File System Access API 或用户拒绝授权，则以不可关闭的配置层覆盖工作台并禁止提交任务。用户选择并授予目录写入权限后，配置层自动消失；用户也可退出登录。目录选择仍通过用户手势触发，目录句柄与员工本地绝对路径不会发送到后端。
-
-- 原因：保证员工首次完成账号安全设置后，先建立生成结果的本地交付位置，再使用任务创建能力。
-- 受影响文件：`frontend/src/App.tsx`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：已有授权目录仍可自动恢复；未改动 `/api`、SQLite、资源回执、固定 ComfyUI 实例、工作流节点或端口。
-- 验证命令：`<ComfyUI Python> -m unittest discover -s backend/tests -p test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`，并在 `http://127.0.0.1:7865` 的桌面和 390px 视口验证首次配置、权限失效重授和已授权回访。
-- 回滚方式：恢复上述文件并重新构建前端；无需数据库迁移、任务清理或媒体恢复。
-
-## 2026-08-11 ZLYUN AI Tauri 桌面客户端
-
-首版客户端由 `desktop` 子工程构建，窗口与安装包显示名为 `ZLYUN AI`，图标来自 `desktop/client/zlyun-ai-mark.png` 和 `desktop/src-tauri/icons/icon.png`。客户端本身只提供静态启动页，然后打开 `WORKBENCH_URL` 指向的企业工作台 HTTPS origin；远程页面与浏览器版共用构建产物，因此 API、Cookie 与 CSRF 始终同源。
-
-`desktop-workbench` capability 明确列出唯一可调用本机命令的远程 HTTPS origin。它不得配置通配域名，也不得使用普通 HTTP。Rust 端为每个 ZLY AI Video Studio `user_id` 持久化一个员工主动选择的根目录；`desktop_save_resource` 只允许单段文件名，固定写入该根目录的 `ZLY AI Video Studio/YYYY-MM` 子目录；`desktop_local_resource_path` 只接受相对路径并再次限定在该根目录内。网页通过已有 Cookie + CSRF 获取绑定用户、任务和输出、有效期 5 分钟的临时下载凭证，Rust 只接受同源且带凭证的下载地址并分块写入临时文件，成功后原子替换目标文件。服务端不接收目录路径。写入成功后，前端仍调用现有 `delivered` 回执，因此暂存清理规则没有变化。
-
-- 原因：解除浏览器安全上下文对本地交付的限制，同时保持服务端集中调度和未来企业桌面能力的扩展点。
-- 受影响文件：`desktop/`、`frontend/src/local-resource-store.ts`、`frontend/package.json`、`pnpm-workspace.yaml`、`.gitignore`、三份主文档。
-- 兼容性：浏览器环境检测不变；不是 Tauri 时继续走 File System Access API。固定 `7865`、`127.0.0.1:8188`、工作流注册表、节点 ID、数据库和任务队列均不变。
-- 验证：运行 `pnpm --filter zly-ai-video-studio-webui build`、`pnpm --dir desktop run build` 和后端测试；以受信任 HTTPS 访问桌面端，验证目录选择、视频写入、重启后的本地预览和交付回执。
-- 回滚：停止安装包分发并恢复本地资源模块的浏览器实现；无需迁移数据库或清理媒体。
-
-## 2026-08-11 MiniMax H3 参数组件化
-
-- 原因：标准 H3 三种视频工作流的画面比例和时长曾使用原生文本/数字输入，无法与工作台选择控件保持一致。
-- 受影响文件：`backend/app/workflow_registry.py`、`frontend/src/App.tsx`、`frontend/src/main.tsx`、`frontend/src/index.css`、`frontend/package.json` 与测试、文档。
-- 当前基线：`workflow_registry.py` 可通过 `ui_control`、`ui_options` 提供展示元数据；前端使用开源 Ant Design 的 `Select`、`InputNumber`、`Switch` 按 schema 渲染控件，不按工作流 ID 或参数名分支。标准 H3 的预设比例仅约束工作台选择，API 仍可提交任意合法的有限正数宽高比。
-- 兼容性：`POST /api/jobs` 的 `options` 格式不变，`GET /api/modes` schema 新增可忽略的展示元数据；无 SQLite 迁移、端口、节点 ID、模型路径和 ComfyUI 实例变更。
-- 验证：`<ComfyUI Python> -m unittest discover -s backend/tests -p test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`，以及 `http://127.0.0.1:7865` 桌面与 390px 视口的选择/步进交互检查。
-- 回滚：恢复本次注册表、Ant Design 前端接入、测试和本文档改动后重新构建前端；已有任务、媒体和数据库无需处理。
-
-## 2026-08-11 Docker 服务器部署
-
-- 原因：将 React 前端和 FastAPI 后端以可复现镜像部署到服务器，同时复用已经运行在 `https://comfyui.zlyun168.com`（服务器端口 `18188`）的唯一 ComfyUI 实例。
-- 实现：新增多阶段 `Dockerfile`，Node 阶段构建 `frontend/dist`，Python 运行阶段安装工作台后端依赖并以非 root 用户运行；`compose.yaml` 挂载命名数据卷、ComfyUI `output` 和旧 Flux/LTX 工作流目录。容器仍在内部 `7865` 提供服务，Nginx 示例在服务器 `18189` 终止 TLS 并代理到回环地址，拒绝远程调用首次管理员初始化接口。`local_video_studio.py` 新增 `ZLY_AI_VIDEO_STUDIO_WORKFLOW_DIR`，保留本地 Windows 默认目录以兼容原有启动方式。
-- 受影响文件：`Dockerfile`、`compose.yaml`、`.dockerignore`、`.env.example`、`.gitignore`、`docker/nginx/zly-ai-video-studio.conf.example`、`backend/requirements.txt`、`local_video_studio.py`、`README.md`、`docs/ARCHITECTURE.md` 和 `功能说明与扩展指南.md`。
-- 兼容性：前端/API、SQLite schema、任务队列、工作流节点 ID 和容器内工作台端口 `7865` 均不变；ComfyUI 不被打包或另行部署。通过 `ZLY_AI_VIDEO_STUDIO_COMFY_URL` 指向既有 HTTPS 服务，旧本地启动仍使用原 Windows 工作流目录和固定 `127.0.0.1:8188`。
-- 验证命令：`docker compose config`、`docker compose build`、`docker compose up -d`、`curl http://127.0.0.1:7865/api/health`、`<ComfyUI Python> -m unittest discover -s backend/tests -p test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`。
-- 回滚方式：执行 `docker compose down` 后使用上一镜像重新启动；不使用 `-v`，以保留 SQLite、上传素材和暂存结果。移除 Nginx 的 `18189` 虚拟主机并重载即可撤销公网 HTTPS 入口，不影响现有 ComfyUI。
-
-## 2026-08-11 ZLY AI 视频创作平台同域名部署
-
-- 原因：统一工作台的容器品牌为 `ZLY AI Video Studio`，将同域名根路径用于前端、`/api` 用于工作台后端，并收回 ComfyUI 的公网 API 暴露。
-- 实现：Compose 项目、服务、镜像、容器和命名卷改为 `zly-ai-video-studio`。Linux Docker 使用 host network，Uvicorn 只监听 `127.0.0.1:18189`；Nginx 将 `https://comfyui.zlyun168.com/` 及 `/api` 代理到该端口。唯一 ComfyUI 保持 `127.0.0.1:18188`，工作台直接访问它而不经过 Nginx。生产环境仍使用 `/api`，`ZLY_AI_VIDEO_STUDIO_PUBLIC_API_PREFIX` 默认为同一路径，确保任务参考图、下载 URL 与 OpenAPI 保持同源。
-- 受影响文件：`Dockerfile`、`compose.yaml`、`.env.example`、`docker/nginx/zly-ai-video-studio.conf.example`、`docker/nginx/zly-ai-video-studio.conf.example`、`backend/app/config.py`、`backend/app/comfy_service.py`、`backend/app/main.py`、`backend/tests/test_core.py`、`frontend/src/App.tsx`、`frontend/src/Root.tsx`、`desktop/src-tauri/src/lib.rs`、`desktop/src-tauri/capabilities/desktop-workbench.json`、`README.md`、`docs/ARCHITECTURE.md` 和 `功能说明与扩展指南.md`。
-- 兼容性：本地 Windows 启动维持 `127.0.0.1:7865`、`/api` 和固定 `127.0.0.1:8188`；服务器 Docker 部署改为私有 `18189` 工作台端口与私有 `18188` ComfyUI 端口。SQLite schema、任务队列、节点 ID、模型路径与 API 请求格式不变。
-- 验证命令：`docker compose config`、`docker compose build`、`curl http://127.0.0.1:18189/api/health`、`curl -I https://comfyui.zlyun168.com/api/health`、`<ComfyUI Python> -m unittest discover -s backend/tests -p test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`。
-- 回滚方式：执行 `docker compose down`，恢复旧的 `zly-ai-video-studio-workbench` Compose/Nginx 配置和镜像；不使用 `-v`。新命名卷不会自动迁移旧 `zly-ai-video-studio-data` 卷，回滚前应保留该卷备份。
-
-## 2026-08-11 移除旧 Flux、LTX 与 Wan VACE 工作流
-
-- 原因：服务器部署仅保留 MiniMax H3 系列视频创作能力，避免为已不再使用的 Flux、LTX 和 Wan VACE 模式维护 ComfyUI API 模板、节点映射与工作流目录挂载。
-- 实现：`workflow_registry.py` 移除 `image`、`ltx-video`、`vace-video` 注册项，`GET /api/modes` 因而只返回五个 `minimax-h3-*` 模式；Docker Compose、镜像环境与 `.env.example` 删除 `ZLY_AI_VIDEO_STUDIO_WORKFLOW_DIR` 和 `/workflows`。后端拒绝创建已移除模式的任务，并在启动恢复时将未完成旧任务标记为失败；已完成历史任务仍可读取。
-- 受影响文件：`backend/app/workflow_registry.py`、`backend/app/main.py`、`backend/app/worker.py`、`backend/app/models.py`、`backend/tests/test_core.py`、`frontend/index.html`、`frontend/src/App.tsx`、`Dockerfile`、`compose.yaml`、`.env.example`、`.dockerignore`、`README.md`、`docs/ARCHITECTURE.md` 和 `功能说明与扩展指南.md`。
-- 兼容性：API 路径、SQLite schema、任务记录、ComfyUI 地址与 H3 graph 均不变；旧模式的已完成任务可继续查看和下载，但排队或运行中的旧任务无法在新版本恢复。
-- 验证命令：`docker compose --env-file .env.example config`、`python -m unittest discover -s backend/tests -p test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`、`docker compose build`、`curl http://127.0.0.1:18189/api/health`。
-- 回滚方式：停止容器并加载上一版镜像与 Compose 文件，恢复旧工作流挂载和 `.env` 的 `ZLY_AI_VIDEO_STUDIO_WORKFLOW_DIR` 后启动；不使用 `docker compose down -v`，以保留任务和账号数据。
-
-## 2026-08-11 运行环境变量品牌迁移
-
-- 原因：生产部署统一使用 `ZLY AI Video Studio` 品牌命名，避免运行配置继续沿用旧前缀。
-- 受影响文件：`compose.yaml`、`.env.example`、`Dockerfile`、`backend/app/config.py`、`local_video_studio.py`、本地启动脚本、`README.md` 和 `功能说明与扩展指南.md`。
-- 当前基线：服务器通过 `ZLY_AI_VIDEO_STUDIO_COMFY_URL=http://127.0.0.1:18188` 访问唯一 ComfyUI；工作台继续仅监听 `127.0.0.1:18189`，数据目录与容器内挂载路径不变。
-- 兼容性：API、SQLite schema、任务队列、工作流节点 ID、模型路径与端口不变；旧环境变量不再被读取，部署配置必须同步更新。
-- 验证命令：`docker compose --env-file .env.example config`、`python -m unittest discover -s backend/tests -p test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`。
-- 回滚方式：恢复本次变更的配置、镜像和启动文件；无需迁移或清理数据库与媒体文件。
-
-
-## 2026-08-11 品牌与运行数据迁移
-
-- 原因：所有产品自有运行标识统一迁移为 `ZLY AI Video Studio`。
-- 受影响文件：`backend/app/config.py`、`auth.py`、`main.py`、工作流构建器、`frontend/src/local-resource-store.ts`、`desktop/`、Docker、启动脚本、构建配置、工具脚本和三份文档。
-- 当前基线：数据库文件为 `zly-ai-video-studio.db`，会话 Cookie 为 `zly_ai_video_studio_session`，ComfyUI 输出前缀、任务 worker、浏览器 IndexedDB 和桌面端交付子目录均使用产品名；固定 ComfyUI 目录通过工作台父目录计算，避免在产品代码中硬编码旧路径。
-- 兼容性：启动时自动迁移旧数据库与 WAL/SHM 文件；旧浏览器本地资源记录会复制到新 IndexedDB；Cookie/CSRF 变更会使旧会话失效。API、SQLite schema、任务队列、模型与 ComfyUI 端口不变。
-- 验证命令：`docker compose --env-file .env.example config`、`python -m unittest discover -s backend/tests -p test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`、`pnpm --dir desktop run build`。
-- 回滚方式：恢复本次代码与配置；若已迁移数据库，停止服务后将新数据库及其 WAL/SHM 文件改回旧名称。不要删除上传素材或暂存文件。
-
-## 2026-08-11 browser-stream 远端 ComfyUI 交付
-
-`browser-stream` 是默认资源 provider。任务完成时，`ComfyService.download()` 校验并保存 ComfyUI `filename/subfolder/type=output` 引用，不请求 `/view` 的文件内容。`/api/jobs/{job_id}/outputs/{output_index}/download` 先执行既有会话或桌面临时凭证授权，再向 `ZLY_AI_VIDEO_STUDIO_COMFY_URL/view` 发起流式请求，并把响应块直接转发给员工浏览器或桌面客户端。响应不包含 ComfyUI URL、文件名或子目录。
-
-服务器仅保存 SQLite、上传素材和极少数旧版/多阶段兼容文件；完成视频保留在远端 ComfyUI 电脑的 `output`。当服务器的 `127.0.0.1:18188` 是 FRP 到远端电脑的映射时，容器继续通过 host network 访问它，既不需要 `COMFY_OUTPUT_DIR`，也不需要向公网公开 ComfyUI `/view`。用户成功写入本机目录后，`delivered` 只标记交付完成；远端输出由 ComfyUI 电脑的保留策略清理。
-
-- 原因：消除工作台服务器对视频成片的磁盘占用，同时保留工作台的用户授权边界。
-- 受影响文件：`backend/app/resource_storage.py`、`backend/app/comfy_service.py`、`backend/app/main.py`、`backend/app/config.py`、`compose.yaml`、`.env.example`、`Dockerfile`、测试与三份主文档。
-- 兼容性：`browser-local` 仍可显式配置并维持原暂存清理行为；旧暂存结果和 `results` 兼容读取。七牛云应作为另一 Provider 实现上传、私有签名 URL 与回收，业务路由继续仅使用统一资源契约。
-- 验证：`python -m unittest discover -s backend/tests -p test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`、`docker compose --env-file .env.example config`、`docker compose build`。
-- 回滚：切回 `browser-local` 并恢复上一版带 `COMFY_OUTPUT_DIR` 的 Compose/镜像；SQLite、上传素材和已保存到员工电脑的文件不需要迁移。
-
-## 2026-08-12 Nginx browser-stream 反向代理
-
-`docker/nginx/zly-ai-video-studio.conf.example` 将 HTTP 重定向到 HTTPS，并仅代理工作台根路径和 `/api/` 至 `127.0.0.1:18189`。`/api/auth/setup` 仅允许服务器回环地址；不定义任何 ComfyUI location，因此 FRP 映射的 `127.0.0.1:18188`、`/view`、`/prompt`、`/history`、`/upload/image` 和 `/ws` 不会向公网暴露。
-
-`/api/` 使用 `proxy_request_buffering off`、`proxy_buffering off` 和 `proxy_max_temp_file_size 0`，使 `browser-stream` 的输出流不被 Nginx 写入临时文件；读取和发送超时设为 600 秒以适配远端 ComfyUI 经 FRP 的大文件传输。
-
-- 原因：避免反向代理默认缓冲破坏“完成视频不落服务器磁盘”的交付目标。
-- 受影响文件：`docker/nginx/zly-ai-video-studio.conf.example`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：同源 Cookie、CSRF、工作台 API、容器端口与 ComfyUI FRP 映射不变；仅需按实际域名和证书路径替换 Nginx 配置占位值。
-- 验证：`sudo nginx -t`、`sudo systemctl reload nginx`、`curl -I https://<工作台域名>/api/health`；确认 `ss -lntp` 中的 18188/18189 仅监听回环地址。
-- 回滚：移除 `/etc/nginx/conf.d/zly-ai-video-studio.conf` 并重载 Nginx，或恢复上一版虚拟主机；不会影响 Docker 数据卷、ComfyUI 或员工本地文件。
-
-## 2026-08-12 Docker 配置模块启动修复
-
-- 原因：运行镜像内的工作台目录为 `/app`。旧的本地 ComfyUI 默认目录使用固定祖先索引，在容器导入 `backend.app.config` 时越界，导致 FastAPI 在绑定 `127.0.0.1:18189` 前退出。
-- 受影响文件：`backend/app/config.py`、`backend/tests/test_core.py`、`README.md`、`docs/ARCHITECTURE.md` 和 `功能说明与扩展指南.md`。
-- 当前基线：默认本地 ComfyUI 根目录由工作台目录的父级推导；Docker 保持通过 `ZLY_AI_VIDEO_STUDIO_COMFY_URL=http://127.0.0.1:18188` 调用服务器已有的唯一 ComfyUI，不挂载其 `output` 目录。
-- 兼容性：`18189`、`/api`、SQLite、任务队列、工作流协议和节点 ID 均不变。
-- 验证命令：`python -m unittest discover -s backend/tests -p test_core.py`、`docker compose build`、`docker compose up -d`、`curl http://127.0.0.1:18189/api/health`。
-- 回滚方式：恢复上述配置、测试和文档文件，重新构建并启动上一镜像；不使用 `docker compose down -v`，以保留数据卷。
-
-## 2026-08-12 tar 镜像一键部署脚本
-
-- 原因：标准化离线镜像更新并避免手动命令遗漏健康验证或误用会删除数据卷的 Compose 参数。
-- 受影响文件：`deploy-server-image.sh`、`README.md`、`docs/ARCHITECTURE.md` 和 `功能说明与扩展指南.md`。
-- 当前基线：脚本默认加载项目目录内 `packages/zly-ai-video-studio_latest.tar`，并回退兼容项目目录内同名 tar；使用 `docker compose up -d --no-build --force-recreate zly-ai-video-studio` 重建容器，并在 30 秒内轮询 `127.0.0.1:18189/api/health`。失败时输出最近 100 行容器日志。
-- 兼容性：不执行 `docker compose down`，不删除命名卷；端口、API、ComfyUI 连接和数据存储不变。
-- 验证命令：`bash deploy-server-image.sh`。
-- 回滚方式：将上一版镜像归档作为第一个参数重新执行脚本；不使用 `docker compose down -v`。
-
-## 2026-08-12 首位管理员容器初始化命令修正
-
-- 原因：部署文档使用 `python - <<'PY'` 向解释器传递脚本，该形式占用标准输入，导致脚本中的 `input()` 和 `getpass()` 无法从 SSH 终端读取账号资料并报 `EOFError`。
-- 受影响文件：`README.md`、`docs/ARCHITECTURE.md` 和 `功能说明与扩展指南.md`。
-- 当前基线：服务器管理员在 `docker compose exec zly-ai-video-studio sh` 后使用 `python -c` 执行初始化请求；Python 代码通过命令参数传递，标准输入继续连接容器终端。`/api/auth/setup` 仍仅接受容器回环地址 `127.0.0.1:18189`。
-- 兼容性：账号模型、SQLite、会话、Nginx 回环限制、容器端口与公网 API 均不变。已成功初始化的环境无需执行此操作。
-- 验证命令：在未初始化环境中执行 README 的初始化命令，确认返回认证状态 JSON；随后访问 `https://<工作台域名>/api/auth/status`，确认 `setup_required` 为 `false`。
-- 回滚方式：恢复三份文档中原有命令；该变更不修改容器、镜像、数据库或用户数据。
-
-## 2026-08-12 browser-stream ComfyUI 宿主机直连
-
-- 原因：当员工浏览器与远端 ComfyUI 位于同一宿主机时，原有链路会将视频从该主机经 FRP 传至工作台服务器，再回传至同一浏览器，产生不必要的网络传输。
-- 当前基线：`GET /api/jobs/{job_id}/outputs/{output_index}/browser-direct` 仅在既有会话鉴权、任务归属校验、任务成功和 `browser-stream` 输出引用有效后，返回固定回环地址 `http://127.0.0.1:8188/view` 的受控查询地址。浏览器在写入已授权目录前先尝试该地址，并以 `ReadableStream` 分块写盘；本机没有目标 ComfyUI、CORS 不允许、文件不可读或其他直连失败时，自动回退已有的 `/download` 服务器流式交付。任务列表和媒体 API 继续隐藏 `_comfy_source`。
-- 运行要求：ComfyUI 宿主机必须以 `--enable-cors-header <实际工作台 HTTPS Origin>` 启动，例如 `Start-ComfyUI.cmd --enable-cors-header https://comfyui.zlyun168.com`。禁止无参数或 `*` CORS；ComfyUI 继续只监听 `127.0.0.1:8188`，不新增端口、代理或第二套实例。
-- 受影响文件：`backend/app/main.py`、`backend/app/models.py`、`frontend/src/local-resource-store.ts`、`backend/tests/test_core.py`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：既有 `/download`、桌面客户端、SQLite、任务队列、资源 Provider、ComfyUI 节点 ID、模型路径、FRP 和端口均不变；未配置 CORS 或非宿主机浏览器无感回退。
-- 验证命令：`python -m unittest discover -s backend/tests -p test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`、`docker compose build`；在 ComfyUI 宿主机以 Chrome/Edge 验证文件直接写入，且 DevTools Network 中视频字节来自 `127.0.0.1:8188`，再在非宿主机验证回退 `/api/jobs/.../download`。
-- 回滚方式：恢复本次后端、前端和文档变更后重新构建镜像；或停止使用 `--enable-cors-header` 并重启 ComfyUI，浏览器将自动仅使用原服务器流式交付，不涉及数据库或媒体迁移。
-## 2026-08-12 ComfyUI/FRP 断线队列恢复
-
-- 原因：ComfyUI 崩溃或 FRP 重启会丢失运行中的 `prompt_id`；旧 worker 会在 `/history` 无限等待至总超时，阻塞后续串行任务，迫使运维人员重启工作台。
-- 实现：`ComfyService` 对提交、上传和已提交任务轮询识别 ComfyUI/FRP 不可达；连续 30 秒无响应，或 ComfyUI 恢复响应后连续 30 秒查不到原 `prompt_id`，抛出可恢复中断。`JobWorker` 将当前任务标为 `interrupted` 并清除执行标识，随即继续队列；其他安全失败的 H3 任务也可显式重试。`POST /api/jobs/{job_id}/retry` 仅允许任务所有者或管理员将已中断或已失败且无执行标识的 H3 任务重新入队；前端任务详情提供“重新提交”按钮。
-- 兼容性：端口、FRP 映射、ComfyUI 节点、数据库 schema 和既有创建任务接口不变。任务不会自动重复提交，以免 ComfyUI 实际仍在执行时重复生成；仅用户显式重新提交才会创建一次新的 ComfyUI `prompt_id`。
-- 验证命令：`python -m unittest discover -s backend/tests -p test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`。
-- 回滚方式：恢复 `backend/app/comfy_service.py`、`worker.py`、`storage.py`、`main.py`、`frontend/src/App.tsx` 及本记录的上一个版本；无需迁移或清理 SQLite、上传素材和 ComfyUI 输出。
-
-## 2026-08-12 工作流参数视觉控件元数据
-
-- 原因：动态工作流注册表需要支持图标化画面比例、同弹层分辨率和可输入时长滑杆，而不让前端根据参数名分支。
-- 当前基线：`workflow_registry.py` 通过 `ui_control="visual-settings"` 和 `ui_companion="quality"` 声明画面设置组合控件，通过 `ui_control="duration-slider"` 声明数值滑杆。前端只按这些元数据渲染；比例、分辨率和时长的实际校验与 ComfyUI graph 映射不变。
-- 受影响文件：`backend/app/workflow_registry.py`、`frontend/src/App.tsx`、`frontend/src/index.css`、`backend/tests/test_core.py` 和三份主文档。
-- 兼容性：`GET /api/modes` 的 schema 增加可忽略的展示字段；`POST /api/jobs` 的 options 结构、SQLite、任务队列、节点 ID、模型路径、固定 `7865`/`8188` 端口均不变。
-- 验证命令：`python -m unittest discover -s backend/tests -p test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`。
-- 回滚方式：恢复本次注册表、前端、测试和文档；不涉及数据库、任务或媒体迁移。
-## 2026-08-13 生图/生视频统一创作工作台
-
-- 原因：将受管 GRS 图片执行器与既有 ComfyUI 视频执行器纳入同一任务聚合、轮次、生成项和本地交付架构。
-- 当前基线：`workflow_registry.py` 声明 `media_type`、`executor`、完整 options schema、UI 层级和条件显示；视频走单一串行 ComfyUI queue，图片走最多 4 个并发 generation item。`jobs` 是任务聚合并镜像最新轮次，`job_rounds` 保存每轮参数和引用，`generation_items` 保存执行器、远端任务 ID、状态与输出。GRS 配置是单行表，API Key 使用 Fernet 加密。
-- 恢复语义：有 `remote_task_id` 的 GRS 运行项在重启后继续轮询；运行中但缺少远端 ID 的项标记中断，禁止自动重提以避免重复扣费。视频继续使用既有 Comfy prompt 恢复规则。旧 `jobs` 在幂等迁移中原地生成第 1 轮与第 1 项，原 job ID、输出、交付和 Comfy 标识保留。
-- 资源边界：GRS URL 仅允许 HTTPS 公网目标，每次重定向重新校验 DNS/IP，并校验图片 MIME、签名和 50 MB 上限。图片存入现有 staging provider，员工本地写入成功后删除；图片转视频由前端从已授权本地目录读取原图并重新上传，服务端不延长留存。
-- 受影响文件：后端模型、注册表、SQLite、GRS 客户端/凭证服务、双通道 worker、API、前端懒加载媒介模块、管理设置、本地交付与部署配置。
-- 兼容性：保留数据库文件名、`ZLY_AI_VIDEO_STUDIO_*` 前缀、包名、顶层 JobResponse、旧输出路由、固定 `7865`/`8188` 和已有 Comfy graph/节点 ID。旧 Flux 图片任务标记只读。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test*.py"`、`pnpm --filter zly-ai-video-studio-webui build`、`docker compose --env-file .env.example config`、桌面和 `390×844` 浏览器回归。
-- 回滚方式：停止服务并恢复上一镜像；使用迁移前自动生成的 `*.pre-ai-studio-migration.bak` 恢复 SQLite。员工本地作品、上传素材和 ComfyUI 输出无需删除。
-
-## 2026-08-13 图片参数弹窗选择
-
-- 原因：图片生成的比例和分辨率需要与视频工作台采用同一套参数选择体验。
-- 当前基线：两个 GRS 图片工作流的 `aspect_ratio` 在注册表中声明 `ui_control="visual-settings"`、`ui_companion="resolution"` 和比例 `ui_options`；前端继续完全依据注册表元数据复用现有 Ant Design Popover 控件。
-- 受影响文件：`backend/app/workflow_registry.py`、`backend/tests/test_core.py` 和三份主文档。
-- 兼容性：`POST /api/jobs` options、GRS 映射、SQLite、任务队列、ComfyUI 节点、模型路径和固定 `7865`/`8188` 端口不变。旧客户端可忽略新增展示元数据。
-- 验证命令：`python -m unittest discover -s backend/tests -p test_core.py`、`pnpm --filter zly-ai-video-studio-webui build`，并在桌面与 `390×844` 视口检查弹窗。
-- 回滚方式：恢复本次注册表、测试和文档修改；无需迁移或清理 SQLite、任务或媒体。
-
-## 2026-08-13 GRS 本地凭证启动与连接测试修复
-
-- 原因：本地启动脚本未设置 Fernet 主密钥，且连接测试只读取已保存凭证，导致管理员输入正确 Key 后仍在访问上游前收到“GRS API Key 不可用”。
-- 当前基线：Windows 启动脚本通过 `backend.app.local_credential_key` 首次创建并持续复用 `data/credential.key`，显式环境变量仍优先；连接测试请求可携带当前 Base URL/API Key，旧的无请求体调用继续测试已保存配置。GRS 余额请求与 Smart-Floor-Planner 一致，只在 JSON body 发送 `apiKey`，不附加 Bearer 头。
-- 受影响文件：`启动本地视频工作台.bat`、`backend/app/local_credential_key.py`、`models.py`、`grs_provider.py`、`grs_client.py`、`main.py`、`frontend/src/admin/GrsProviderSettings.tsx`、测试和主文档。
-- 兼容性：SQLite schema、已保存密文、任务/轮次、固定端口、ComfyUI 和 GRS 生成协议不变；服务器仍可通过 `ZLY_AI_VIDEO_STUDIO_CREDENTIAL_KEY` 管理主密钥。测试接口无请求体的旧调用保持可用。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test*.py"`、`pnpm --filter zly-ai-video-studio-webui build`，并在管理页验证凭证状态和测试交互。
-- 回滚方式：恢复上述文件并重启工作台；保留 `data/credential.key` 不影响旧版本，删除它前必须确认数据库中没有需要继续解密的 GRS 凭证。
-
-## 2026-08-14 七牛云持久媒体存储
-
-- 原因：完成结果需要在图片和视频两条执行链路中统一落到可持久化的对象存储。
-- 受影响文件：`backend/app/qiniu_storage.py`、`qiniu_provider.py`、`resource_storage.py`、`storage.py`、`main.py`、`models.py`，以及 `frontend/src/admin/QiniuStorageSettings.tsx`、`Root.tsx`。
-- 当前基线：SQLite 的 `qiniu_provider_settings` 保存启用状态、Bucket、区域、HTTPS 域名、对象前缀和加密后的 AK/SK；启用时运行中的 `ResourceStorage` 切换到 Qiniu。ComfyUI 和 GRS 输出都会先通过该存储上传，任务仅持久化对象键；下载 API 以 307 跳转至五分钟私有签名链接。
-- 运行要求：Docker 由 `backend/requirements.txt` 安装 `qiniu==7.16.0`；本地 Windows 启动脚本会检查内置 Python 的 SDK 并在缺失时安装。
-- 兼容性：未启用七牛云时仍使用环境变量指定的 `browser-stream` 或 `browser-local` 存储。已有任务继续按原路径读取，且不会被自动迁移或删除。
-- 验证：`python -m unittest discover -s backend/tests -v`、`pnpm --dir frontend build`。
-- 回滚：关闭管理端开关恢复本地存储；如需移除代码，恢复上述受影响文件和 `qiniu==7.16.0` 依赖，不执行批量对象删除。
-
-## 2026-08-14 GRS 余额快照创作页展示
-
-- 原因：让员工在图片生成前直接看到管理员最近成功查询的 GRS 上游余额。
-- 当前基线：超级管理员继续通过 `POST /api/admin/providers/grs/balance` 手动查询上游并写入 SQLite；所有已登录用户可通过 `GET /api/providers/grs/balance` 获取受控刷新后的 `credits` 和 `queried_at`。图片生成页生成期间每 5 秒轮询、空闲时每 15 秒轮询；服务层以 10 秒缓存合并请求，并在每张图片成功后异步刷新。浏览器不接触 API Key。
-- 受影响文件：`backend/app/models.py`、`backend/app/grs_provider.py`、`backend/app/main.py`、`frontend/src/App.tsx`、`backend/tests/test_ai_studio.py`、`backend/tests/test_core.py` 及三份主文档。
-- 兼容性：数据库 schema、GRS API、任务队列、ComfyUI 节点、模型路径、端口与已有管理员查询接口均不变；未更新的客户端不受影响。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test*.py"`、`pnpm --dir frontend build`，并在桌面及 `390×844` 视口验证图片模式中的余额展示。
-- 回滚方式：恢复上述变更并重启工作台；无需删除或迁移 SQLite 中的余额快照。
-
-## 2026-08-14 即梦式任务会话栏与任务元数据
-
-- 原因：任务列表需要直接呈现结果封面，并提供置顶、重命名、删除等会话管理能力；图片/视频切换需要与即梦创作面板保持一致。
-- 实现：`jobs.pinned` 作为 SQLite 兼容新增字段；`PATCH /api/jobs/{job_id}` 更新标题或置顶状态，`DELETE /api/jobs/{job_id}` 删除已结束任务记录；`GET /api/jobs` 按置顶优先、创建时间倒序返回。前端任务行读取结果/参考图封面并通过 Ant Design `Dropdown` 暴露菜单。
-- 受影响文件：`backend/app/models.py`、`backend/app/storage.py`、`backend/app/main.py`、`backend/tests/test_ai_studio.py`、`frontend/src/App.tsx`、`frontend/src/index.css`、`frontend/DESIGN.md`。
-- 兼容性：既有任务自动补齐 `pinned=0`；生成中的任务拒绝删除；ComfyUI graph、工作流节点 ID、媒体路径和端口不变。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test*.py"`、`pnpm --dir frontend build`，并在已登录 Chrome 中检查任务行 DOM、悬浮菜单和生成类型下拉。
-- 回滚方式：恢复上述后端、前端和文档文件并重启工作台；无需清理 SQLite，既有任务数据可继续保留。
-
-## 2026-08-14 即梦式右侧创作工作台
-
-- 原因：右侧生成区需要与即梦的创作面板保持一致，减少参考图、提示词和生成参数之间的视觉跳跃。
-- 实现：保留现有工作流和参数协议，将生成表单整理为白色圆角创作卡；参考图槽位固定为 106px 高度，底部工具栏使用 36px 控件并按生成类型、工作流、画面设置、时长和提交动作排列；图片/视频切换仍由 Ant Design `Select` 驱动。
-- 受影响文件：`frontend/src/App.tsx`、`frontend/src/index.css`、`frontend/DESIGN.md` 及三份主文档。
-- 兼容性：不改变 `/api/modes`、任务提交字段、ComfyUI graph、节点 ID、模型路径和固定端口；图片与视频模式继续复用同一工作流注册表。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test*.py"`、`pnpm --dir frontend build`，并在已登录 Chrome 中检查创作卡、参考槽位、工具栏尺寸及图片/视频切换。
-- 回滚方式：恢复上述前端和文档文件并重新构建；无需迁移或清理 SQLite。
-
-## 2026-08-14 即梦式媒体图标与视频参数栏修复
-
-- 原因：媒体切换缺少即梦式图标，视频模型下拉触发器与菜单过窄，时长文本在窄按钮中折行，分辨率按钮的非选中态文字对比度不足。
-- 实现：图片/视频选项增加 Lucide 图标；视频工作流控件扩展为 220px、菜单扩展为 248px 并取消横向溢出；时长控件扩展为 76px 并保持单行；Popover 内分辨率按钮统一浅色 hover 和可读文字颜色。
-- 受影响文件：`frontend/src/App.tsx`、`frontend/src/index.css` 及三份主文档。
-- 兼容性：不改变媒体类型值、工作流注册表、参数提交和任务协议；仅调整前端控件展示。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test*.py"`、`pnpm --dir frontend build`，并在 Chrome 中检查菜单宽度、图标节点和分辨率 computed style。
-- 回滚方式：恢复上述前端和文档文件并重新构建；无需迁移或清理 SQLite。
-
-## 2026-08-14 即梦式下拉与比例弹层细节修复
-
-- 原因：Ant Design portal 弹层和新版 Select 根节点样式未被浅色主题完全覆盖，导致控件出现双层边框、模型名称截断和比例弹层对比度不足。
-- 实现：压平创作工具栏内 `.ant-select` 根节点为 36px 无边框内容层；工作流下拉菜单扩展到 224px 以上并取消选项文本省略；Popover 改用 portal-safe 的白色表面、深色文字和蓝色选中态。
-- 受影响文件：`frontend/src/App.tsx`、`frontend/src/index.css` 及三份主文档。
-- 兼容性：不改变 Select 值、工作流 ID、参数提交和任务协议；所有修复仅作用于创作工作台视觉层。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test*.py"`、`pnpm --dir frontend build`，并在 Chrome 中读取 Select/Popover 的 computed style。
-- 回滚方式：恢复上述前端和文档文件并重新构建；无需迁移或清理 SQLite。
-## 2026-08-14 白色主题文字对比度与模型触发器修复
-
-- 原因：白色创作工作台切换后，视频模型默认选择器和时长弹层沿用了过窄容器或深色主题的低对比样式，导致名称截断及刻度难以辨认。
-- 当前基线：视频模型选择器的桌面宽度为 248px，触发器与下拉菜单使用相同的最小宽度；时长弹层的刻度、输入数字和滑轨在 portal 渲染时也统一使用深色文字与清晰的蓝色选中态。白色顶栏只将精确的 `.text-white` 作为白字处理，避免把 `hover:text-white` 误应用到默认状态。
-- 受影响文件：`frontend/src/App.tsx`、`frontend/src/index.css`、`frontend/DESIGN.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改变 `/api/modes`、`POST /api/jobs`、任务数据、ComfyUI 节点、模型路径或固定 `7865`/`8188` 端口。
-- 验证：`python -m unittest discover -s backend/tests -p "test*.py"`、`pnpm --dir frontend build`，并在 `http://127.0.0.1:7865` 的 Chrome DOM 中检查模型文字没有溢出、时长弹层刻度和数值的计算颜色。
-- 回滚：恢复上述前端样式、组件与三份文档的本次变更后重新构建前端；不涉及 SQLite、任务或媒体迁移。
-## 2026-08-14 创作工具栏控件防压缩修复
-
-- 原因：窄桌面或较长模型名称下，创作工具栏的 flex 子项允许收缩，导致模型选择器被挤压或仅剩空白区域。
-- 实现：白色主题工具栏的业务控件统一禁止 flex-shrink；空间不足时依靠已有 flex-wrap 换行，模型名称、比例和时长控件保持注册表定义的可用宽度。
-- 受影响文件：`frontend/src/index.css`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改变工作流注册表、任务接口、SQLite、ComfyUI 节点或固定端口。
-- 验证：`python -m unittest discover -s backend/tests -p "test*.py"`、`pnpm --dir frontend build`、Impeccable detector。
-- 回滚：恢复本次前端样式和文档变更并重新构建前端。
-## 2026-08-14 媒体类型下拉菜单宽度修复
-
-- 原因：图片/视频生成下拉菜单按选项内容自适应时只有 100px，窄于媒体触发器，打开后产生压缩感。
-- 实现：媒体 Select 使用独立的 `studio-media-select-popup` 样式，菜单最小宽度与触发器统一为 140px；模型选择器继续保持 248px。
-- 受影响文件：`frontend/src/App.tsx`、`frontend/src/index.css`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改变生成类型、工作流注册表、任务接口或后端协议。
-- 验证：Chrome DOM 计算宽度、`python -m unittest discover -s backend/tests -p "test*.py"`、`pnpm --dir frontend build`。
-- 回滚：恢复本次前端样式与文档变更并重新构建前端。
-
-## 2026-08-15 图片联合参数选择器
-
-- 原因：图片生成工具栏曾在比例与分辨率联合控件之后重复展示分辨率、生成数量，且浅色主题会让参考图上传图标使用不可见的白色前景。
-- 受影响文件：`backend/app/workflow_registry.py`、`frontend/src/App.tsx`、`frontend/src/index.css`、`backend/tests/test_ai_studio.py`、`README.md` 与 `功能说明与扩展指南.md`。
-- 当前基线：`visual-settings` 可通过可选的 `ui_companions` 数组声明其嵌入式参数；前端仅渲染未嵌入的 `primary` 参数，并从 schema 生成比例、分辨率与数量分组。`POST /api/jobs` options 和 GRS 请求映射保持不变。
-- 兼容性：旧客户端可以忽略 `ui_companions`；无需数据库迁移，不改变端口、ComfyUI 实例或节点 ID。
-- 验证：运行 `pnpm --dir frontend build` 和 `<ComfyUI Python> -m unittest backend.tests.test_ai_studio`，在 `http://127.0.0.1:7865` 的桌面及 `390x844` 视口打开图片参数弹层，确认工具栏只有一个摘要控件且上传图标可见。
-- 回滚：恢复上述注册表、前端、测试和文档文件后重新构建前端；不需要清理任务、媒体或数据库。
-
-## 2026-08-17 即梦式生成与资产任务栏
-
-- 当前基线：`frontend/src/App.tsx` 以 `workspaceView` 管理“生成”和“资产”两个工作区；生成工作区的任务栏固定在全局导航右侧，分为“当前创作”和“最近”，`taskRailCollapsed` 控制其收起状态。资产条目从任务轮次输出构建，旧任务没有轮次输出时回退读取顶层 `outputs`。
-- 受影响文件：`frontend/src/App.tsx`、`frontend/src/index.css`、`README.md`、`功能说明与扩展指南.md`。
-- 兼容性：仅改变前端展示与导航状态，不改变后端 API、任务队列、SQLite schema、工作流 graph、ComfyUI 节点、模型路径或固定端口。
-- 验证：`python -m unittest discover -s backend/tests -p "test*.py"`、`pnpm --dir frontend build`，并在 Chrome 桌面与 `390x844` 视口完成布局和资产跳转检查。
-- 回滚：恢复上述前端与文档变更并重建前端；无需数据迁移。
-
-## 2026-08-17 即梦式资产媒体库
-
-- 当前基线：资产工作区在 `workspaceView === "assets"` 时隐藏会话任务栏，只保留全局导航；`assetSection`、`assetMediaFilter` 和 `assetSearch` 仅管理本地展示状态。任务输出按 `job.created_at` 分组，并从既有输出数据构建图片/视频缩略图。
-- 受影响文件：`frontend/src/App.tsx`、`frontend/src/index.css`、`README.md`、`功能说明与扩展指南.md`。
-- 兼容性：不改变 `/api/jobs`、SQLite schema、任务队列、工作流 graph、ComfyUI、媒体交付或固定端口。
-- 验证：`pnpm --dir frontend build`、`python -m unittest discover -s backend/tests -p "test*.py"`，并在 Chrome 桌面和 `390x844` 视口检查筛选、标签、日期网格与无横向溢出。
-- 回滚：恢复上述前端和文档变更并重建前端；无需数据迁移。
-
-## 2026-08-17 LLM 大模型服务与提示词智能优化
-
-- 原因：工作台创作者需要对粗糙简短的提示词进行电影级运镜、动态细节与艺术构图扩写优化；支持通用 OpenAI 兼容协议与 ModelScope（魔搭社区）等平台免费大模型。
-- 当前基线：
-  - 后端提供通用 `OpenAICompatibleClient`，通过 `/chat/completions` 标准接口进行通信；
-  - `LlmProviderService` 管理启闭状态、Base URL、Model 名称与 Fernet 加密存储的 API Key / Token；
-  - SQLite 数据库通过 `llm_provider_settings` 表持久化配置，预设 ModelScope 免费模型（`Qwen/Qwen2.5-72B-Instruct`）；
-  - 提供 `/api/admin/providers/llm`（管理员配置与连通性测试）与面向创作者的 `/api/llm/optimize-prompt`（提示词优化）；
-  - 前端超级管理员设置提供“LLM 大模型”配置页，创作者输入框提供一键“AI 优化”按钮与动画状态。
-- 受影响文件：`backend/app/llm_client.py`、`backend/app/llm_provider.py`、`backend/app/models.py`、`backend/app/storage.py`、`backend/app/main.py`、`backend/tests/test_llm.py`、`frontend/src/admin/LlmProviderSettings.tsx`、`frontend/src/Root.tsx`、`frontend/src/App.tsx`、`docs/ARCHITECTURE.md`、`功能说明与扩展指南.md`、`README.md`。
-- 兼容性：新增独立的 Provider 表和 API 接口，完全向下兼容已有的任务数据、ComfyUI 实例与 GRS 服务；若未配置或未启用 LLM，工作台提示词输入保持原有手动编辑行为。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test_*.py"`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述代码与文档文件，重新执行前端 build 即可；数据库表无破坏性改动。
-
-## 2026-08-17 管理设置白色系高对比度视觉重构与本地凭据回退
-
-- 原因：管理后台此前沿用暗黑背景与低对比度文字，导致 Ant Design 警告框（Alert）和文本在暗色底上严重看不清；本地未设置环境变量时凭证主密钥未自动加载。
-- 当前基线：
-  - 管理设置（账号管理、AI 供应商、LLM 大模型、媒体存储）全面重构为纯白/浅灰（Light Theme）现代卡片布局（`#f8f9fa` 底色、`#ffffff` 卡片面板、`#111827`/`#4b5563` 高对比度正文与 Label）；
-  - `backend/app/config.py` 中的 `credential_key` 在环境变量未传入时自动从 `data/credential.key` 加载/确保本地 Fernet 主密钥，解决本地开发时主密钥不可用的问题；
-  - 视觉规范已正式写入 `AGENTS.md`。
-- 受影响文件：`backend/app/config.py`、`frontend/src/Root.tsx`、`frontend/src/admin/LlmProviderSettings.tsx`、`frontend/src/admin/GrsProviderSettings.tsx`、`frontend/src/admin/QiniuStorageSettings.tsx`、`AGENTS.md`、`docs/ARCHITECTURE.md`、`功能说明与扩展指南.md`、`README.md`。
-- 兼容性：不改变接口路由与数据库结构，纯视觉与配置加载优化。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test_*.py"`、`pnpm --dir frontend build`。
-- 回滚方式：恢复对应前端与配置文件后重新构建。
-
-## 2026-08-17 MiniMax H3 官方提示词技能体系与通用大模型深度融合
-
-- 原因：为了充分发挥 MiniMax-H3 视频大模型对多模态时间线（`integrated_multimodal_description`）、环境音效（`overall_soundscape`）、非剧情音乐（`non_diegetic_music`）、三维运镜语法及细分风格（产品广告、3D动画、纸艺定格、手绘实景等）的视听生成能力，将官方开源技能规范与工作台通用 LLM 优化器深度整合。
-- 当前基线：
-  - 后端新增 `backend/app/llm_minimax_skills.py` 技能知识库，内置 9 款官方风格技能（通用电影级、极简电商广告、3D风格化动画、立体纸艺定格、品牌宣传片、音乐短片与字效、双人游戏片头、纸拼贴定格、手绘发光实景混合）；
-  - `build_h3_system_prompt` 自动识别工作流模式与参考图数量（0张 T2VA、1张 I2VA、多张 Ref2VA），自动组织 `<Picture 1>` 到 `<Picture N>` 引用与对齐标号；
-  - 提供 `GET /api/llm/skills` 接口与扩展的 `POST /api/llm/optimize-prompt` 接口（支持 `skill_id`、`reference_count`、`workflow_id`）；
-  - 前端输入框工具栏集成 Ant Design `Dropdown` 技能选择菜单，支持一键默认优化或快捷选择细分 MiniMax 风格技能。
-- 受影响文件：`backend/app/llm_minimax_skills.py`、`backend/app/llm_client.py`、`backend/app/llm_provider.py`、`backend/app/models.py`、`backend/app/main.py`、`backend/tests/test_llm.py`、`frontend/src/App.tsx`、`docs/ARCHITECTURE.md`、`功能说明与扩展指南.md`、`README.md`。
-- 兼容性：完全向下兼容，未选择特定技能时默认使用电影级通用结构；图片工作流自动适配图像模型提示词优化规则。
-- 验证命令：`pytest backend/tests/test_llm.py`、`npm run build`。
-- 回滚方式：恢复上述后端与前端代码，重新执行前端构建即可。
-
-## 2026-08-21 MiniMax H3 本地输出尺寸预设
-
-- 原因：本地 H3 的旧 `1K/2K/4K` 选项是内部 MP 档位的错误命名，无法反映实际 ComfyUI 输出尺寸。
-- 当前基线：`workflow_registry.py` 是唯一的本地 H3 分辨率能力来源。标准 H3（T2V/I2V/R2V）依照 MiniMax `ResolutionSelector` 的 `MP×1024²` 和 32 像素对齐规则提供 `.2` 至 `2.0 MP` 档位，16:9 的最高值为 `1920×1088`；不再应用工作台自定义的 `1344×768` 限制。T8 全能参考和双时钟因其自定义节点明确限制像素面积，仍只提供 `.2` 至 `.98 MP`。前端完全按 `/api/modes` 动态呈现：MP 不作为主选择文案，而是根据当前画面比例计算并显示实际输出尺寸。
-- 兼容性：历史明确传入的 `1K/2K/4K` 仍会保留原有 `0.2/0.3/0.5 MP` 的执行映射；已保存任务保持其 MP 参数。ComfyUI 节点 ID、模型路径、任务队列、SQLite、端口和媒体交付不变。
-- 验证：`python -m unittest discover -s backend/tests -p "test*.py"`、`pnpm --dir frontend build`；桌面和 `390×844` 视口验证标准 H3 可到 `1920×1088`，且 T8 不出现超过自身像素面积上限的档位。
-- 回滚：恢复注册表、测试和三份文档并重建前端；不需要数据迁移或清理媒体。
-
-## 2026-08-24 局域网 IP 访问与七牛云直链交付
-
-- 原因：局域网 IP 的 HTTP 页面不能使用浏览器 File System Access API，原有全局强制目录设置会阻塞员工使用工作台。
-- 当前基线：`frontend/src/App.tsx` 会识别非回环 IPv4/IPv6 地址；该来源不请求或强制要求本地目录，任务可直接提交。`GET /api/storage` 的 `requires_local_directory` 依据当前存储 provider 下发：七牛云持久存储为 `false`，本地暂存/流式交付为 `true`。七牛云启用后新生成的输出会标记为 `cloud`，`public_job` 与 `/api/library` 对该状态直接返回短期私有签名 URL；历史本地/流式输出仍使用原受保护下载路由，前端可直接将链接作为媒体播放地址。
-- 受影响文件：`frontend/src/App.tsx`、`backend/app/main.py`、`backend/app/models.py`、`backend/app/comfy_service.py`、`backend/app/worker.py`、`backend/tests/test_core.py`、`README.md` 和 `功能说明与扩展指南.md`。
-- 兼容性：SQLite、任务队列、ComfyUI 节点、模型路径、固定 `7865`/`8188` 端口和既有下载路由均不变；`127.0.0.1` 的本地目录工作流保持不变。
-- 验证：`python -m unittest discover -s backend/tests -p "test*.py"`、`pnpm --dir frontend build`；使用局域网 IP、`127.0.0.1` 和启用七牛云的任务结果分别验证。
-- 回滚：恢复上述代码和文档后重新构建前端、重启工作台；不删除任何云端对象或 SQLite 数据。
-
-## 2026-08-24 七牛云视频上传可靠性修复
-
-- 原因：ComfyUI 已成功生成视频后，七牛云一次性表单上传遇到 `RemoteDisconnected` 会被 worker 当作整个任务失败。
-- 当前基线：`backend/app/qiniu_storage.py` 对超过 8 MiB 的媒体使用七牛 v2 分片上传（`qiniu==7.16.0` 通过 `put_stream(..., version="v2")`，新版 SDK 通过 `put_stream_v2`）；所有可识别的连接中断、超时、HTTP 408/429/5xx 和 SDK `status_code=-1` 失败最多指数退避重试 3 次，并保留原对象键以便安全重试。上传成功后任务协议、云端签名交付和 ComfyUI 节点不变。
-- 受影响文件：`backend/app/qiniu_storage.py`、`backend/tests/test_ai_studio.py`、`docs/ARCHITECTURE.md`、`功能说明与扩展指南.md`、`README.md`。
-- 兼容性：不改变数据库、API 字段、端口、ComfyUI 实例、节点 ID 或模型路径；未启用七牛云的本地/流式存储不受影响。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test*.py"`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述后端、测试和文档文件并重启工作台；无需删除七牛云对象或迁移数据库。
-
-## 2026-08-25 MiniMax H3 Web AI 导演台（Director Studio）系统
-
-- 原因：为用户提供对标开源社区标杆（`NickPittas/DirectorsConsole`、`seesee75-Director`、`oh-my-minimaxh3-director` 与 `AIMixer`）的一站式影视级分镜编排、运镜调度、角色一致性绑定、镜头连续性接龙与成片串播系统。
-- 当前基线：
-  - 前端左侧全局导航新增 **【🎬 导演台】**，与“生成”和“资产”并列，采用统一的白色系高对比度（Light Theme）视觉标准；
-  - 模块 `frontend/src/director/` 提供故事板、机位与运镜（`CameraControlModal`）、AI 剧本拆解（`ScriptSplitModal`）、成片串播（`SequencePlayerModal`）及主体参考槽（`<Picture 1>`~`<Picture 9>`）；
-  - 后端新增 `POST /api/llm/split-script` 接口，结合内置大模型将自然语言剧本按电影工业视听语言精准拆解为结构化分镜头脚本；
-  - 分镜任务完全复用固定 ComfyUI 8188 实例的 MiniMax H3 动态 Graph（T2V/I2V/R2V）、任务排队机制与本地目录自动交付。
-- 受影响文件：`backend/app/models.py`、`backend/app/llm_client.py`、`backend/app/llm_provider.py`、`backend/app/main.py`、`backend/tests/test_director.py`、`frontend/src/director/*`、`frontend/src/App.tsx`、`docs/ARCHITECTURE.md`、`功能说明与扩展指南.md`、`README.md`。
-- 兼容性：完全向下兼容，不破坏原有任务、数据库结构、ComfyUI 实例、节点 ID 或工作流协议；导演工程在前端持久化管理并与后端任务引擎无缝同步。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test*.py"`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述代码和文档后重新构建前端；无需数据库迁移。
-
-## 2026-08-25 云端媒体下载改为同源代理流
-
-- 原因：启用七牛云后，下载 API 对对象存储返回 HTTP 307。Toonflow 等不自动跟随 307 的客户端会把该状态当成失败（`Toonflow video download failed: HTTP 307`），无法拿到视频字节。
-- 当前基线：任务 JSON 仍返回稳定的同源 `/api/jobs/.../download`，避免轮询时签名 URL 变化导致视频闪烁。下载与媒体预览接口由后端跟随五分钟私有签名链接并流式转发对象字节，响应为 200（Range 请求可为 206），不再 307 跳转到七牛云。本地文件与 ComfyUI `browser-stream` 路径不变。
-- 受影响文件：`backend/app/main.py`、`backend/tests/test_core.py` 及三份主文档。
-- 兼容性：SQLite、任务协议、七牛云上传、ComfyUI 节点/端口和 `download_url` 路径不变；已能跟随 307 的浏览器与桌面客户端仍可下载，只是改为接收同源字节流。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test*.py"`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重启工作台；无需迁移数据库或删除云端对象。
-
-## 2026-08-25 ComfyUI 重启后自动接回或重提中断视频任务
-
-- 原因：ComfyUI 卡死、关机或进程重启会清空内存中的 `/queue` 与 `/history`。工作台原先把进行中任务标为中断后不再侦听，必须手动点“重新提交”；显存中的半成品推理本身也无法续跑。
-- 当前基线：`JobWorker` 每 8 秒核对固定 `http://127.0.0.1:8188` 的队列与历史。原 `prompt_id` 仍在运行或已完成则接回并下载；ComfyUI 已恢复但任务丢失时，按 SQLite 中的原参数自动重新提交（最多 3 次）。ComfyUI 不可达时不重提，避免重复生成。正在提交、尚无 `prompt_id` 的在途任务不会被抢占。工作流错误的 `failed` 任务仍需手动重试。
-- 受影响文件：`backend/app/worker.py`、`backend/app/comfy_service.py`、`backend/tests/test_core.py`、`frontend/src/App.tsx`、`README.md`、`docs/API.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不修改 SQLite schema、ComfyUI 节点、模型路径、固定 `7865`/`8188` 端口或创建任务接口。手动 `POST /api/jobs/{job_id}/retry` 仍可用。图片 GRS 任务不自动重提。
-- 验证命令：`python -m unittest discover -s backend/tests -p test_core.py`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重启工作台；无需迁移数据库或清理 ComfyUI 输出。
-
-## 2026-08-25 GRS 生图模型可配置目录
-
-- 原因：生图工作流写死为 GPT Image 2 / VIP，无法配置 GRS 平台已有的 Nano Banana 等模型。
-- 当前基线：SQLite `grs_image_models` 保存可启用的生图模型（`workflow_id`、`provider_model`、显示名、能力档、分辨率覆盖、默认项）。`GET /api/modes` 对已启用目录项动态生成图片工作流；H3 视频工作流仍由 `workflow_registry.py` 静态注册。能力档 `gpt_image_2` / `gpt_image_2_vip` / `nano_banana` / `nano_banana_2` 决定比例、分辨率和 `grs_request_size` 映射。任务 `mode` 为字符串，历史 `grs-gpt-image-2` / `grs-gpt-image-2-vip` 继续有效。GRS 没有模型列表 API，内置种子来自 Apifox 文档，管理员可添加自定义 ID 并「同步内置目录」补齐新种子。
-- 受影响文件：`backend/app/grs_catalog.py`、`backend/app/workflow_registry.py`、`backend/app/storage.py`、`backend/app/grs_provider.py`、`backend/app/models.py`、`backend/app/main.py`、`backend/app/worker.py`、`frontend/src/admin/GrsProviderSettings.tsx`、测试与三份主文档。
-- 兼容性：`POST /v1/api/generate`、ComfyUI 端口/节点、任务轮次协议不变；旧逗号分隔 `models`/`vip_models` 在首次迁移时写入目录。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test*.py"`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重启工作台；新表可保留，旧版本忽略它。
-
-## 2026-08-25 GRS 生图接回已出图结果
-
-- 原因：真人参考图易触发 GRS `violation` / HTTP 400；工作台原先把 400 当无效响应、成功后仍可能回写成失败，且失败任务不暴露 `download_url`，导致员工目录有图而界面显示失败。
-- 当前基线：`/v1/api/result` 解析 4xx JSON，保留结果 URL；`succeeded` 暂无 URL 时继续轮询。Worker 按 URL 列表尝试下载，落盘后不得回退为失败；`violation` 无图时给出审核说明。轮次聚合：任意生成项已有 outputs 时终态至少为 `partial`。`public_job` 与下载/交付接口按输出是否可下载授权，不再只看 `succeeded`。
-- 受影响文件：`backend/app/grs_client.py`、`backend/app/worker.py`、`backend/app/storage.py`、`backend/app/main.py`、`frontend/src/App.tsx`、`frontend/src/index.css`、测试与三份主文档。
-- 兼容性：SQLite schema、ComfyUI 节点/端口、GRS 提交协议不变。历史失败但带 outputs 的任务会在刷新后显示为 `partial` 并可下载。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test*.py"`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重启工作台；无需迁移数据库。
-
-## 2026-08-25 导演台编译器对齐现有 H3 T2V/I2V/R2V
-
-- 原因：导演台原先提交单镜中文机位前缀而不是编译结果，参考图顺序与 `<Picture n>` 错位，批量渲染不等成功就丢进队列，Analyze 只发文字假装看图。
-- 当前基线：
-  - `frontend/src/director/prompt-compiler.ts` 与 `backend/app/director_compiler.py` 以纯函数锁定参考图计划、时长 2–15 秒吸附、17k+5 帧对齐、单镜编译与 ≤15s 整段 storyboard。
-  - 单镜提交走现有 `/api/jobs`：无图 T2V、首/尾帧 I2V、主体参考 R2V；`mode`/`references`/`options`（`aspect_ratio`/`quality` 1K·2K·4K/`duration`）对齐注册表。
-  - 批量渲染改为串行接龙：等待 succeeded 后抽尾帧写入下一镜首帧再提交。
-  - 检视器显示即将提交的提示词；手动覆写只覆盖这一条。
-  - Analyze 仅在当前 LLM 支持视觉时带图调用 `POST /api/llm/analyze-subject`，否则禁用。成片可导出已有剪映草稿。导演工程仍保存在浏览器 localStorage，保存前剥离 `File`，仅保留 `data:` 预览。
-  - 不安装第三方导演自定义节点，不改已接入 H3 节点 ID，ComfyUI 仍为 `127.0.0.1:8188`。
-- 受影响文件：`frontend/src/director/*`、`backend/app/director_compiler.py`、`backend/app/llm_client.py`、`backend/app/llm_provider.py`、`backend/app/main.py`、`backend/app/models.py`、`backend/tests/test_director.py`、`docs/API.md` 与三份主文档。
-- 兼容性：不改 SQLite schema、ComfyUI 节点/端口或 `POST /api/jobs` 字段；导演工程仍保存在浏览器 localStorage。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test*.py"`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重新构建前端；无需数据库迁移。
-
-## 2026-08-25 Docker 构建先升级 pip 并钉死 pydantic-core
-
-- 原因：`python:3.11-slim-bookworm` 自带 pip 24.0。安装 `pydantic==2.13.4` 时若 `pydantic-core==2.46.4` 的 PyPI 索引拉取失败，解析器会报 `No matching distribution found for pydantic-core==2.46.4 (from versions: none)`，整次镜像构建退出。
-- 当前基线：运行阶段先 `pip install --upgrade pip`，再用 `--prefer-binary` 与 10 次重试安装依赖；`requirements.txt` 显式钉死 `pydantic-core==2.46.4`。构建默认使用清华 PyPI 镜像与 npmmirror，可通过 `PIP_INDEX_URL`、`NPM_CONFIG_REGISTRY` 覆盖。
-- 受影响文件：`Dockerfile`、`compose.yaml`、`.env.example`、`backend/requirements.txt`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：运行时 Python 包版本与本地开发一致；不改端口、SQLite、ComfyUI 或 API。
-- 验证命令：`docker compose build`、`python -m unittest discover -s backend/tests -p "test*.py"`。
-- 回滚方式：恢复上述文件后重新构建镜像；无需迁移数据库。
-
-## 2026-08-25 Ollama 本地连接测试等待模型加载
-
-- 原因：Ollama 已启动且模型已拉取时，连接测试仍用 15 秒 `chat/completions` 超时。7B 模型首次装入显存经常超过 15 秒，界面显示 Read timed out，被误判为连接失败。
-- 当前基线：本地 Base URL（`127.0.0.1` / `localhost`）连接测试等待 90 秒；云端仍为 15 秒。测试前先拉 `/v1/models`，模型名不一致时直接列出本机已安装名称。Ollama 预设补充 `qwen2.5:7b-instruct` 推荐项，并说明本地 Token 可留空。
-- 受影响文件：`backend/app/llm_client.py`、`backend/app/llm_provider.py`、`backend/tests/test_llm.py`、`frontend/src/admin/LlmProviderSettings.tsx`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改数据库、端口、ComfyUI 或云端 LLM 协议；仅放宽本机探测超时并改善错误文案。
-- 验证命令：`python -m unittest backend.tests.test_llm`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重启工作台。
-
-## 2026-08-25 魔搭 LLM 按魔粒计费说明
-
-- 原因：界面把魔搭标成「免费额度」，但平台已改为按魔粒扣账户余额；DeepSeek-V4 默认思考会额外消耗。
-- 当前基线：LLM 设置页明确提示魔搭扣魔粒，并推荐硅基流动免费 7B / 本机 Ollama 作为零云端消耗方案。`OpenAICompatibleClient` 对 DeepSeek-V4 发送 `thinking.type=disabled`，Qwen 仍用 `enable_thinking=False`。
-- 受影响文件：`backend/app/llm_client.py`、`backend/tests/test_llm.py`、`frontend/src/admin/LlmProviderSettings.tsx`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改 SQLite、端口、ComfyUI 或已保存的 LLM 配置；仅纠正计费说明并降低 V4 思考消耗。
-- 验证命令：`python -m unittest backend.tests.test_llm`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重启工作台。
-
-## 2026-08-25 LLM 后台拉取官方免费模型
-
-- 原因：LLM 设置页只有硬编码推荐模型，无法跟随硅基流动官方免费目录变化。
-- 当前基线：`POST /api/admin/providers/llm/models` 向上游 `GET /v1/models` 拉全量目录。硅基流动官方接口不含 Free 字段，因此再读取公开模型广场 `cloud.siliconflow.cn/open/models`，按价格为 0 / Free 标记筛选，并与账号可调用 ID 求交。管理后台用 AutoComplete 下拉选择。
-- 受影响文件：`backend/app/llm_client.py`、`backend/app/llm_provider.py`、`backend/app/models.py`、`backend/app/main.py`、`backend/tests/test_llm.py`、`frontend/src/admin/LlmProviderSettings.tsx`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改 SQLite、端口或 ComfyUI。
-- 验证命令：`python -m unittest backend.tests.test_llm`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重启工作台。
-
-## 2026-08-25 硅基流动免费模型对照模型广场价格
-
-- 原因：官方 `GET /v1/models` 只有 `id` / `owned_by`，控制台 Free 徽章不在该接口里，按文字筛选会得到空列表。
-- 当前基线：先拉账号可调用对话模型，再读取公开模型广场，把 `pricing.price=0` 或 Free 徽章的模型标为免费；排除 `Pro/`、停用模型以及 OCR / 嵌入 / 语音等非对话模型。设置页下拉框在已选中一项时仍展示全部已加载选项。
-- 受影响文件：`backend/app/llm_client.py`、`backend/tests/test_llm.py`、`frontend/src/admin/LlmProviderSettings.tsx`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改 SQLite、端口或 ComfyUI。
-- 验证命令：`python -m unittest backend.tests.test_llm`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重启工作台。
-
-## 2026-08-25 导演台融合版界面冻结与实现
-
-- 当前基线：导演台桌面端固定为镜头列表、中央预览/故事板、右侧镜头检视器、底部多轨时间轴；完整编译提示词与运行参数在折叠区回显。移动端通过 `studio-mobile-nav` 提供生成/导演台/资产切换，导演台内部使用横向镜头条和固定底部主操作。
-- 受影响文件：`frontend/src/App.tsx`、`frontend/src/index.css`、`frontend/src/director/DirectorStudioModule.tsx`、`frontend/src/director/components/ScriptSplitModal.tsx`。
-- 协议边界：不改变 `/api/jobs`、LLM 拆剧本、剪映导出接口，不改变 SQLite、localStorage 导演工程结构、H3 动态 graph、ComfyUI `127.0.0.1:8188` 或 `<Picture n>` 编译协议。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test_*.py"`、`pnpm --dir frontend build`；使用 Playwright 完成 1440×900 桌面和 390×844 移动端截图回归。
-- 回滚方式：恢复上述前端文件并重新构建；无需迁移数据库或清理 ComfyUI 输出。
-
-## 2026-08-26 工作台手动停止生成
-
-- 原因：用户在 ComfyUI 任务历史删除执行中任务后，工作台会把丢失的 `prompt_id` 当成可恢复中断并自动重提；需要工作台侧的明确停止，且停止后禁止自动重提。
-- 当前基线：`POST /api/jobs/{job_id}/cancel` 将最新轮次中排队/运行/中断的生成项标为 `cancelled`。视频执行器对固定 `http://127.0.0.1:8188` 调用 `/interrupt`（仅当该 `prompt_id` 在 `queue_running`）或 `POST /queue` 删除排队项。`JobWorker.recover()` 跳过已停止任务，最多 3 次的自动重提不作用于 `cancelled`。图片 GRS 只停止本地轮询。前端任务详情、任务列表和导演台提供「停止生成」。
-- 受影响文件：`backend/app/models.py`、`backend/app/storage.py`、`backend/app/comfy_service.py`、`backend/app/worker.py`、`backend/app/main.py`、`backend/app/api_documentation.py`、测试、`frontend/src/App.tsx`、`frontend/src/director/*`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：`generation_items.cancel_requested` 为 SQLite 兼容新增列；不改节点 ID、模型路径、固定 `7865`/`8188` 端口或 `POST /api/jobs`。`interrupted` 语义不变。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test_*.py"`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重启工作台；新增列可保留。
-
-## 2026-08-26 视频时长下限改为 2 秒
-
-- 原因：T8 工作流 schema 已允许 2–15 秒，但标准 H3 仍校验 5–15 秒，导演台把低于 5 秒的值静默吸附到 5 秒，导致用户传入 2 秒不生效。
-- 当前基线：全部 MiniMax H3 / T8 视频工作流的 `duration` 为 2–15 秒。`h3_length()` 将秒数映射到 24fps、17n+5 帧网格（2 秒 → 56 帧）。导演台 `snapH3DurationSec` 下限同步为 2 秒，不再把 2–4 秒抬到 5 秒。
-- 受影响文件：`backend/app/workflow_registry.py`、`backend/app/director_compiler.py`、`frontend/src/director/prompt-compiler.ts`、导演台时长输入、测试、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改节点 ID、端口、SQLite 或 `POST /api/jobs` 字段；5–15 秒旧任务与默认值不变。1 秒及以下仍拒绝。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test_*.py"`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重启工作台。
-
-## 2026-08-26 导演台生成状态左右对齐
-
-- 原因：导演台镜头列表按 `queued` 显示「排队中」，中央预览把排队态硬编码为「生成中」；`POST /api/jobs` 返回 `store.create()` 的入队快照，worker 已领取后前端仍可能停在排队。
-- 当前基线：创建任务/下一轮返回 `store.get()` 的当前快照。导演台用 `shotStatusFromJob` 把任务状态映射到镜头；提交后立即轮询 `GET /api/jobs/{job_id}`；已是 `running` 的镜头不会被过期的 `queued` 列表回退。左侧、中央预览和时间轴共用排队中/生成中文案。
-- 受影响文件：`backend/app/main.py`、`backend/tests/test_director.py`、`frontend/src/director/DirectorStudioModule.tsx`、`frontend/src/director/director-submit.ts`、`frontend/src/director/components/TimelineTrackMain.tsx`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改节点 ID、端口、SQLite 或 `POST /api/jobs` 字段；`202` 仍表示已入队。
-- 验证命令：`python -m unittest backend.tests.test_director`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重启工作台。
-
-## 2026-08-26 视频生成速度预设与自定义步数
-
-- 原因：标准 H3 固定 20 步且未加载加速 LoRA，生成偏慢；T8 虽已挂 Turbo LoRA，但步数仍是内部参数，用户无法在 4 / 8 / 20 步之间切换。
-- 当前基线：全部 MiniMax H3 / T8 工作流新增 `speed`：`fast` 4 步加速、`balanced` 8 步加速（默认）、`quality` 20 步关闭加速、`custom` 再填 `custom_steps`（1–40）。4–8 步加载 `minimax_h3_turbo_4STEPS_comfyui.safetensors`；超过 8 步关闭加速。全能参考把视频/音频采样都映射为同一自定义步数；均衡预设仍为视频 8 / 音频 10。
-- 受影响文件：`backend/app/workflow_registry.py`、`backend/app/minimax_h3_workflow.py`、`backend/tests/test_core.py`、`frontend/src/App.tsx`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改节点 ID、端口或 SQLite。旧任务没有 `speed` 时详情不回显该字段；新任务默认均衡 8 步。API 仍可显式传 `video_steps` / `audio_steps` / `steps` 覆盖预设。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test_*.py"`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重启工作台。
-
-## 2026-08-26 生成页管理员切换用户查看任务
-
-- 原因：管理员只能在资产页切换用户，生成页任务栏看不到指定员工的创作记录。
-- 当前基线：`GET /api/jobs?user_id=` 仅 `admin` / `super_admin` 有效，`all` 查看全部，员工传入该参数仍只返回自己的任务。生成页任务栏与资产页共用同一用户筛选；切到具体他人时隐藏创作表单和继续生成操作，新建任务仍归属当前管理员。
-- 受影响文件：`frontend/src/App.tsx`、`frontend/src/media/ImageStudioModule.tsx`、`frontend/src/index.css`、`backend/tests/test_ai_studio.py`、`backend/app/api_documentation.py`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改节点 ID、端口、SQLite、工作流协议或 `owner_user_id` 写入规则。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test_*.py"`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重新构建前端。
-
-## 2026-08-26 全能参考有图时切换 Ref2VA 权重
-
-- 原因：T8 全能参考在上传参考图后仍加载 FL2VA，参考图条件进了 graph，但扩散权重按文生/首尾帧训练，成片几乎不跟随参考图。同时 H3 提示词仍走旧版 `@图n` 替换，会把源工作流常用的 `@图片1` 改成无效文案。
-- 当前基线：全能参考无图仍为 `T2VA` + FL2VA；有图为 `Ref2VA` + `minimax_h3_ref2va_pruned_int8_convrot.safetensors`，LoRA 加载器按实际权重选择。H3/T8 把 `@图片n` / `@图n` 转成 `<Picture n>`；有图但未写标签时自动补上引用。
-- 受影响文件：`backend/app/minimax_h3_t8_workflow.py`、`backend/app/comfy_service.py`、`backend/tests/test_core.py`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改节点 ID、端口、SQLite 或创建任务字段。无图任务仍走 FL2VA。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test_*.py"`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重启工作台。
-
-## 2026-08-26 双时钟单图改为 I2VA 首帧
-
-- 原因：双时钟单图误走 Ref2VA autogrow，T8 条件节点执行时报 `name 'task_type' is not defined`，且 pruned Ref2VA 不能完整加载 Turbo LoRA。
-- 当前基线：`resolve_t8_task_type()` 始终返回节点 Combo 合法值。双时钟 `auto` 无图为 `T2VA`，单图为 `I2VA` 并连接 `first_frame`，UNet 保持 FL2VA。全能参考有图仍为 `Ref2VA`。
-- 受影响文件：`backend/app/minimax_h3_t8_workflow.py`、`backend/tests/test_core.py`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改节点 ID、端口、SQLite 或创建任务字段。显式 `task_type=Ref2VA` 仍连接 `ref_images`。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test_core.py"`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重启工作台。
-
-## 2026-08-26 pruned Ref2VA 不再加载 Turbo LoRA
-
-- 原因：全能参考有图后加载 `minimax_h3_ref2va_pruned_int8_convrot.safetensors` 仍挂 Turbo LoRA。LoRA 的 `adaIn_proj.linear.weight` 按 2688 维 AdaLN 写入，pruned 权重实际为 `[96768, 8]`，ComfyUI 在 Model Initializing 阶段报 `shape '[96768, 8]' is invalid for input of size 260112384`。
-- 当前基线：`h3_turbo_lora_compatible()` 拒绝文件名含 `pruned` 的 UNet。T8 全能参考有图、标准 H3 R2V 均跳过 LoRA 节点，仍按所选速度步数采样；无图 T8 / 文生 / 首尾帧继续对 FL2VA 全量权重使用 Bypass LoRA。
-- 受影响文件：`backend/app/workflow_registry.py`、`backend/app/minimax_h3_t8_workflow.py`、`backend/app/minimax_h3_workflow.py`、`backend/tests/test_core.py`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改节点 ID、端口、SQLite 或创建任务字段。速度预设仍写入 `lora_strength`，graph 构建时对 pruned 权重强制不挂 LoRA。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test_*.py"`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重启工作台。
-
-## 2026-08-26 导演台项目库与 SQLite 工程文档
-
-- 原因：导演台直接进入时间轴，工程切换入口不可见，刷新不记得工程，AI 拆分的剧本原文只留在弹窗里。需要对齐「先项目库、剧本是一等文档」的产品流。
-- 当前基线：SQLite `director_projects` 保存员工隔离的工程（标题、梗概、`source_script`、风格、期望镜数与时间轴 `payload_json`）。服务端剥离 `data:` 预览，参考图仍走 `data/uploads`。API：`GET/POST /api/director/projects`、`GET|PUT|DELETE /api/director/projects/{project_id}`、`POST .../copy`、`POST .../migrate`。首次打开会把浏览器 `zly_ai_director_projects_*` 迁入 SQLite 并打标防重复。进入导演台默认项目库（列表 / 新建空白 / 从剧本创建 / 复制 / 删除）；空状态提供「用示例创建」，空白工程不再预置 3 条演示分镜。打开工程后顶栏「返回项目库」；时间轴编辑防抖 PUT（约 800ms）。拆分仍用 `POST /api/llm/split-script`，前端把原文与 shots 一并写入工程。不改 H3 节点 ID，不装第三方导演节点。
-- 受影响文件：`backend/app/storage.py`、`backend/app/models.py`、`backend/app/main.py`、`backend/app/api_documentation.py`、`backend/tests/test_director.py`、`frontend/src/director/*`、`frontend/src/index.css`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改 ComfyUI 端口/节点、`POST /api/jobs` 或任务表。新增表可保留；回滚后旧前端忽略该表。localStorage 在迁库后仍可作为只读备份。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test*.py"`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台；可保留 `director_projects` 表。
-
-## 2026-08-26 导演台剧本文档与拆分确认
-
-- 原因：项目库落盘后，已打开工程再拆仍会直接覆盖 shots；原文没有独立回看入口；移动端旧切换入口曾误绑到改标题。
-- 当前基线：`TimelineProject.sourceScript` 与 SQLite `source_script` 同步。项目库「从剧本创建」新建工程。工作区内再拆弹出确认：替换当前分镜，或另存为新工程（有已生成 Take 时默认另存）。剧本文档抽屉可回看/手改原文，空文案也可 `PUT` 保存。移动端顶栏返回项目库，标题不再承担切换。
-- 受影响文件：`frontend/src/director/DirectorStudioModule.tsx`、`frontend/src/director/components/ScriptDocumentDrawer.tsx`、`frontend/src/director/components/ScriptSplitModal.tsx`、`frontend/src/director/types.ts`、`frontend/src/index.css`、`backend/tests/test_director.py`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改节点 ID、端口、`POST /api/jobs` 或 `director_projects` 表结构。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test*.py"`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重新构建前端。
-
-## 2026-08-26 多参考加速改用全量 Ref2VA INT8
-
-- 原因：本机已具备 `minimax_h3_ref2va_int8_convrot.safetensors`。原先有图任务强制 pruned Ref2VA，Turbo LoRA 因 AdaLN 维度被跳过，导演台多参考和全能参考无法走 4/8 步加速。
-- 当前基线：快速/均衡在 R2V 与 T8 全能参考有图时加载全量 Ref2VA INT8 + `LoraLoaderBypassModelOnly`。高质量仍用 pruned 且不挂 LoRA。`h3_turbo_lora_compatible()` 继续拒绝 pruned。不引入 0.4→2.0 二采，也不改双时钟节点。
-- 受影响文件：`backend/app/workflow_registry.py`、`backend/app/minimax_h3_workflow.py`、`backend/app/minimax_h3_t8_workflow.py`、`backend/tests/test_core.py`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改节点 ID、端口、SQLite 或 `POST /api/jobs` 字段。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test_core.py"`。
-- 回滚方式：恢复上述文件并重启工作台。
-
-## 2026-08-26 导演台预览/成片两档渲染
-
-- 原因：导演台原先只提交旧 `1K/2K/4K`（实际落到 0.2/0.3/0.5 MP），无法做低成本打样；预览应独立于成片分辨率。
-- 当前基线：预览/成片各自可选 MP（0.4 / 0.7 / 1.0 / 2.0）和速度（4 步 + LoRA / 8 步 + LoRA / 20 步）。默认仍是预览 0.4 MP + 4 步、成片 1.0 MP + 8 步。批量接龙与整段提交走成片档。Take 记录 `renderPass`。不引入 0.4→2.0 二采。
-- 受影响文件：`frontend/src/director/*`、`frontend/src/index.css`、`backend/app/director_compiler.py`、`backend/tests/test_director.py`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改节点 ID、端口、SQLite 或 `POST /api/jobs` 字段；导演台现在额外传 `speed`。
-- 验证命令：`python -m unittest backend.tests.test_director`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台。
-
-## 2026-08-26 导演台预览/成片步数与 MP 可调
-
-- 原因：预览 4 步在标准 H3 上容易出现彩斑；成片步数此前写死 8 步，用户无法按镜头改 MP 和步数。
-- 当前基线：工程 payload 保存 `previewQuality` / `previewSpeed` / `finalQuality` / `finalSpeed`。导演台设置条用 Ant Design Select 修改。提交仍走既有 `quality` + `speed`。旧工程无新字段时，预览默认 0.4/fast，成片 MP 仍跟 `canvasTier`。
-- 受影响文件：`frontend/src/director/*`、`frontend/src/index.css`、`backend/app/director_compiler.py`、`backend/tests/test_director.py`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改节点 ID、端口、SQLite 表结构或 `POST /api/jobs` 字段。
-- 验证命令：`python -m unittest backend.tests.test_director`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台。
-
-## 2026-08-27 未生效的条件参数不再进入任务详情
-
-- 原因：创建页按 `ui_visible_when` 隐藏「自定义步数」，但任务详情仍把未选自定义时的默认 `custom_steps=8` 当成创作参数回显，和实际采样步数冲突。
-- 当前基线：`request_parameters` 跳过当前不满足 `ui_visible_when` 的 option；快速/均衡/高质量不回显自定义步数，仅自定义回显。VIP 自定义宽高同样只在分辨率选 CUSTOM 时出现。创建提交也不再带上隐藏字段。
-- 受影响文件：`backend/app/workflow_registry.py`、`backend/app/main.py`、`backend/tests/test_core.py`、`frontend/src/App.tsx`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改节点 ID、端口、SQLite 或 `POST /api/jobs` 字段。已有任务刷新详情即可，无需迁移。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test_core.py"`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重启工作台。
-
-## 2026-08-27 本机 Windows 后端热更新与可关闭控制台
-
-- 原因：本地 `uvicorn --reload` 在 Windows 上走 StatReload，文件变更时把 `CTRL_C_EVENT` 发给整个控制台进程组，监督进程随 worker 一起退出，表现为改代码后服务挂掉且无法热更新。关闭 CMD 时 worker 卡在 `Waiting for application shutdown`（ComfyUI 轮询线程非 daemon），窗口关不掉。
-- 当前基线：`启动本地视频工作台.bat` 直接运行 `backend/dev_reloader.py`（整合包 Python 的 `python310._pth` 隔离 `sys.path`，不能 `python -m backend.dev_reloader`）。监督器在独立进程组、无控制台事件的子进程中启动 uvicorn（无 `--reload`，并传 `--app-dir`），监视 `backend/app` 的 `.py` 变更后 `taskkill /F /T` 重启；崩溃也会退避重启。启动时关闭 CMD QuickEdit，避免鼠标点选把进程暂停；点击关闭或 Ctrl+C 立即杀掉子进程树并退出。若 7865 上已有本工作台进程但不响应 `/api/health`，启动脚本会强制结束后再拉起。Docker / 生产仍直接运行 uvicorn，不启用监督器。
-- 受影响文件：`backend/dev_reloader.py`、`backend/app/worker.py`、`backend/tests/test_dev_reloader.py`、`backend/requirements.txt`、`启动本地视频工作台.bat`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改 ComfyUI 节点、端口、SQLite 或 `POST /api/jobs`。`7865` / `8188` 不变。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test_dev_reloader.py"`、`python -m unittest discover -s backend/tests -p "test*.py"`。
-- 回滚方式：恢复上述文件；启动脚本改回 `uvicorn ... --reload --reload-dir backend`。
-
-## 2026-08-27 LightX2V 工作流接入与创作页分组
-
-- 原因：本机已下载 LightX2V MiniMax H3 加速 LoRA 与前端格式工作流；官方 H3 四步在 0.2 MP + `res_multistep` 上观感差，需要独立 1.0 MP / euler 路径，且工作流下拉需要按家族分组。
-- 当前基线：新增 `minimax-h3-lightx2v-t2v` / `i2v` / `r2v`，动态 API graph 使用 euler、`LoraLoaderModelOnly`、`MiniMaxH3SigmaShift` 和 SageAttention。默认 1.0 MP、快速 4 步；文生/首尾帧加载 `minimax_h3_fl2v_lightx2v_turbo_4step_v0.1_comfy.safetensors`，均衡改 8 步 LoRA；多参考加载 `minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors`。基模仍用工作台既有全量 INT8 FL2VA/Ref2VA，不接入源 JSON 里的 BF16/experimental UNET、未审查 CLIP 或 RTX 二倍超分。`GET /api/modes` 下发 `catalog_group`，创作页分为 LightX2V、官方 MiniMax H3、自定义（T8）。固定 ComfyUI `extra_model_paths.yaml` 增加 `loras: lightx2v`。官方三个 H3 与 T8 的节点 ID 不变；导演台仍只走官方 T2V/I2V/R2V。
-- 受影响文件：`backend/app/workflow_registry.py`、`backend/app/minimax_h3_lightx2v_workflow.py`、`backend/app/models.py`、`backend/app/comfy_service.py`、`backend/app/api_documentation.py`、`backend/tests/test_core.py`、`frontend/src/App.tsx`、`frontend/src/index.css`、固定 ComfyUI `extra_model_paths.yaml`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改已有工作流节点 ID、端口、SQLite 或 `POST /api/jobs` 字段；新 mode 为增量 ID。改 `extra_model_paths.yaml` 后需重启 ComfyUI 才能列出 LightX2V LoRA。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test_core.py"`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重启工作台与 ComfyUI；已创建的 LightX2V 任务记录可保留为历史。
-
-## 2026-08-27 LightX2V 前端工作流写入 ComfyUI 工作流库
-
-- 原因：工作台接入的是动态 API graph，ComfyUI 侧边栏「工作流」只扫描 `user/default/workflows`，因此下载目录里的 LightX2V JSON 不会出现在 MiniMax H3 旁边。
-- 当前基线：把源 JSON 复制到固定 ComfyUI 的 `user/default/workflows/LightX2V/`，文件名为「LightX2V 文生视频」「LightX2V 首尾帧视频」「LightX2V 多参考加速」。首尾帧由文生 JSON 接上 `first_frame`/`last_frame` 两个 LoadImage 得到。LoRA 控件改为 `extra_model_paths` 能解析的文件名。源文件仍留在 `G:\ComfyUI-Models\lightx2v`。工作台 API graph 与官方三个 H3 JSON 不改。
-- 受影响文件：固定 ComfyUI `user/default/workflows/LightX2V/*.json`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改节点 ID、端口、SQLite 或 `POST /api/jobs`。侧边栏点刷新即可看到新分组；`extra_model_paths.yaml` 的 `loras: lightx2v` 仍需重启 ComfyUI 后 LoRA 才进模型列表。
-- 验证命令：确认该目录存在三份 JSON；ComfyUI 工作流浏览出现 LightX2V 分组。
-- 回滚方式：删除 `user/default/workflows/LightX2V` 目录。
-
-## 2026-08-27 LightX2V ComfyUI JSON 对齐本机模型名
-
-- 原因：侧栏三份 LightX2V JSON 仍使用源作者机器上的 `MiniMax-H3\` 前缀、experimental w4a8 UNET、未审查 CLIP、BF16 Ref2VA，以及本机 `vae_approx` 没有的 `taeh3.safetensors`，ComfyUI 显示模型找不到。
-- 当前基线：三个 JSON 的加载器改为与工作台 / 官方 H3 相同的无前缀文件名。文生与首尾帧使用全量 INT8 FL2VA + FL2V 4 步 LoRA + nvfp4 CLIP；多参考使用全量 INT8 Ref2VA + Ref2V 4 步 LoRA。VAE 去掉目录前缀。`ModelPreviewOverrideKJ` 的 tiny VAE 改为 `none`。工作台 API graph 与官方三个 H3 JSON 不改。
-- 受影响文件：固定 ComfyUI `user/default/workflows/LightX2V/*.json`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改节点 ID、端口、SQLite 或 `POST /api/jobs`。已在画布里打开的旧图需重新从侧栏打开才会读到新文件名。
-- 验证命令：`GET http://127.0.0.1:8188/object_info` 中 UNET/CLIP/VAE/LoRA 下拉已包含上述文件名。
-- 回滚方式：从 `G:\ComfyUI-Models\lightx2v\工作流` 重新复制源 JSON。
-
-## 2026-08-27 LightX2V 侧栏 JSON 去掉本机没有的自定义节点
-
-- 原因：文生/首尾帧 JSON 启用了 `RAMCleanup`（包名 `Comfyui-Memory_Cleanup`），固定 ComfyUI 未安装该包，打开工作流报缺失节点。多参考图里还有已 bypass 的 `RTXVideoSuperResolution`，同样不在本机。
-- 当前基线：从三份 JSON 删除 `RAMCleanup`；多参考同时删除未启用的 RTX 超分链路（节点 143/144/148/150）。保存视频仍走原有 `SaveVideo`。不向固定 ComfyUI 安装新 custom_nodes。
-- 受影响文件：固定 ComfyUI `user/default/workflows/LightX2V/*.json`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改官方 H3 JSON、节点 ID、端口或工作台 API。需从侧栏重新打开工作流。
-- 验证命令：对 `GET http://127.0.0.1:8188/object_info` 比对三份 JSON 的 `type`；除画布说明用的 `MarkdownNote` 外均已安装。
-- 回滚方式：从 `G:\ComfyUI-Models\lightx2v\工作流` 重新复制源 JSON。
-
-## 2026-08-27 安装 LightX2V 缺失节点并恢复原版侧栏 JSON
-
-- 原因：用户要求补齐刚才删掉的缺失节点包，并把三份 LightX2V 工作流恢复为源 JSON。
-- 当前基线：固定 ComfyUI `custom_nodes` 增加 `Comfyui-Memory_Cleanup` 与 `Nvidia_RTX_Nodes_ComfyUI`；ComfyUI Python 已安装 `nvidia-vfx 0.1.0.1`（模块名 `nvvfx`）。侧栏三份 JSON 从源文件恢复图结构（含 `RAMCleanup` / RTX 超分），加载器改回本机无前缀 INT8 UNET、nvfp4 CLIP、VAE 和 LightX2V LoRA，预览 tiny VAE 为 `none`。工作台 API graph 不改。
-- 受影响文件：固定 ComfyUI `custom_nodes/Comfyui-Memory_Cleanup`、`custom_nodes/Nvidia_RTX_Nodes_ComfyUI`、Python `site-packages/nvvfx`、`user/default/workflows/LightX2V/*.json`、`G:\ComfyUI-Models` 下若干硬链接、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改官方 H3 JSON 节点 ID、端口或 `POST /api/jobs`。必须重启 ComfyUI 后新节点才会出现在 `object_info`。
-- 验证命令：重启后 `GET http://127.0.0.1:8188/object_info` 含 `RAMCleanup` 与 `RTXVideoSuperResolution`。
-- 回滚方式：删除上述两个 custom_nodes 目录并卸载 `nvidia-vfx`。
-
-## 2026-08-27 LightX2V 原版图结构保留本机模型路径
-
-- 原因：从源 JSON 整份拷回后，加载器又变成别人机器上的 `MiniMax-H3\` 前缀、experimental w4a8、未审查 CLIP、BF16 Ref2VA 和 `taeh3`，本机 `extra_model_paths` 只暴露无前缀文件，再次报模型找不到。
-- 当前基线：三份侧栏 JSON **保留** 已安装的 `RAMCleanup` / RTX 节点；UNET/CLIP/VAE/LoRA/tiny VAE 改回与工作台相同的本机文件名。文生/首尾帧用全量 INT8 FL2VA + FL2V 4 步 LoRA；多参考用全量 INT8 Ref2VA + Ref2V 4 步 LoRA。
-- 受影响文件：固定 ComfyUI `user/default/workflows/LightX2V/*.json`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改官方 H3 JSON、节点 ID、端口或工作台 API。已打开的画布需从侧栏重新打开。
-- 验证命令：JSON 中加载器 widgets 不含 `MiniMax-H3\` / `w4a8` / `taeh3`；`GET http://127.0.0.1:8188/object_info` 下拉含上述本机文件名。
-- 回滚方式：仅恢复模型控件时可再从 `G:\ComfyUI-Models\lightx2v\工作流` 拷源 JSON，但会重新出现找不到模型。
-
-## 2026-08-27 视频任务空闲后释放 ComfyUI 显存与内存
-
-- 原因：ComfyUI 默认在 prompt 结束后把 UNET/CLIP/VAE 留在显存和内存里，方便下一次更快加载。工作台动态 API graph（官方 H3、LightX2V、T8）都不含 `VRAMCleanup`/`RAMCleanup`，Worker 也从未调用 `POST /free`，所以工作台显示“没有正在生成的任务”时显存/内存仍接近满载。
-- 当前基线：Worker 在启动时（无待恢复视频任务）以及每条本地视频任务结束（成功、失败或停止）后，若工作台已无排队/运行中的 H3 任务、且固定 ComfyUI `/queue` 为空，则 `POST /free`（`unload_models=true`、`free_memory=true`），并提交仅含 `VRAMCleanup` + `RAMCleanup` 的短 prompt（不改生成图节点 ID；`RAMCleanup` 不扫描其他进程）。`/free` 只是标志位，空闲时 prompt worker 最长可能 1000 秒才处理；短 prompt 用于立刻唤醒并卸载。队列里还有下一条视频时不卸载。图片/GRS 任务不占用本机 ComfyUI 显存。
-- 受影响文件：`backend/app/comfy_service.py`、`backend/app/worker.py`、`backend/tests/test_core.py`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改 ComfyUI 节点、端口、SQLite 或 `POST /api/jobs`。下一条视频仍会重新装模，首包会比“热模型”慢。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test_core.py"`。
-- 回滚方式：恢复上述文件并重启工作台；无需迁移数据库或模型。
-
-## 2026-08-27 八步双加速工作流分组
-
-- 原因：用户提供的 ComfyUI 前端 JSON「minimax_h3八部双加速」用 8 步 FL2V Turbo LoRA 串联 `PathchSageAttentionKJ` 与 `MiniMaxH3MemoryEfficientSageAttentionPatch`。该加速链与官方 H3 / LightX2V / T8 均不同，需要独立分组，且不能把 `MiniMaxH3Director` 前端节点提交到 `/prompt`。
-- 当前基线：新增 `minimax-h3-dual-accel-t2v` / `i2v` / `r2v`。动态 API graph 为全量 INT8 FL2VA/Ref2VA → `LoraLoaderModelOnly`（`minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors`，强度 1.0）→ `PathchSageAttentionKJ`（`sage_attention=auto`，`allow_compile=false`）→ `MiniMaxH3MemoryEfficientSageAttentionPatch` → `MiniMaxH3SigmaShift`(12/3) → 标准 `MiniMaxH3ImageToVideo` / `MiniMaxH3ReferenceToVideo`。默认 0.4 MP、8 步 `res_multistep`。高质量 20 步关 LoRA、改 pruned。源 JSON 里的 pruned UNET + Turbo LoRA 不采用（AdaLN 维度不兼容）。官方三个 H3、LightX2V、T8 节点 ID 不变；导演台仍只走官方 T2V/I2V/R2V。
-- 受影响文件：`backend/app/models.py`、`backend/app/workflow_registry.py`、`backend/app/minimax_h3_dual_accel_workflow.py`、`backend/app/comfy_service.py`、`backend/app/api_documentation.py`、`backend/tests/test_core.py`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改已有工作流节点 ID、端口、SQLite 或 `POST /api/jobs` 字段；新 mode 为增量 ID。LoRA 已在 `extra_model_paths.yaml` 的 `loras: lightx2v`。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test_core.py"`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重启工作台；已创建的八步双加速任务记录可保留为历史。
-
-## 2026-08-27 ComfyUI 连接地址可配置
-
-- 原因：视频后端地址原先只读启动时的 `ZLY_AI_VIDEO_STUDIO_COMFY_URL`，改端口或 FRP 映射必须改环境变量并重启，管理后台也无法查看或测试当前目标。
-- 当前基线：SQLite `comfy_provider_settings` 保存生效地址。首次启动用环境变量（缺省 `http://127.0.0.1:8188`）播种。超级管理员在「管理设置 → AI 供应商」读写 `/api/admin/providers/comfy`，测试走 `/system_stats`，不必先保存。`ComfyService` 经 `url_resolver` 读取当前地址，保存后立即用于后续提交/轮询/中断。工作台同一时间仍只连接一个实例。宿主机浏览器直连交付继续固定 `http://127.0.0.1:8188/view`。
-- 受影响文件：`backend/app/comfy_provider.py`、`backend/app/comfy_service.py`、`backend/app/storage.py`、`backend/app/main.py`、`backend/app/models.py`、`backend/app/api_documentation.py`、`backend/tests/test_comfy_provider.py`、`frontend/src/admin/ComfyProviderSettings.tsx`、`frontend/src/Root.tsx`、`AGENTS.md`、`README.md`、`功能说明与扩展指南.md`、`docs/API.md` 和本文档。
-- 兼容性：不改节点 ID、工作台 `7865`、`POST /api/jobs` 或浏览器直连协议。已有数据库启动时自动建表播种。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test_comfy_provider.py"`、`python -m unittest discover -s backend/tests -p "test*.py"`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重启工作台；新表可保留。
-
-## 2026-08-27 导演台画风目录与 Recipe payload
-
-- 原因：导演台要对标对话导演 → Recipe 方案，时间轴 payload 无法表达剧本/画风/人物/场景；画风不能由模型随意发明名称。
-- 当前基线：JSON 种子 `backend/app/director_catalog/art_styles.json` 提供 9 类 34 条画风（电影感/商业/未来感/复古/动漫/3D/插画/写实/实验性），`id`/`name_en`/`promptPrefix`/`keywords` 对齐 OpenDirector 的 `art_styles` 种子（`as_1001`–`as_1034`）。种子里的 `imageUrl` 仍指向 `files.seme.cc/styles/style_01.jpg`–`style_34.jpg`；对外 API 的 `imageUrl` 改写为同源 `/api/director/art-styles/{id}/preview`。`GET /api/director/art-styles` 登录后返回目录。`director_projects.payload_json` 以 `kind` 区分：缺省为旧时间轴；`director_recipe` 含 `script` / `artStyle` / `characters` / `locations` / `scenes`（场内 `shots`）/ `agentStatus`；`batch_run` 为批量裂变。Recipe 的 `artStyle` 必须选自目录，保存时覆盖名称与 `promptPrefix`。旧工程可只读打开，或 `POST /api/director/projects/{id}/convert-to-recipe` 把时间轴 shots 映射为 scenes、主体槽映射为人物/场景。生成进度统计 Recipe 场内镜头。不改表结构、节点 ID 或 `POST /api/jobs`。
-- 受影响文件：`backend/app/director_catalog/`、`backend/app/director_recipe.py`、`backend/app/storage.py`、`backend/app/models.py`、`backend/app/main.py`、`backend/app/api_documentation.py`、`backend/tests/test_director.py`、`frontend/src/director/types.ts`、`frontend/src/director/director-api.ts`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：旧时间轴 payload 无 `kind` 时仍按时间轴读写；不自动转换。不改 ComfyUI 端口/节点。
-- 验证命令：`python -m unittest backend.tests.test_director`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台；已写入的 Recipe payload 回滚后旧前端可忽略未知字段。
-
-## 2026-08-27 导演台双引擎（Recipe + 短视频批量）
-
-- 原因：时间轴与 9 槽参考图不适合人物/场景定妆和批量短视频；要对标对话导演 → Recipe → 出片，同时媒体层继续走 GRS 与固定 `127.0.0.1:8188` MiniMax H3。
-- 当前基线：导演台首页为「导演创作 / 短视频批量」双卡片。导演创作：一句话经 Python 9 Agent（研究可跳过、脚本、画风、分镜、角色、场景、配音、配乐、媒体编译）写入 Recipe；人物/场景卡提交 GRS 定妆；分镜卡片墙提交 H3，参考图在编译时自动装箱 ≤9 张 `<Picture n>`，无图 T2V、有图 R2V。短视频批量：主题裂变多脚本并并行 `minimax-h3-t2v`。不引入 LangGraph / WaveSpeed / Pexels / Edge TTS。旧时间轴工程打开时转为 Recipe。`POST /api/llm/split-script` 仍保留。
-- 受影响文件：`backend/app/director_agents.py`、`backend/app/director_jobs.py`、`backend/app/director_compiler.py`、`backend/app/director_recipe.py`、`backend/app/llm_provider.py`、`backend/app/main.py`、`backend/app/models.py`、`backend/tests/test_director.py`、`frontend/src/director/DirectorStudioModule.tsx`、`DirectorHome.tsx`、`DirectorRecipeStudio.tsx`、`DirectorBatchStudio.tsx`、`director-api.ts`、`types.ts`、`frontend/src/index.css`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改 ComfyUI 节点 ID、端口 7865/8188、`POST /api/jobs` 字段或员工隔离。旧时间轴 payload 仍可读，打开时转换。
-- 验证命令：`python -m unittest backend.tests.test_director`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台；已生成的 GRS/H3 任务记录可保留。
-
-## 2026-08-27 导演流水线进度条实时刷新
-
-- 原因：研究步可跳过，进度会立刻停在 11%；后续脚本等 Agent 在等大模型时只写内存 `running`，要等整次 `POST /api/director/recipes/run` 返回后界面才跳变，看起来像卡住。
-- 当前基线：每个 Agent 开始时把 `agentStatus=running` 写入 SQLite；运行中前端每 1.5 秒 `GET` 当前工程。进度条按已完成步数 + 半步进行中计算，文案显示「正在运行：脚本」。单步 `/step` 在调用大模型前同样落盘 running。不改端口、节点或 `POST /api/jobs`。
-- 受影响文件：`backend/app/director_agents.py`、`backend/app/main.py`、`backend/tests/test_director.py`、`frontend/src/director/DirectorRecipeStudio.tsx`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：Recipe payload 字段不变；旧工程无 running 快照时行为与原先一致。
-- 验证命令：`python -m unittest backend.tests.test_director`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台；无需迁移数据库。
-
-## 2026-08-27 导演定妆与场景卡实时进度
-
-- 原因：人物/场景定妆提交 GRS 后卡片只有按钮，任务进度只在任务列表里，界面看起来没动；GRS 进度还按 12 小时超时映射，会长期停在约 12%。
-- 当前基线：人物卡与场景卡各自显示该条 GRS 任务进度条与文案（排队/生成中 xx%）。任务列表仍 1.6 秒轮询。GRS 生图进度按约 2 分钟预期映射到 12–90%，完成时 100%；超时仍为 12 小时。不改端口、节点或 `POST /api/jobs`。
-- 受影响文件：`frontend/src/director/DirectorRecipeStudio.tsx`、`frontend/src/director/director-submit.ts`、`frontend/src/director/prompt-compiler.contract.ts`、`frontend/src/index.css`、`backend/app/worker.py`、`backend/tests/test_core.py`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：Recipe payload 字段不变；图片任务仍走现有 GRS Worker。
-- 验证命令：`python -m unittest backend.tests.test_core.WorkerTests.test_grs_image_progress_moves_within_two_minutes`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台；无需迁移数据库。
-
-## 2026-08-27 导演分镜卡实时进度
-
-- 原因：分镜墙提交 H3 后只有英文 status 和按钮 loading，进度只在任务列表；「全部出片」时排队中的镜头完全没有进度反馈。
-- 当前基线：每张分镜卡显示独立进度条。排队显示「排队等待出片」，正在跑的镜头跟 ComfyUI `jobs.progress` 显示「出片中 xx%」。任务列表仍 1.6 秒轮询。不改端口、节点或 `POST /api/jobs`。
-- 受影响文件：`frontend/src/director/DirectorRecipeStudio.tsx`、`frontend/src/director/director-submit.ts`、`frontend/src/director/prompt-compiler.contract.ts`、`frontend/src/index.css`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：Recipe payload 已有 `progress`/`jobId`；视频任务仍走现有 H3 Worker。
-- 验证命令：`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台；无需迁移数据库。
-
-## 2026-08-27 关闭本机前后端端口脚本
-
-- 原因：`启动本地视频工作台.bat` 把 Vite 放在独立控制台，FastAPI 由 `dev_reloader.py` 以新进程组拉起；只关其中一个窗口时，`5173` 或 `7865` 仍可能被占用。
-- 当前基线：根目录 `关闭本地视频工作台.bat` 结束监听 `5173` 的 Vite/Node 进程树、监听 `7865` 且命令行匹配工作台（`backend.app.main:app` / `dev_reloader` / `uvicorn` / 旧 Gradio）的进程树、残留 `dev_reloader.py`，以及标题为 `ZLY AI Video Studio` / `ZLY AI Video Studio Vite` 的控制台。不处理 `8188`。无关占用只提示。
-- 受影响文件：`关闭本地视频工作台.bat`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改工作台端口、API、SQLite 或 ComfyUI。
-- 验证命令：双击脚本后 `netstat -ano | findstr ":5173 :7865"` 无 LISTENING。
-- 回滚方式：删除该批处理并恢复本节文档。
-
-## 2026-08-27 GRS 定妆结果允许 *.aitohumanize.com
-
-- 原因：GRS 结果 CDN 从 `file1.aitohumanize.com` 扩到 `file8` 等子域，仍解析到 RFC 2544 `198.18.0.0/15`。下载只放行 file1，已成功的场景图被拒绝；「generate image failed」原文也不好懂。
-- 当前基线：`*.aitohumanize.com` 在解析到 `198.18.0.0/15` 时允许下载，其他主机仍禁止非公共 IP。上游 `generate image failed` 显示为「上游生图失败，请重新生成」。不改端口、节点或 `POST /api/jobs`。
-- 受影响文件：`backend/app/grs_client.py`、`backend/tests/test_ai_studio.py`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：既有 file1 路径不变；其他域名的 SSRF 拦截不变。
-- 验证命令：`python -m unittest backend.tests.test_ai_studio.GrsClientTests.test_download_allows_grs_benchmark_cdn_only`。
-- 回滚方式：恢复上述文件并重启工作台；无需迁移数据库。
-
-## 2026-08-27 导演定妆转存七牛并保存对象地址
-
-- 原因：GRS 定妆完成后工程只记下同源 `/api/jobs/.../download`，未把七牛对象地址写入 Recipe；云存储上的图也无法作为 H3 参考图落盘。
-- 当前基线：启用七牛云时 GRS/ComfyUI 输出写入对象键，并保存不含过期签名的 `cloud_url`（`https://域名/对象键`）。定妆任务成功后把该地址写进对应人物/场景的 `imageUrl`；打开工程时若任务已成功也会补写并落盘。任务 JSON 的 `download_url` 仍为同源下载路径，卡片预览走该路径以免私有空间直链打不开。提交分镜时若本地没有定妆文件，会按签名链接把对象拉到 `staging/director-plates` 再作为 R2V 参考。不把过期签名 URL 写入数据库。
-- 受影响文件：`backend/app/qiniu_storage.py`、`resource_storage.py`、`worker.py`、`comfy_service.py`、`director_jobs.py`、`main.py`、`models.py`、`frontend/src/director/DirectorRecipeStudio.tsx`、`director-submit.ts`、测试与三份主文档。
-- 兼容性：未启用七牛云时 `imageUrl` 仍为同源下载路径。已有任务不自动迁移对象；打开工程时若输出已是 `cloud` 会补写对象地址。不改节点、端口或 `POST /api/jobs` 字段。
-- 验证命令：`python -m unittest backend.tests.test_director.DirectorAssetCloudTests backend.tests.test_director.DirectorProjectApiTests.test_get_recipe_persists_qiniu_image_url backend.tests.test_ai_studio.QiniuStorageTests.test_object_url_is_canonical_https_path_not_signed`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台；无需删除七牛对象或迁移数据库。
-
-## 2026-08-27 导演台画风预览同源代理
-
-- 原因：画风卡片把 OpenDirector CDN 当 `<img src>`，浏览器拿不到图时整卡显示「无预览」；目录接口也不应把外链交给前端。
-- 当前基线：`GET /api/director/art-styles` 的 `imageUrl` 固定为 `/api/director/art-styles/{id}/preview`。该预览接口需登录，命中 `backend/app/director_catalog/previews/{id}.jpg` 缓存，否则服务端从 `files.seme.cc/styles/style_NN.jpg` 拉取 JPEG 再返回。前端按 style id 组装同源地址，加载失败才显示「无预览」。不改表结构、节点 ID 或 `POST /api/jobs`。
-- 受影响文件：`backend/app/director_catalog/__init__.py`、`backend/app/main.py`、`backend/app/api_documentation.py`、`backend/tests/test_director.py`、`frontend/src/director/types.ts`、`DirectorRecipeStudio.tsx`、`DirectorBatchStudio.tsx`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：种子 JSON 仍保存 CDN 原址；已保存 Recipe 里的外链 `imageUrl` 会被目录覆盖为同源预览路径。
-- 验证命令：`python -m unittest backend.tests.test_director`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台；可删除 `previews/*.jpg` 缓存。
-
-## 2026-08-27 GRS 连接超时不再误报扣费风险
-
-- 原因：导演台定妆在连不上 `grsai.dakka.com.cn` 时把 `ConnectTimeout` 原文写进任务，并一律标成「提交结果不确定、可能重复扣费」。TCP 未建立时请求并未发出。本机 Clash 假 IP（`198.18.0.0/15`）对该国内节点也不稳定。
-- 当前基线：GRS 提交/查询连接超时 12 秒、读超时 60 秒；连接失败自动重试一次。未发出请求时任务为失败，提示可改用国际节点 `https://grsaiapi.com`，不提示扣费。仅在已发出但等不到响应时才要求显式重试。管理后台 Base URL 旁说明国内/国际节点。
-- 受影响文件：`backend/app/grs_client.py`、`backend/app/worker.py`、`frontend/src/admin/GrsProviderSettings.tsx`、`backend/tests/test_ai_studio.py`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：`POST /v1/api/generate`、ComfyUI 节点/端口、任务字段不变。已保存的 GRS Base URL 不会自动改写。
-- 验证命令：`python -m unittest backend.tests.test_ai_studio.GrsClientTests`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台；无需迁移数据库。
-
-## 2026-08-27 前端 BrowserRouter 鉴权路由
-
-- 原因：页面身份原先在 `Root` / `App` 的 React state 中，URL 恒为 `/`，刷新丢失当前页，管理 Tab 无法直达。
-- 当前基线：`frontend/src/main.tsx` 使用 `BrowserRouter`。`frontend/src/paths.ts` 集中声明路径；`frontend/src/router.tsx` 声明 `<Routes>`。`Root.tsx` 仍用 `/api/auth/status` 做闸门（不引入 router loader）：`setup_required` → `/setup`，未登录 → `/login`（记下原路径），`must_change_password` → `/password`，员工访问 `/admin/*` → `/generate/video`。`/` 与未知路径在已登录时去 `/generate/video`。管理设置抽出为 `AdminSettings`，Tab 受控于 `useParams().tab` 并 `navigate`。创作台 `App` 作为已登录壳挂在生成/导演/资产路径下，避免这些路径互切时卸载；进入 `/admin/:tab` 仍卸载 `App`。登出 `queryClient.clear()` 后硬跳 `/login`。FastAPI `GET /{path:path}` 回退 `index.html`（无构建产物时 404），`/assets/{file}` 提供打包静态资源，精确路径 `/assets` 仍回退 SPA。无需改 Nginx。
-- 受影响文件：`frontend/package.json`、`frontend/src/main.tsx`、`frontend/src/Root.tsx`、`frontend/src/router.tsx`、`frontend/src/paths.ts`、`frontend/src/auth/AuthScreens.tsx`、`frontend/src/admin/AdminSettings.tsx`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改 API、SQLite、ComfyUI 节点或端口。
-- 验证命令：`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重新构建前端；无需数据库迁移。
-
-## 2026-08-27 创作台与导演台 URL
-
-- 原因：鉴权路由落地后，生成/导演台/资产与选中任务仍在组件 state，刷新会丢当前页，无法收藏或分享具体任务和导演工程。
-- 当前基线：创作台左侧「生成 / 导演台 / 资产」为 `NavLink`。`workspaceView`、`mediaType`、`selectedJobId` 只从 URL 读取：`/generate/image|video/:jobId?`、`/director`、`/director/:projectId`、`/director/batch/:projectId`、`/assets`。切图/视频时先写入 `draftsRef` 再 `navigate`；提交、选任务、新建对话、从图做视频都会改路径。URL 上的任务与媒介不一致时按任务真实 `media_type` 纠偏。导演台创建/打开/删除当前工程走对应路径，返回列表到 `/director`。提示词草稿、任务栏折叠、资产筛选仍用组件 state。
-- 受影响文件：`frontend/src/App.tsx`、`frontend/src/paths.ts`、`frontend/src/router.tsx`、`frontend/src/director/DirectorStudioModule.tsx`、`frontend/src/index.css`、`backend/app/main.py`、`backend/tests/test_ai_studio.py`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改 API、SQLite、ComfyUI 节点或端口。旧书签仍是 `/`，会重定向到 `/generate/video`。
-- 验证命令：`python -m unittest backend.tests.test_ai_studio.FrontendSpaFallbackTests`、`pnpm --dir frontend build`；桌面 1440 与移动 390 检查刷新、进退与导演工程直达。
-- 回滚方式：恢复上述文件并重新构建前端；无需数据库迁移。
-
-## 2026-08-27 启动脚本始终打开 5173
-
-- 原因：FastAPI 已在 7865 健康运行时，启动脚本会直接打开 `127.0.0.1:7865` 的 `frontend/dist`，开发改动不可见。
-- 当前基线：`启动本地视频工作台.bat` 始终打开 `http://127.0.0.1:5173`。7865 已健康时补启或复用 Vite 后仍打开 5173，并退出而不重复拉起 uvicorn。5173 已被 Vite/pnpm/node 占用时复用。局域网与生产仍通过 7865 访问静态构建。
-- 受影响文件：`启动本地视频工作台.bat`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改 API、SQLite、ComfyUI 或端口号。
-- 验证命令：双击启动脚本，确认浏览器打开 `http://127.0.0.1:5173`；7865 已运行时再双击仍打开 5173。
-- 回滚方式：恢复启动脚本与三份文档。
-
-## 2026-08-27 官方 H3 预留显存并启用 Sage
-
-- 原因：官方 MiniMax H3 首尾帧在 16GB 显卡的 `SamplerCustomAdvanced` 上 CUDA OOM（已占用 12.51 GiB，再申请 2.56 GiB INT8 QKV）。官方 API graph 原先没有显存预留和 H3 Sage。
-- 当前基线：官方 `minimax-h3-t2v/i2v/r2v` 在节点 15（可选 LoRA）之后接入 `ReservedVRAMSetter`（预留 3 GB、`clean_gpu_before=true`）和 `MiniMaxH3MemoryEfficientSageAttentionPatch`。节点 1–15 ID 不变。内部 `use_sage_attention` 默认开启。导演台仍走官方三个模式。
-- 受影响文件：`backend/app/minimax_h3_workflow.py`、`backend/app/workflow_registry.py`、`backend/tests/test_core.py`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改端口、SQLite 或 `POST /api/jobs` 外部字段。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test_core.py"`。
-- 回滚方式：恢复上述文件并重启工作台。
-
-## 2026-08-27 导演台分镜页可改分辨率
-
-- 原因：Recipe 成片默认 1.0 MP，分镜页没有分辨率控件，16GB 出片 OOM 后无法在当页改画质。
-- 当前基线：分镜预览栏提供画面比例、分辨率（0.4 / 1.0 / 2.0 MP）和生成速度；写入 `aspectRatio` / `finalQuality` / `finalSpeed` / `canvasTier`。点「全部出片」或「生成这一镜」前先保存。后端仍按 Recipe 字段编译官方 H3。
-- 受影响文件：`frontend/src/director/DirectorRecipeStudio.tsx`、`frontend/src/director/types.ts`、`frontend/src/director/prompt-compiler.contract.ts`、`frontend/src/index.css`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改节点、端口或 `POST /api/jobs`。
-- 验证命令：`pnpm --dir frontend build`；桌面 1440 与移动 390 检查分镜下拉与出片。
-- 回滚方式：恢复上述文件并重新构建前端。
-
-## 2026-08-27 导演台失败信息不撑破卡片
-
-- 原因：任务 `error` 含 ComfyUI traceback 时，分镜卡片按原文渲染会撑破 `auto-fill` 网格。
-- 当前基线：`summarizeJobError` 把 OOM / execution_error 收成短摘要；卡片只显示摘要，「查看详情」弹层展示完整日志。卡片 `min-width: 0`、`overflow-wrap: anywhere`。
-- 受影响文件：`frontend/src/director/director-submit.ts`、`frontend/src/director/DirectorRecipeStudio.tsx`、`frontend/src/director/prompt-compiler.contract.ts`、`frontend/src/index.css`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改节点、端口或 `POST /api/jobs`。
-- 验证命令：`pnpm --dir frontend build`；桌面 1440 与移动 390 检查失败卡片。
-- 回滚方式：恢复上述文件并重新构建前端。
-
-## 2026-08-27 导演台 Recipe/批量移动端出口与中文状态
-
-- 原因：手机上 `director-topbar` 被隐藏后，Recipe/批量没有返回工程库的头栏和主按钮；批量卡片直接显示英文 `status`；首页工程卡主体是不可聚焦的 `div`。
-- 当前基线：Recipe/批量在 ≤767px 显示与首页同结构的移动端头栏（返回工程库、标题、溢出菜单）和 44px 高底部主按钮。Recipe 主按钮随 Tab 变化（故事/画风=运行流水线，定妆=全部定妆，分镜=全部出片）。镜头/批量条目使用中文状态（排队中/生成中/已完成/失败/已中断/已停止）；失败显示错误摘要和「重试这一项」。分镜区另有「仅重试失败项」。首页工程卡主体为可聚焦 button，Enter/Space 打开。`POST /api/director/batches/{project_id}/render` 按 `item_ids` 重提交批量条目。
-- 受影响文件：导演台前端 Recipe/Batch/Home、`status-labels.ts`、`index.css`、`director_jobs.py`、`director_recipe.py`、`main.py`、测试与三份主文档。
-- 兼容性：不改节点、端口或 `POST /api/jobs` 外部字段。桌面顶栏仍在 ≥768px 显示。
-- 验证命令：`python -m unittest backend.tests.test_director.DirectorDualEngineApiTests.test_batch_render_retries_only_requested_item`、`pnpm --dir frontend build`；1440×900 与 390×844 检查返回、底部主按钮、中文状态与键盘打开工程。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台。
-
-## 2026-08-27 分镜出片先等切换工作流
-
-- 原因：加载器节点的 `progress_state` 会被当成出片百分比，分镜卡在 UNET 仍在加载时显示「出片中 75%」。
-- 当前基线：提交 H3 graph 后 `stage` 先为「正在切换工作流」。`interpret_comfy_progress` 按节点 `class_type` 区分加载器 / 采样器 / 导出。分镜卡显示 `jobs.stage`，准备阶段不再把进度抬到 8% 并写成「出片中」。
-- 受影响文件：`backend/app/comfy_service.py`、`frontend/src/director/director-submit.ts`、`frontend/src/director/prompt-compiler.contract.ts`、`backend/tests/test_core.py`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改节点、端口或 `POST /api/jobs`。
-- 验证命令：`python -m unittest backend.tests.test_core.WorkerTests.test_comfy_loader_progress_waits_for_workflow_switch`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台。
-
-## 2026-08-27 分镜生成可选择工作流
-
-- 原因：分镜出片原先锁死官方 MiniMax H3，无法像生成页那样改用 LightX2V、八步双加速或 T8。
-- 当前基线：Recipe / 时间轴 / 批量 payload 保存 `videoWorkflowFamily`（`catalog_group` 或独立工作流 id）。`resolve_director_workflow` 是提交权威；T2V/I2V/R2V 仍按镜头参考图自动路由。缺省 `official_h3`。分镜栏与批量表单用 Ant Design Select，选项来自 `/api/modes`。
-- 受影响文件：`backend/app/workflow_registry.py`、`director_compiler.py`、`director_jobs.py`、`director_recipe.py`、`models.py`、`main.py`、导演台前端、测试与三份主文档。
-- 兼容性：不改节点、端口或 `POST /api/jobs` 外部字段。旧工程未写该字段时仍走官方 H3。
-- 验证命令：`python -m unittest backend.tests.test_core.WorkflowTests.test_resolve_director_workflow_uses_family_then_route backend.tests.test_director.DirectorCompilerTests.test_workflow_family_routes_lightx2v_and_dual_accel backend.tests.test_director.DirectorDualEngineApiTests.test_batches_enqueue_selected_workflow_family`、`pnpm --dir frontend build`；桌面 1440 与移动 390 检查分镜下拉。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台。
-
-## 2026-08-27 导演分镜按 MiniMax H3 官方 skill 生成
-
-- 原因：自动分镜原先用通用影视枚举和中文机位前缀，提交给 H3 的提示词不符合官方 `h3-prompt-writing`，成片质量不稳定。
-- 当前基线：分镜 Agent 同时写中文 `description`（卡片展示）和英文 `promptText`（提交 H3）。编译器把 T2V/I2V 写成 `integrated_multimodal_description` / `overall_soundscape` / `non_diegetic_music`，I2V 带官方首帧/首尾帧对齐句；R2V 写成 Ref2VA 六段式。卡片上的景别/运镜枚举仍可手改。
-- 受影响文件：`backend/app/llm_minimax_skills.py`、`director_agents.py`、`director_compiler.py`、`llm_client.py`、导演台 `prompt-compiler.ts` / `types.ts`、测试与三份主文档。
-- 兼容性：不改节点、端口或 `POST /api/jobs`。旧工程手改中文描述仍可出片，编译时补上官方字段与英文运镜句。
-- 验证命令：`python -m unittest backend.tests.test_director.DirectorCompilerTests backend.tests.test_director.DirectorAgentPipelineTests`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台。
-
-## 2026-08-27 导演分镜对用户显示中文、提交仍用英文
-
-- 原因：官方 skill 英文镜头正文被直接画在分镜卡上，用户读起来不像分镜脚本。
-- 当前基线：卡片展示 `description`（中文）；出片编译优先 `promptText`（英文 H3）。人物/场景卡展示中文 `description`，定妆仍走英文 `promptText`。批量卡展示中文 `description`，提交仍走 `script`。
-- 受影响文件：`director_agents.py`、`director_recipe.py`、`director_compiler.py`、`main.py`、导演台 Recipe/批量卡片、测试与三份主文档。
-- 兼容性：不改节点、端口或 `POST /api/jobs`。无 `promptText` 的旧分镜仍用 `description` 编译。
-- 验证命令：`python -m unittest backend.tests.test_director.DirectorAgentPipelineTests`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台。
-
-## 2026-08-27 导演分镜直接使用官方 h3-prompt-writing 原文
-
-- 原因：原先把官方 skill 缩成中文摘要再喂给大模型，少了官方示例和完整运镜/对白规范，模型不如直接读 skill 稳。
-- 当前基线：`backend/app/h3_prompt_writing/` 保存 MiniMax 官方 SKILL.md、`base-en.txt`、`ref-en.txt`。分镜/拆剧本/批量裂变和生成页优化把官方原文放进 system prompt；导演台另附短 adapter，卡片仍用中文 `description`，出片仍用英文 `promptText`。多参考优化额外附上 `ref-en.txt`。
-- 受影响文件：`backend/app/h3_prompt_writing/`、`llm_minimax_skills.py`、`director_agents.py`、测试与三份主文档。
-- 兼容性：不改节点、端口或 `POST /api/jobs`。JSON 字段不变。
-- 验证命令：`python -m unittest backend.tests.test_director.DirectorRecipeModelTests.test_official_h3_prompt_writing_skill_is_vendored backend.tests.test_director.DirectorAgentPipelineTests.test_storyboard_agent_follows_h3_official_skill backend.tests.test_llm.LLMProviderTests.test_optimize_prompt_video`。
-- 回滚方式：恢复上述文件并重启工作台。
-
-## 2026-08-27 Recipe 分镜 Inspector、预览默认与画风渐进披露
-
-- 原因：分镜还是卡片墙，改不了机位/对白/时长；出片写死终稿；画风一次摊开 34 张；保存没有状态。
-- 当前基线：分镜 Tab 桌面为左镜头列表 + 右 Inspector，手机为横向镜头条 + Drawer。可编辑标题、描述/提示词、对白、时长（2–15 秒吸附）、角色、场景、景别/运镜/机位/布光；参考图只读展示本镜将装箱的定妆。`_normalize_shot` 始终保留 `camera`（缺省中景前推）和 `error`。出片默认预览档，顶栏与分镜区可切预览/终稿；Take 标记 `renderPass`。标题旁显示保存中/已保存/保存失败（约 800ms 防抖 PUT，一句话创意同步落盘）。画风默认 6 张推荐，其余进「浏览全部」。9 Agent 收进折叠的「AI 运行详情」。不改端口、节点或 `POST /api/jobs`。成片交付仍是串播 + 剪映。
-- 受影响文件：`director_recipe.py`、`director_compiler.py`、`director_jobs.py`、`backend/tests/test_director.py`、`DirectorRecipeStudio.tsx`、`RecipeShotInspector.tsx`、`ShotCameraFields.tsx`、`types.ts`、`index.css`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：旧分镜无 `camera` 时补默认机位；已有 camera 转换后不丢。API 默认 `render_pass` 仍为 `final`，界面默认发 `preview`。
-- 验证命令：`python -m unittest backend.tests.test_director`（49 项通过，含 `_normalize_shot` 补默认 camera、已有 camera 转换不丢、`render_pass=preview` 入队 0.4 MP / fast）、`pnpm --dir frontend build`。浏览器 `http://127.0.0.1:5173` 登录后 1440×900 与 390×844：返回工程库、运行导演流水线、生成这一镜 / 全部预览、标题旁保存中/已保存、画风默认 6 卡、工程卡可聚焦打开；手机头栏 44×44、底栏主按钮、分镜 Drawer。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台。
-
-## 2026-08-27 Recipe 首尾帧承接、静帧分镜与 Take A/B
-
-- 原因：Recipe 规范化丢掉首尾帧，出片无法走 I2V 承接；分镜没有静帧预览和 Take 对比，失败项只能逐个点。
-- 当前基线：`RecipeShot` 保留 `firstFrameUrl`/`endFrameUrl`/`usePreviousEndFrame`/`stillUrl`/`takes`/`approvedTakeId`。打开旧时间轴时保留首尾帧与承接开关。编译时勾选「用上一镜尾帧」把上一镜尾帧（或静帧）接到本镜首帧，提交走已有 I2V/R2V。分镜可先走 GRS 静帧（与定妆同一图片通道），再设为首帧出视频。工作面区分静帧 / 视频预览 / 终稿。每次视频渲染写入 `takes[]`，Inspector 可切换、批准，桌面支持 A/B 并排。镜头列表可多选：生成选中、仅重试失败、取消选中（`POST /api/jobs/{id}/cancel`）。不改端口、节点或 `POST /api/jobs` 契约。成片交付仍是串播 + 剪映。
-- 受影响文件：`director_recipe.py`、`director_compiler.py`、`director_jobs.py`、`main.py`、`models.py`、`backend/tests/test_director.py`、导演台 Recipe 工作面、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：旧分镜无连续性字段时视为未勾选、无静帧；已有 camera/takes 不丢。新增静帧与帧上传接口，旧客户端可忽略。
-- 验证命令：`python -m unittest backend.tests.test_director`（56 项通过，含首尾帧规范化、上一镜尾帧/静帧承接编译为 I2V、静帧任务回写）、`pnpm --dir frontend build`。浏览器 `http://127.0.0.1:5173` 登录后 1440×900 与 390×844：分镜可切静帧/预览/终稿、勾选上一镜承接、Take 切换与批准、多选生成/取消。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台。
-
-## 2026-08-28 员工级人物/场景/道具资产库
-
-- 原因：定妆只存在单个 Recipe 工程里，跨工程无法复用人物、场景和道具；计划明确不做系列分集树。
-- 当前基线：SQLite 表 `director_library_assets` 按员工隔离，保存 kind（character/scene/prop）、名称、说明、提示词和参考图。`GET/POST /api/director/library-assets` 管理库；`POST .../from-recipe` 把当前工程人物/场景/道具快照写入库（道具对应 Recipe `type=object`）；`POST .../insert-library-assets` 复制进工程并写 `libraryAssetId`。创作台 `/assets` 的「主体」Tab 管理库；Recipe 定妆区可「从库插入」「存入资产库」。继续用工程 + `scenes[].shots[]`，不建系列/分集。出片时库内上传图可作为定妆参考。不改端口、节点或 `POST /api/jobs`。
-- 受影响文件：`director_library.py`、`storage.py`、`main.py`、`models.py`、`director_recipe.py`、`director_jobs.py`、`director_compiler.py`、导演台前端、`App.tsx`、测试与三份主文档。
-- 兼容性：旧工程无 `libraryAssetId` 时行为不变。新增表与接口，旧客户端可忽略。
-- 验证命令：`python -m unittest backend.tests.test_director`（含资产库 CRUD、员工隔离、from-recipe 道具映射、插入 Recipe、库图作为定妆参考）、`pnpm --dir frontend build`。浏览器 `http://127.0.0.1:5173` 登录后 1440×900 与 390×844：`/assets` 主体新建人物、Recipe 定妆从库插入、存入资产库。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台；新表可保留，不影响旧工程。
-
-## 2026-08-28 Recipe 资产别名解析与独立镜头时间基准
-
-- 原因：9 Agent 顺序中 storyboard 早于 characters / locations；大模型可能把 `李明`、`公司办公室` 写成 `Li Ming`、`Tech company office`。原编译器只做完全相等匹配，匹配失败后又装入全部场景图，造成角色定妆缺失和无关场景污染。Storyboard 还可能把整片累计时间码写进逐镜提交的 `promptText`，例如 7 秒任务从 `00:11` 开始。
-- 当前基线：`recipe_assets_as_slots()` 先做大小写/标点无关的精确匹配，再在历史工程全部未匹配项与剩余资产数量一一对应时按首次出现顺序建立只读别名；每镜只装入命中的人物与一个命中场景，显式名称未命中时不再任意回退场景。`normalize_independent_shot_prompt()` 只清理单镜正文开头的 `[Shot n]`、累计 `At HH:MM.mmm` 和紧随其后的 cut 连接语，正文内部的局部时间事件不动；编译器随后统一写 `[Shot 1]`。Director adapter 同时要求保留剧本专名原文并使用从 `00:00` 开始的局部时间线。
-- 受影响文件：`backend/app/director_compiler.py`、`backend/app/llm_minimax_skills.py`、`backend/tests/test_director.py`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改端口、API、数据库、工作流 ID、ComfyUI graph 节点或参考图上限。旧 Recipe 无需写回迁移，下一次预览/终稿提交即按新编译规则运行；已生成的历史任务提示词与视频保持不变。
-- 验证命令：`python -m unittest backend.tests.test_director.DirectorCompilerTests backend.tests.test_director.DirectorAgentPipelineTests`、`python -m unittest discover -s backend/tests -p "test*.py"`、`pnpm --dir frontend build`；使用《代码与咖啡》快照复核五镜分别装箱正确人物与单一场景，且无 `00:06/11/18/24` 累计时间码。
-- 回滚方式：恢复上述三个代码/测试文件并重启工作台；文档记录可随代码一起回退，SQLite 与媒体无需处理。
-
-## 2026-08-28 导演台第三版：真实声音层与工作台内成片
-
-- 原因：前两版成片交付仍是串播 + 剪映；配音/配乐 Agent 只写文案；仓库内没有 ffmpeg；架构写明不引入 Edge TTS。第三版是新产品线：可播放的 TTS/BGM/字幕、本机 ffmpeg 合成 MP4、FCPXML/EDL，剪映草稿并行保留。
-- 当前基线：
-  - TTS 走 OpenAI 兼容 `POST {base}/audio/speech`（独立 `tts_provider_settings`，可勾选复用 LLM 凭据）。不绑定 Edge TTS，不把 ComfyUI 暴露到新端口。
-  - Recipe 保存角色 `voiceId`、逐镜 `speakerName`/`ttsStatus`/`ttsUrl`、工程级 `audio`（BGM 地址、音量、淡入淡出）与 `subtitles`（开关、位置、字号、描边）。Voice/Music Agent 输出这些可播放媒体元数据，不直接生成音频文件。
-  - `POST /api/director/recipes/{id}/tts` 按对白调用上游 TTS，落盘 `data/uploads/{user}/{project}/tts/`。角色试听写入 `voicePreviewUrl`。
-  - `POST /api/director/recipes/{id}/bgm` 上传配乐。串播预览叠字幕样式；成片可选烧字幕。
-  - `POST /api/director/recipes/{id}/mux` 用本机 `ffmpeg`/`ffprobe` 按镜头顺序 concat 已批准（或成功）视频，混 TTS 与 BGM。失败、中断、停止镜头不进入成片。成片写入 `data/staging/director-mux/`，`export.muxDurationSec` 来自 ffprobe。未安装 ffmpeg 时返回 503。
-  - `GET .../export.fcpxml` 与 `GET .../export.edl` 由镜头入出点、对白、音频轨生成。剪映草稿与串播保留为并行导出。
-  - 不改 ComfyUI 节点 ID、工作台 `7865`、ComfyUI `8188` 或 `POST /api/jobs` 外部字段。
-- 依赖：本机 PATH 或常见安装路径中的 `ffmpeg` 与 `ffprobe`。Docker/服务器镜像不内置 ffmpeg 时，mux 接口会明确提示。
-- 受影响文件：`tts_provider.py`、`director_export.py`、`director_recipe.py`、`director_agents.py`、`llm_client.py`、`storage.py`、`models.py`、`main.py`、`api_documentation.py`、导演台前端、管理后台 LLM 页、测试与三份主文档。
-- 兼容性：旧 Recipe 无音频字段时视为未配 TTS/BGM、字幕默认关闭。新增 TTS 表与接口，旧客户端可忽略。剪映导出不变。
-- 验证命令：`python -m unittest backend.tests.test_director`（含 TTS 任务状态、mux 输出时长、FCPXML 镜头数）、`pnpm --dir frontend build`。浏览器 `http://127.0.0.1:5173` 登录后走导演台「导出成片」。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台；新表可保留。成片文件可删 `data/staging/director-mux/`。
-
-## 2026-08-28 点击分镜按剧本一次生成全部镜头
-
-- 原因：分镜 Tab 不触发生成；Agent 在 JSON 失败或官方 skill 顶层格式冲突时回退成单条「主镜头」，用户看不到按剧本拆出的镜头列表。
-- 当前基线：分镜 Agent 以 JSON 合约为优先输出，官方 `h3-prompt-writing` 只约束每镜 `promptText`。一次覆盖完整剧本，通常 8–24 个独立镜头，上限 32。截断 JSON 会补全括号；模型若只吐 `[Shot n]` 散文也会拆成镜头。空结果或「主镜头」占位则标 failed，不写假镜头。`script`+`storyboard` 子集中脚本失败仍继续拆镜。`POST /api/director/recipes/run` 可选 `agents`；前端点「分镜」时先落盘再跑，生成中不会用旧稿覆盖镜头。
-- 受影响文件：`director_agents.py`、`llm_minimax_skills.py`、`models.py`、`main.py`、`api_documentation.py`、导演台 Recipe 工作面、测试与三份主文档。
-- 兼容性：不改节点、端口或 `POST /api/jobs`。不传 `agents` 仍跑完整 9 步。
-- 验证命令：`python -m unittest backend.tests.test_director.DirectorAgentPipelineTests backend.tests.test_director.DirectorDualEngineApiTests.test_recipes_run_accepts_script_and_storyboard_subset`、`pnpm --dir frontend build`。浏览器 `http://127.0.0.1:5173` 登录后点「分镜」，应列出按剧本拆出的多条镜头。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台。
-
-## 2026-08-28 大模型余额不足返回上游错误日志
-
-- 原因：上游 LLM 欠费/余额不足时，分镜生成把错误吞成空列表，用户看不到供应商原文。
-- 当前基线：`LlmBillingError` 识别 402 与余额/quota/欠费文案（含 HTTP 429 额度耗尽）。错误信息包含 HTTP 状态和上游返回正文。导演 `POST /api/director/recipes/run` 对此返回 502；分镜页展示摘要，详情可查看上游日志。余额不足不再重试、不再继续拆镜。
-- 受影响文件：`llm_client.py`、`director_agents.py`、导演台 Recipe 工作面、测试与三份主文档。
-- 兼容性：不改节点、端口或 `POST /api/jobs`。
-- 验证命令：`python -m unittest backend.tests.test_llm.LlmBillingErrorTests backend.tests.test_director.DirectorAgentPipelineTests.test_pipeline_raises_billing_error_with_upstream_log`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台。
-
-## 2026-08-28 分镜生成展示阶段与镜头占位，不展示思考原文
-
-- 原因：分镜等待只有空状态；子集运行仍按 9 步显示「脚本 7/9」；主画布流式打模型原文不符合短剧生产台。
-- 当前基线：`payload.pipelineRun` 记录本次 `agents`。`agentStatus[].message` 为人话阶段（读剧本 / 整理镜头 / 已写出 N 个镜头），思考模式保持关闭，不把 token 推到前端。前端进度按本次步骤计数；分镜 Tab 生成中显示占位镜头卡。「AI 运行详情」折叠展示阶段与最近一次分镜摘要。
-- 受影响文件：`director_recipe.py`、`director_agents.py`、`llm_provider.py`、`main.py`、导演台 Recipe 工作面、测试与三份主文档。
-- 兼容性：不改节点、端口或 `POST /api/jobs`。旧 payload 缺字段时行为与原先一致。
-- 验证命令：`python -m unittest backend.tests.test_director.DirectorRecipeModelTests.test_normalize_keeps_agent_stage_and_pipeline_run backend.tests.test_director.DirectorAgentPipelineTests.test_pipeline_subset_tracks_active_run_and_stage_messages`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台。
-
-## 2026-08-28 视频工作流可切换精简 UNET
-
-- 原因：32 GB 内存加载全量 MiniMax H3 INT8 UNET（约 32 GB）时 Windows 报 1455。原先只有高质量/自定义超过 8 步才会改走 pruned。
-- 当前基线：所有 H3 视频工作流（官方、LightX2V、八步双加速、T8）增加 primary `weight_profile`：`full`（默认）或 `pruned`。`pruned` 关闭加速 LoRA 并加载精简 UNET，不改变所选步数。创建栏与导演台分镜栏直接显示，不放进「更多设置」。导演 Recipe / 批量 payload 增加 `weightProfile`，提交任务时写入 `options.weight_profile`。T8 文生也按 `lora_strength` 选择 FL2VA pruned/full，不再在高质量时误用全量 `unet_name`。
-- 受影响文件：`workflow_registry.py`、`minimax_h3_t8_workflow.py`、导演编译/入队/Recipe、导演台界面、测试与三份主文档。
-- 兼容性：不改节点 ID、端口。缺省 `weight_profile` 仍为完整权重。
-- 验证命令：`python -m unittest backend.tests.test_core.WorkflowTests.test_weight_profile_pruned_keeps_steps_and_skips_turbo_lora backend.tests.test_director.DirectorCompilerTests.test_canvas_quality_maps_to_registry`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台。
-
-## 2026-08-28 导演台 H3 最终提示词润色分层
-
-- 原因：`Recipe` 的分镜 Agent 必须输出可编辑的独立 `promptText`，而实际首帧、尾帧和角色/场景定妆的上传顺序只有在提交前的参考图装箱阶段才确定；因此不能由早期 Agent 固化最终的 H3 参考标签。
-- 当前基线：`director_compiler.h3_prompt_mode()` 根据提交计划选择官方 H3 写作模式：T2VA、I2VA、FL2VA、L2VA 或 Ref2VA。`LlmProviderService.polish_director_h3_prompt()` 在图像装箱完成后读取内置官方 `h3-prompt-writing` 的对应 guide，以最终 draft 和真实标签调用配置的大模型。对 Ref2VA，编译器只验证六段格式、标签编号和 `<Subject N>` 在定义/摘要/保留分析/正文中的存在性；不进行角色名到标签的机械替换。对基础模式，校验三核心字段及必要的图像对齐首行。润色结果通过才入队；无可用 LLM 时，直接沿用既有编译产物。
-- 受影响文件：`llm_minimax_skills.py`、`llm_provider.py`、`director_compiler.py`、`director_jobs.py`、`main.py`、`director_agents.py`、`director_recipe.py`、前端导演编译器与类型、测试及主文档。
-- 兼容性：不改 ComfyUI graph、节点 ID、工作流模式 API、端口或数据库迁移。原有的 T2V/I2V/R2V 产品路由仍由 `workflow_registry.py` 决定；H3 写作模式仅描述最终提示词的参考关系。
-- 验证命令：`python -m unittest backend.tests.test_director`、`pnpm --dir frontend build`。
-- 回滚方式：恢复本节列出的文件、重新构建前端并重启服务；历史任务的提示词快照和媒体文件无需迁移或清理。
-
-## 2026-08-28 分镜读剧本不再因 180 秒整段超时失败
-
-- 原因：分镜 Agent 一次要生成全部镜头 JSON（最多 8192 token）。旧客户端用非流式 POST、整段 180 秒超时；模型还在写就会报「等待 180 秒仍无响应」，超时还会再打一遍同样的请求。
-- 当前基线：导演对话与 H3 最终润色改为 SSE 流式读取，按 UTF-8 解码（避免 `text/event-stream` 默认 Latin-1 把中文解成乱码）。连接超时 20 秒；读超时是分块空闲 300 秒。分镜生成中 `agentStatus.message` 会更新为「正在写分镜（已收到 N 字）」。读取已保存的 Recipe 时会尝试修复这类乱码；对话字段会去掉误写入的 `<d>` 标签。
-- 受影响文件：`llm_client.py`、`director_agents.py`、`llm_provider.py`、`api_documentation.py`、测试与三份主文档。
-- 兼容性：不改节点、端口、`POST /api/jobs` 或数据库。短对话（连接测试、提示词优化）仍为非流式。
-- 验证命令：`python -m unittest backend.tests.test_llm.ChatCompletionTimeoutAndStreamTests backend.tests.test_director.DirectorAgentPipelineTests.test_chat_text_does_not_retry_timeout backend.tests.test_director.DirectorAgentPipelineTests.test_chat_text_retries_connection_error`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台。
-
-## 2026-08-28 生成这一镜在润色提示词期间立即显示提交中
-
-- 原因：`POST .../render-shots` 会先调用大模型润色最终 H3 提示词，接口可能几十秒到几分钟才返回；按钮 loading 只看已有 `jobId`，点击后页面看起来完全没反应。
-- 当前基线：点击后立即显示「正在润色提示词并提交…」，并轮询工程。润色开始前把该镜标为 `queued` 并落盘。找不到指定镜头时返回 422，不再空成功。
-- 受影响文件：`director_jobs.py`、`main.py`、导演台 Recipe 工作面、测试与三份主文档。
-- 兼容性：不改节点、端口、`POST /api/jobs`。无 LLM 时仍直接入队。
-- 验证命令：`python -m unittest backend.tests.test_director.DirectorDualEngineApiTests.test_recipes_run_and_render_shots_enqueue_t2v`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台。
-
-## 2026-08-30 导演台方案/剪辑双视图 URL
-
-- 原因：一份 `director_recipe` 要同时服务方案任务区和桌面剪辑台，视图状态必须写在 URL，且手机不能进入剪辑台。
-- 当前基线：`/director/:projectId?view=plan|timeline`，默认 `plan`。桌面顶栏 `Segmented`「方案 | 剪辑」写入查询参数；切到剪辑时带上 `stage=shots`。左栏「镜头生成」在桌面进入剪辑视图。「分镜设计」仍留在方案视图。`?stage=` 仍只表示方案视图当前任务。手机 `useIsMobile` 把视图锁定为方案，并把 `view=timeline` 从地址栏替换掉。不新增 payload kind 或后端字段。
-- 受影响文件：`frontend/src/director/types.ts`、`DirectorRecipeStudio.tsx`、`director-recipe-view.contract.ts`、`frontend/src/index.css`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：旧工程无损打开；无 `?view=` 时仍是方案视图。路由仍是 `/director/:projectId`。
-- 验证命令：`python -m unittest backend.tests.test_director`、`pnpm --dir frontend build`。浏览器 `http://127.0.0.1:5173` 登录后导演工程桌面 1440：顶栏切换、`?view=` / `?stage=` 刷新恢复；手机 390×844：无剪辑开关、时间轴不出现。
-- 回滚方式：恢复上述前端与文档并重新构建前端。
-
-## 2026-08-30 导演台生成创作方案与重资源动作语义
-
-- 原因：用户把 9 Agent 流水线当成一键出片；`agentStatus=completed` 对 voice/music/media 也不等于拿到音频或成片。
-- 当前基线：顶栏主操作为「生成创作方案」，只跑 LLM 写出剧本/画风/分镜/人物场景/声音方案，不提交 GRS、H3、TTS 或 mux。各任务区保留「全部定妆 / 全部出片 / 生成全部配音 / 导出成片」，按钮显示数量，提交前 `Modal.confirm` 写明 N 个定妆、N 镜和预计消耗。单镜、单角色、试听不确认。手机 `DirectorMobileBottomBar` 仍按当前 `?stage=` 切换主按钮，不做九步横条。`AGENT_DONE_MESSAGES` 改为不撒谎（如 voice：「配音方案已写好，音频待生成」）。`AGENT_IDS`、`agentStatus` 结构和所有 API 不变。
-- 受影响文件：`backend/app/director_recipe.py`、`backend/tests/test_director.py`、`frontend/src/director/action-copy.ts`、`action-copy.contract.ts`、`DirectorRecipeStudio.tsx`、`components/DirectorExportPanel.tsx`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：旧工程零迁移。历史 `agentStatus.message` 原样保留，重新跑对应 Agent 后换成新文案。
-- 验证命令：`python -m unittest backend.tests.test_director`、`pnpm --dir frontend build`。浏览器 `http://127.0.0.1:5173` 登录后导演工程桌面 1440 与手机 390×844：生成创作方案提示、四组导航、重资源确认、`?stage=` 刷新/后退。
-- 回滚方式：恢复上述文件并重新构建前端、重启工作台。
-
-## 2026-08-30 导演台方案视图任务导航与 readiness 派生
-
-- 原因：方案视图把 9 Agent 执行日志和用户任务（剧本/定妆/出片/成片）混在同一层级，`agentStatus=completed` 不等于用户拿得到产物。
-- 当前基线：`recipeReadiness(recipe)` 纯前端从 payload 现有字段派生 `empty | draft | partial | ready`（`script.fullStory`、`artStyle`、非占位分镜、定妆 `imageUrl`、`shotIsMuxable`、对白 `ttsStatus`、`audio.bgmUrl`/`globalMusic`、`export.muxStatus`），不新增后端字段、不迁移数据。左栏改为四组折叠导航（方案 / 镜头制作 / 声音 / 交付），右侧只渲染当前任务；`?stage=` 写入当前任务，路由仍是 `/director/:projectId`。9 Agent（含 `research`/`media`）只出现在「AI 运行详情」。人物/场景拆成两个工作区；分镜拆成「分镜设计」和「镜头生成」入口（桌面「镜头生成」进入剪辑视图）。
-- 受影响文件：`frontend/src/director/types.ts`、`DirectorRecipeStudio.tsx`、`components/DirectorStageNav.tsx`、`components/DirectorExportPanel.tsx`、`recipe-readiness.contract.ts`、`frontend/src/index.css`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改 API、`agentStatus` 结构或旧 Recipe；无 `?stage=` 时默认剧本任务。
-- 验证命令：`python -m unittest backend.tests.test_director`、`pnpm --dir frontend build`。浏览器 `http://127.0.0.1:5173` 登录后导演工程桌面 1440 与手机 390×844：四组导航、`?stage=` 刷新/后退、AI 运行详情仍含 9 Agent。
-- 回滚方式：恢复上述前端与文档并重新构建前端。
-
-## 2026-08-30 导演台剪辑视图时间轴
-
-- 原因：方案视图能写剧本和定妆，但不能按时间轴选镜、装箱、串播已生成 Takes。剪辑台必须读写同一份 `director_recipe`，不能另起一套引擎。
-- 当前基线：桌面 `?view=timeline` 渲染 `DirectorTimelineView`：左栏已定妆角色/场景一点加入本镜 `characterNames`/`locationName`（装箱仍走 `recipePackedPlates`，超过 9 张拒绝）；中上预览当前镜 Take/静帧，串播用 `recipePlayableShots` 把 playhead 扫过已生成镜头；中下 `TimelineRuler` + `TimelineTrackMain` 直接吃 `RecipeShot[]`（`recipeTrackLayout` / `recipeRulerTicks` 按 `durationSec` 铺开），中文状态、拖选、右键复制/删除，时长拖动仍 `snapH3DurationSec`（2–15 秒）；右侧直接复用 `RecipeShotInspector`。出片/静帧/TTS/mux 仍走现有接口。手机继续锁定方案视图。
-- 受影响文件：`frontend/src/director/types.ts`、`DirectorRecipeStudio.tsx`、`components/DirectorTimelineView.tsx`、`TimelineTrackMain.tsx`、`TimelineRuler.tsx`、`director-timeline.contract.ts`、`frontend/src/index.css`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改 API、`agentStatus`、payload kind 或旧 Recipe。无 `?view=` 仍是方案视图；旧工程无损打开。
-- 验证命令：`python -m unittest backend.tests.test_director`、`pnpm --dir frontend build`。浏览器 `http://127.0.0.1:5173` 登录后导演工程桌面 1440：`?view=timeline` 刷新恢复、轨道点选/拖选、素材加入本镜、串播扫 playhead、Inspector 生成这一镜；手机 390×844 无剪辑台。
-- 回滚方式：恢复上述前端与文档并重新构建前端。
-
-## 2026-08-30 剪辑轨适配 RecipeShot
-
-- 原因：镜头轨仍按旧 `DirectorShot` 排版，剪辑视图要先 `recipeShotsToPlayer` 转一层，角色/场景和首尾帧对不上 Recipe 字段。
-- 当前基线：`TimelineTrackMain` / `TimelineRuler` 直接读写 `RecipeShot[]`。轨道用 `recipeTrackLayout` 按 `durationSec` 铺开，拖选返回镜头 id，状态/角色场景/首尾帧读本镜字段（`stillUrl` 算首帧已设）。刻度用 `recipeRulerTicks`，镜头边界用 `recipeRulerShotEdges`，点击吸附 `recipeRulerSeekSec`。`recipeShotsToPlayer` 只留给串播/预览弹层。不新增 payload kind 或后端字段。
-- 受影响文件：`frontend/src/director/types.ts`、`TimelineTrackMain.tsx`、`TimelineRuler.tsx`、`DirectorTimelineView.tsx`、`director-timeline.contract.ts`、`frontend/src/index.css`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改 API、`agentStatus`、payload kind 或旧 Recipe。旧时间轴 payload 不复活。
-- 验证命令：`python -m unittest backend.tests.test_director`、`pnpm --dir frontend build`。浏览器 `http://127.0.0.1:5173` 登录后导演工程桌面 1440：`?view=timeline` 轨道按时长铺开、点选/拖选、右键复制删除、刻度与 playhead；手机 390×844 无剪辑台。
-- 回滚方式：恢复上述前端与文档并重新构建前端。
-
-## 2026-08-30 导演台双模式二期验证
-
-- 原因：方案任务导航与桌面剪辑时间轴已落地，需要按 AGENTS.md 把二期基线写入三份主文档，并完成测试构建与桌面/移动回归。
-- 当前基线：一份 `director_recipe` payload、两套视图。方案视图左栏四组任务（方案 / 镜头制作 / 声音 / 交付），右侧只渲染当前任务，`?stage=` 刷新/后退保持位置；任务徽标由前端 `recipeReadiness()` 从现有产物字段派生，不看 `agentStatus`。桌面顶栏 `Segmented`「方案 | 剪辑」写入 `?view=plan|timeline`（默认方案）；剪辑视图是素材栏 + 预览/串播 + `TimelineRuler`/`TimelineTrackMain` + `RecipeShotInspector`，直接读写同一 Recipe。出片/静帧/TTS/mux 仍走现有接口。手机锁定方案视图（镜头横条 + 抽屉），`view=timeline` 会被清掉。9 Agent 只在折叠的「AI 运行详情」。不新增 payload kind、后端字段或九步向导。
-- 受影响文件：`frontend/src/director/types.ts`、`DirectorRecipeStudio.tsx`、`director-recipe-view.contract.ts`、`director-timeline.contract.ts`、`recipe-readiness.contract.ts`、`components/DirectorStageNav.tsx`、`DirectorTimelineView.tsx`、`TimelineTrackMain.tsx`、`TimelineRuler.tsx`、`RecipeShotInspector.tsx`、`frontend/src/index.css`、`docs/API.md`、`README.md`、`功能说明与扩展指南.md` 和本文档。
-- 兼容性：不改 API、`AGENT_IDS`、`agentStatus` 结构、SQLite schema 或旧 Recipe。带旧 `agentStatus` 的工程无损打开；无 `?view=` 仍是方案视图，无 `?stage=` 默认剧本。
-- 验证命令：`python -m unittest backend.tests.test_director`、`pnpm --dir frontend build`。浏览器 `http://127.0.0.1:5173` 登录后导演工程：桌面 1440 检查四组导航、`?stage=`/`?view=` 刷新恢复、剪辑轨道点选与 Inspector；手机 390×844 只保留方案视图。
-- 回滚方式：恢复上述前端与文档并重新构建前端；无需回滚数据库或媒体。
-
-## 2026-08-30 导演工程一致性与持久化操作基线
-
-- 原因：原实现让用户创作内容与生成执行状态共享整份 Recipe 覆盖写入，无法正确处理生成期间编辑、跨窗口保存和长 LLM 请求；旧 Take/旧 job 状态还会影响新提交、串播和合成判定。
-- 写入模型：`director_projects.revision` 在任何创作或执行更新时递增；`content_revision` 只在创作更新时递增。客户端创作保存提交 `expected_content_revision`，服务端在同一 SQLite 短事务中读取最新记录、校验版本并调用 `merge_recipe_creative()`；不匹配返回 `409 DIRECTOR_CONTENT_CONFLICT`，响应携带 `current_revision` 与 `current_project`。服务端进度通过 `persist_recipe_execution()` 重新读取最新 payload，只合并白名单执行字段，因此不会与用户输入争用 `content_revision`。
-- 字段所有权：创作侧拥有工程元数据、剧本/画风、场景镜头顺序、标题/描述/提示词/对白/时长、角色与地点引用、首尾帧意图和 `approvedTakeId`。执行侧拥有 Agent 状态、`jobId/status/progress/error/compiledPrompt`、定妆/静帧/TTS/视频 URL 与路径、mux 状态及 Take 的执行快照。Take 集合按稳定 key 追加合并；批准 Take 是持久化创作决策，活动预览 Take 是前端局部状态。业务入口禁止再直接用旧 Recipe 整体覆盖当前 Recipe。
-- Take 状态规则：当前 `shot.jobId` 是最新提交的唯一执行状态源，批准的旧 Take 不参与当前任务轮询。当前任务失败/中断/取消且存在旧可用 Take 时，镜头恢复为可合成状态但保留最新 `error` 和 job ID供重试/诊断；预览和 mux 按“有效批准 Take，否则最近可用 Take”选择。没有旧可用媒体时才保留失败状态。
-- LLM 错误边界：流式读取把原生 `Timeout` 与 `ConnectionError` 中包装的超时统一转换为 `LlmTemporaryError`。`run_agent` 先写 `agentStatus=failed` 再重新抛出 `LlmError`；HTTP 层统一返回 502。仅本地 JSON 解析/内容修复保留降级，传输与供应商错误不得伪装成成功 200。
-- 长操作：`director_operations` 持久化 `plan_pipeline` 与 `shot_render_prepare` 的 `request_json/result_json/status/progress/error/cancel_requested/created_at/updated_at`。`POST /api/director/recipes/{project_id}/operations` 返回 202，`GET /api/director/operations/{operation_id}` 查询，`POST /api/director/operations/{operation_id}/cancel` 请求取消。进程重启时遗留 queued/running 操作统一标记 `interrupted`，不自动重放 LLM；操作准备出的 ComfyUI job 继续复用原 JobStore/worker。每个工程同一时间只允许一个活动导演操作。旧同步 `/api/director/recipes/run` 与 `/api/director/recipes/{project_id}/render-shots` 保留一个版本并标记 deprecated。
-- 前端状态边界：自动保存先 flush 待保存内容，再创建操作；工程轮询只调用 `mergeRecipeExecutionState()` 合并执行字段。409 时停止自动保存，`director-project-controller.ts` 驱动 Ant Design Modal 的“加载云端/明确覆盖”。`director-operation-controller.ts` 负责活动状态、恢复 key、目标镜头过滤和失败 Agent 判定。Recipe 类型按模型、readiness、时间轴、执行状态拆分，`types.ts` 暂时 re-export。
-- 时间轴坐标：`recipeShotLayout()` 始终对完整镜头序列累计真实 `startSec/endSec`；可播列表只过滤媒体，不重新累计。播放器在缺片区间跳到下一可播镜头的真实开始时间。轨道 clip 的 `left=startSec×pps`、`width=durationSec×pps`；最小 pps 为 `max(24, ceil(72/minDurationSec))`（上限 120），确保最短片段不小于 72 px。删除镜头后通过 controller 同步校正勾选和当前选中 ID。
-- 数据库迁移：首次打开既有 SQLite 前创建 `<数据库文件>.pre-director-concurrency-v2.bak`，再增加 `revision`、`content_revision` 和 `director_operations`。迁移不改 jobs、工作流协议或媒体路径。回滚 schema 前必须停止服务、另存当前库，再恢复该备份；恢复备份会放弃迁移后的工程与操作变更。
-- 测试门禁：前端契约改为 Vitest `.test.ts`，生产入口无断言副作用；`pnpm --dir frontend build` 先跑测试再执行 `tsc -b` / Vite。后端覆盖超时/502/失败持久化、原子并发编辑、Take 追加/回退、迁移/409/重启中断；前端覆盖执行合并、操作/工程控制器、完整时间轴与最小缩放。OpenAPI 全量测试包含所有路径参数说明。
-- 受影响文件：`backend/app/{llm_client,director_agents,director_jobs,director_project_service,director_takes,director_operations,storage,models,main,api_documentation}.py`，`frontend/src/director/DirectorRecipeStudio.tsx`、`director-api.ts`、两个 controller、`recipe-{model,readiness,timeline,execution}.ts`、时间轴/Inspector 组件、Vitest 配置与测试，以及三份主文档。
-- 兼容性：第一阶段不迁移数据库，超时的错误成功 200 改为规范 502。第二阶段 schema、响应字段和 API 均为增量；旧客户端可暂时不传内容版本。未修改 `/api/modes` 注册表、ComfyUI graph、任何既有节点 ID、模型路径、工作台 7865 或 ComfyUI 8188。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test_*.py"`、`pnpm --dir frontend test`、`pnpm --dir frontend build`；桌面 1440×900 与手机 390×844 验证生成期间编辑、异常提示、缺片跳播、时间轴几何、删除选择、冲突 Modal 与响应式布局。
-- 回滚方式：第一阶段恢复应用文件即可。第二阶段先停服务并保留当前库；需要完全回退时用 `.pre-director-concurrency-v2.bak` 替换数据库后启动旧代码。历史媒体、工作流 JSON 和 ComfyUI 节点不需要回滚。
-
-## 2026-08-30 导演台时间轴移植 OpenCut classic 交互内核
-
-- 原因：旧轨道由 React 事件直接修改 Recipe，缺少独立交互 Session、预览/提交边界和可拖播放头；高频 pointer/timeupdate 更新会扩大到导演台状态与自动保存。
-- 架构基线：`frontend/src/director/opencut-timeline/` 固定映射 OpenCut classic commit `cf5e79e919144200294fb9fed22a222592a0aeea`（MIT，许可证随目录保留）。控制器层移植 Playhead、Resize、ElementInteraction、Zoom 与 edge-auto-scroll；`director-timeline-engine.ts` 适配上游 media tick/pixel math 到 24fps `RecipeShot` 连续主轨；React 组件只订阅控制器 view 并在 gesture commit 时写 Recipe。
-- 状态边界：拖动采用 `idle/pending/dragging` 或 `idle/active` Session；5px 后才认定换序；resize draft 存在控制器中，mouseup 才把 2–15 秒整数写回；playhead scrub 逐帧 preview、mouseup commit；播放热路径由 `requestVideoFrameCallback` 直接写两个 playhead DOM transform，`timeupdate` 仅负责低频业务状态与跨镜头串播。
-- 交互基线：镜头换序、跨场景插入、边界/播放头吸附、Shift 绕过吸附、Ctrl/Command+滚轮播放头锚定缩放、拖动边缘自动滚动、空白 scrub、Shift 框选、空格/中键平移。Ruler 与轨道共享 `scrollLeft`，Recipe 仍是唯一持久化事实源。
-- 受影响文件：`frontend/src/director/opencut-timeline/*`、`director-timeline-engine.ts`、`types.ts`、`DirectorRecipeStudio.tsx`、三个时间轴组件、时间轴测试、`index.css` 和三份主文档。
-- 兼容性：无后端、API、SQLite、Recipe schema、ComfyUI 工作流或端口变化；旧工程直接使用。未移植 OpenCut 的任意多轨、组、transition 与 WASM 媒体模型，因为导演 Recipe 当前只有一条连续镜头主轨。
-- 验证命令：`pnpm --dir frontend test`、`pnpm --dir frontend build`、`python -m unittest backend.tests.test_director`；桌面 1440×900 和手机 390×844 浏览器回归。
-- 回滚方式：恢复上述前端文件和三份文档并重新构建；数据库、Recipe、媒体和 ComfyUI 无需回滚。
-
-## 2026-08-30 导演台播放器五键运输层
-
-- 原因：时间轴已采用 OpenCut 控制器，但预览播放器仍暴露浏览器原生 controls，无法按工程 fps 前后逐帧，也缺少首尾跳转与专业时间码。
-- 当前基线：`PlayerTransport.tsx` 复刻 `S07K/OpenCut` commit `e9c6cc06b549d7fa857bb8f43f02c47a39368e33` 的 `PreviewPanel.tsx` 五键布局；`opencut-timeline/transport.ts` 适配其 `timeline-engine/time.ts` 与 `playback-engine/transport.ts` 的整数帧 clamp、step、结尾回放和 `HH:MM:SS:FF` 格式化。具体上游文件映射见 `UPSTREAM.md`。
-- 状态边界：Recipe 秒数仍是持久化事实源，运输层只在交互边界以 `recipe.fps` 转换整数帧。暂停逐帧会同步当前 video source offset；播放从当前帧继续，若位于结尾则回到开头；缺片区会前进到下一条可播放镜头而不压缩原时间轴空档。视频帧回调同时直接刷新时间码和播放头 DOM。
-- 交互基线：五键、Home/End、左右键、Space；Shift+左右键为 10 帧。SAFE 是局部显示状态，不写 Recipe。浏览器原生 controls 已移除，避免与统一运输层重复。
-- 受影响文件：`DirectorTimelineView.tsx`、`PlayerTransport.tsx`、`opencut-timeline/transport.ts`、时间轴测试、`index.css` 和三份主文档。
-- 兼容性：无后端、API、SQLite、Recipe schema、ComfyUI 工作流、节点或端口变化。
-- 验证命令：`pnpm --dir frontend test`、`pnpm --dir frontend build`、`python -m unittest backend.tests.test_director`；桌面与移动端浏览器回归。
-- 回滚方式：恢复上述前端文件和文档并重新构建；无需处理持久化数据或媒体。
-
-## 2026-08-30 全站双主题状态基线
-
-- 原因：浅色工作台、导演台固定色与 Ant Design 弹层此前没有统一的主题事实源；局部暗色会产生页面、门户弹层和刷新首帧不一致。
-- 状态流：`frontend/index.html` 在应用启动前校验 `localStorage['zly-ai-video-studio.theme']` 并设置 `html[data-theme]`、`color-scheme` 与 `theme-color`；React 挂载后 `ThemeProvider.tsx` 接管 `ThemeMode`，向后代暴露读取/切换接口，同时选择 `theme.ts` 中的 Ant Design `defaultAlgorithm` 或 `darkAlgorithm`。`ConfigProvider.config({ holderRender })` 使静态 `message`、`Modal` 等门户复用当前配置，`index.css` 的 `--studio-*` 变量负责非 Ant Design 和旧页面适配。
-- 持久化边界：唯一键为 `zly-ai-video-studio.theme`，合法值仅 `light`、`dark`；首次访问、非法值和读取异常均回退 `light`。偏好只属于浏览器，不进入 React 业务任务状态，不写后端或用户账号，也不监听系统主题。
-- 覆盖边界：根级状态覆盖登录/初始化/密码状态页、图片与视频创作、素材库、导演首页/项目库/批量台/方案台、管理员设置及传送弹层。导演台隐藏全局头部时自行复用同一 `ThemeToggle`，不创建第二份状态。
-- 受影响文件：`frontend/index.html`、`frontend/src/theme.ts`、`ThemeProvider.tsx`、`components/ThemeToggle.tsx`、`main.tsx`、`App.tsx`、登录、后台和导演台页面、`index.css`、`theme.test.ts`、产品/设计规范、`AGENTS.md` 与三份主文档。
-- 兼容性：前端内部状态模型增加主题上下文和一个本地存储键；不改 HTTP API、SQLite、任务/Recipe schema、工作流注册表、ComfyUI graph、节点 ID、模型路径、媒体目录或 7865/8188 端口。删除偏好即可恢复默认浅色行为。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test_*.py"`、`pnpm --dir frontend test`、`pnpm --dir frontend build`；以 1440×900 和 390×844 验证双主题、持久化、登录、工作台、账户菜单、Ant Design Select、导演台与后台。
-- 回滚方式：恢复上述前端主题相关文件和文档后重新构建前端，并可删除 `zly-ai-video-studio.theme`；无需迁移或回滚数据库、任务、Recipe、媒体与 ComfyUI 资产。
-
-## 2026-09-01 分镜连续性提示词基线
-
-- 当前流程：`storyboard` Agent 依次执行完整拆镜、对白/动作时长润色、连续性润色。剧本 Agent 与首次拆镜即注入 Seedance 风格 scene ledger；连续性润色以完整有序的 `scenes[].shots[]` 为输入，为相邻镜头生成 `continuityIn`、`continuityOut` 和 `transitionNote`；前两项是英文边界状态，后者是中文编辑说明。方法原文落在 `backend/app/shot_continuity_skill/`。
-- 编译边界：`director_compiler.recipe_shot_as_timeline_shot()` 与前端 `compileRecipeShotPreview()` 均把边界状态编入本地时间轴从 `00:00` 开始的 H3 单镜正文。它们不改 H3 的 T2VA / I2VA / Ref2VA 外层结构。若用户启用 `usePreviousEndFrame`，现有 `apply_recipe_continuity()` 仍把上一镜尾帧（或静帧）作为下一镜首帧，形成实际 I2V 视觉锚点。
-- 兼容与回滚：字段可选，`normalize_recipe_payload()` 对旧 Recipe 不填默认值，故不需要 SQLite 迁移。删除第三次 Agent pass、三个字段、`shot_continuity_skill/` 及边界文本拼接即可回滚；工作流协议、ComfyUI 节点 ID、模型路径、7865/8188 端口均未变更。
-
-## 2026-09-01 Seedance 剧本全流程衔接润色
-
-- 原因：仅靠拆镜后的第三次衔接 pass，剧本阶段与首次拆镜仍可能缺少可继承的开场/收束状态；Seedance 2.5 skill 的 scene ledger / start-end state / adjacent-cut QA 需要进入整条生成链。
-- 当前基线：内置 `shot_continuity_skill`（改编自本地 Seedance 2.5 的 production-contract / prompt-patterns / narrative route）。`script` 按 scene ledger 写分场开场-节拍-收束；`storyboard` 首次拆镜即草拟 `continuityIn/Out`/`transitionNote`；时长 pass 后仍跑衔接润色，并做缺口提示。编译与可选尾帧 I2V 承接不变。不向 H3 发送 Seedance API 标签。
-- 受影响文件：`backend/app/shot_continuity_skill/**`、`llm_minimax_skills.py`、`director_agents.py`、`backend/tests/test_director.py`，以及三份主文档。
-- 兼容性：不改端口、SQLite schema、ComfyUI 节点、工作流协议或既有 Recipe 必填字段。
-- 验证命令：`python -m unittest backend.tests.test_director.DirectorRecipeModelTests.test_official_h3_prompt_writing_skill_is_vendored backend.tests.test_director.DirectorAgentPipelineTests.test_storyboard_runs_timing_and_continuity_passes backend.tests.test_director.DirectorAgentPipelineTests.test_script_agent_uses_scene_ledger_continuity_guidance backend.tests.test_director.DirectorCompilerTests -q`、`pnpm --dir frontend exec tsc -b --pretty false`。
-- 回滚方式：恢复上述文件并移除 `shot_continuity_skill/`；历史工程无需迁移。
-
-## 2026-09-02 任务列表避免远程 MySQL 全表拉取 LONGTEXT
-
-- 原因：迁到远程 `ai-media` 后，管理员 `GET /api/jobs?user_id=all` 对 `jobs` 执行 `SELECT * ORDER BY pinned, created_at LIMIT 100`。没有匹配索引时 InnoDB 会先扫描全表并读出 `prompt` / `references_json` 等 LONGTEXT，再丢掉未入选行，列表接口会卡到数十秒。
-- 当前基线：先只查 `id` 再按 ID 回表组装任务与轮次；启动时补 `idx_jobs_pinned_created`、`idx_jobs_owner_pinned_created`。列表 JSON 字段不变，默认仍最多 100 条。
-- 受影响文件：`backend/app/storage.py`、`backend/app/db.py`、`sql/001_init_mysql.sql`、`backend/tests/test_core.py` 与三份主文档。
-- 兼容性：不改 `GET /api/jobs` 查询参数、响应模型和员工隔离；不改 ComfyUI 节点或端口。已有库启动时自动建索引。
-- 验证命令：`python -m unittest backend.tests.test_core.StoreTests.test_jobs_are_filtered_by_owner_and_delivery_is_recorded backend.tests.test_ai_studio.JobEndpointTests.test_admin_can_filter_jobs_by_user_id_and_employee_cannot`。
-- 回滚方式：恢复上述文件并重启工作台；可选 `DROP INDEX idx_jobs_pinned_created ON jobs`、`DROP INDEX idx_jobs_owner_pinned_created ON jobs`。
-
-## 2026-09-03 导演台提示词润色开关
-
-- 原因：定妆资产已经固定时，手动生成视频应允许跳过云端 H3 提示词润色。
-- API：`DirectorOperationCreateRequest` 与兼容的 `DirectorRenderShotsRequest` 新增 `polish_prompt`，默认 `true`。导演操作服务和旧渲染接口仅在该值为真且 LLM 可用时传入 `polish_director_h3_prompt`；为假时直接将现有镜头提示词交给 `render_recipe_shots`，其余校验、参考图编译、任务入队和进度持久化不变。
-- 前端：`DirectorRecipeStudio` 在输出设置中使用 Ant Design `Switch`，按项目将偏好保存到浏览器 `localStorage`（默认开启，静帧模式禁用），并把值提交到导演操作请求。
-- 兼容性：仅增加可选请求字段和前端本地偏好，无数据库迁移、Recipe 必填字段、工作流协议、ComfyUI 节点或端口变化。
-- 验证：`python -m unittest backend.tests.test_director`、`pnpm --dir frontend build`。
-- 回滚：恢复相关后端、前端和文档文件并重新构建；无需回滚已有项目、任务或媒体。
-
-## 2026-09-03 导演台镜头进度条恢复实时刷新
-
-- 原因：迁库后为减少远程 MySQL 压力，`GET /api/jobs` 轮询被限制为仅在「生成」工作区启用；导演台分镜/定妆进度条依赖同一 `allJobs` 列表，停在导演台时进度冻结。
-- 当前基线：`App.tsx` 在 `generate` 与 `director` 工作区启用任务列表轮询（资产页、导台2 仍关闭）。有排队/运行/中断任务时约 4 秒刷新，空闲约 15 秒。`DirectorRecipeStudio` 在镜头出片或静帧进行中也会 1.5 秒轮询工程，打开工程时后端 `sync_recipe_asset_images` 继续把 `jobs.progress` 写回 Recipe。
-- 受影响文件：`frontend/src/App.tsx`、`frontend/src/director/DirectorRecipeStudio.tsx` 与三份主文档。
-- 兼容性：不改 `GET /api/jobs` 契约、数据库、工作流或 ComfyUI；仅恢复导演台侧轮询。
-- 验证命令：`pnpm --dir frontend exec tsc -b --pretty false`、`pnpm --dir frontend build`；导演台出片时确认进度条与按钮百分比随 `jobs.progress` 递增。
-- 回滚方式：恢复上述前端文件并重新构建。
-
-## 2026-09-03 共享数据库视频任务本地素材保护
-
-- 原因：本地工作站和服务器使用同一 MySQL，但 `data/uploads` 并非共享文件系统；旧 worker 会在任意实例恢复所有排队 H3 任务，使非创建端因绝对参考图不存在而在 ComfyUI 提交前失败。
-- 架构基线：`JobWorker.references_available_locally()` 是视频任务恢复与执行的本地性门禁。绝对参考图只要有一项无法在当前主机读取，该实例就跳过任务且不变更数据库状态；素材所在工作站仍按既有队列接管。`PureWindowsPath` 用于让 Linux 实例识别 Windows 盘符路径。
-- 受影响文件：`backend/app/worker.py`、`backend/tests/test_core.py` 与三份主文档。
-- 兼容性：不新增数据库字段，不改变 API、任务 JSON、工作流 graph、ComfyUI 节点或端口；无参考图 T2V 与相对路径旧任务行为保持不变。
-- 验证命令：`python -m unittest backend.tests.test_core.WorkerTests`、`pnpm --dir frontend build`。
-- 回滚方式：移除恢复/执行前的本地参考图门禁并恢复文档；无需数据库回滚。
-
-## 2026-09-08 分镜连续性窗口与 QA 修复
-
-- 原因：连续性润色沿用五镜头无重叠分块时，镜头 5 与镜头 6 会落在两个请求中，模型看不到跨块的动作、人物位置和道具状态，导致相邻镜头断裂。
-- 当前基线：时长润色仍按原五镜头分块；连续性润色改用五镜头窗口并重叠一个上下文镜头（1–5、5–9、9–13）。每个请求携带全局 `shotNumber`、`contextShotNumbers` 和 `editableShotNumbers`，重叠镜头只读，不会覆盖已确认结果。连续性响应只允许写入 `promptText`、`continuityIn`、`continuityOut`、`transitionNote`、`soundscape` 和 `soundscapeEn`；缺镜头、重复编号、窗口外编号或无效 JSON 会整块丢弃并重试，仍失败则保留原内容并记录风险。
-- QA 与对白：后端新增相邻镜头 `validate_continuity_pairs()`，检查边界字段、场景硬切标记、人物/道具/地点、天气/时间/光线、开场动作和转场说明，并把结构化结果写入可选 `Recipe.continuityQa`。对白字段统一去除 `<d>`、`[Chinese]` 和角色/情绪前缀，再同步 H3 `promptText` 的 `<d>` 标签；原始对白内容不翻译、不改写。高风险只在 Agent 状态中提示，不阻断流水线。
-- 受影响文件：`backend/app/director_agents.py`、`backend/app/director_recipe.py`、`backend/app/llm_minimax_skills.py`、`backend/app/director_jobs.py`、`backend/tests/test_director.py`。
-- 兼容性：不改 API 请求格式、数据库表、ComfyUI graph、节点 ID、模型路径或 7865/8188 端口；`continuityQa` 为可选字段，旧 Recipe 与旧客户端可继续读取。旧 Recipe 不自动重写，重新生成分镜时启用新逻辑。
-- 验证命令：`python -m unittest backend.tests.test_director`、`pnpm --dir frontend test`、`pnpm --dir frontend build`。完整后端发现测试还需按当前实例环境配置 ComfyUI 地址和 LLM provider。
-- 回滚方式：恢复上述后端、测试和三份文档；无需迁移或回滚数据库、媒体和 ComfyUI 资产。
-
-## 2026-09-08 分镜连续性阶段 2：因果动作修复
-
-- 原因：阶段 1 的重叠连续性窗口和确定性 QA 能定位出镜状态与下一镜开场动作的断裂，但不能自动改善已经生成的镜头正文。
-- 当前基线：`storyboard` Agent 在连续性 QA 后，对风险相邻镜头执行一次有界因果修复 pass。请求同时携带原剧本片段、风险原因、前后镜头的可视状态和资产绑定；修复器要求下一镜在 `00:00` 先呈现上一镜的触发/空间状态，再进入本镜动作。修复后重新运行 `validate_continuity_pairs()`，`continuityQa.repair` 保存尝试数、应用数、未完成错误和 `resplitRequired` 边界。
-- 字段所有权：修复 pass 只能写 `promptText`、`continuityIn`、`continuityOut`、`transitionNote`、`soundscape`、`soundscapeEn`。对白、`durationSec`、`shotNumber`、镜头顺序、`characterBindings`、`locationId`、`propIds` 和 `camera` 仍属于锁定字段。响应必须覆盖已请求边界，重复、越界或缺失项整项不应用；`needs_resplit` 仅记录明确风险，不在后台擅自重编号。
-- 兼容性：新增结果字段为可选 Recipe 数据，不改 HTTP 请求格式、数据库表、工作流注册表、ComfyUI graph、节点 ID、模型路径或 7865/8188 端口；旧 Recipe 无 `continuityQa.repair` 时照常读取。
-- 受影响文件：`backend/app/director_agents.py`、`backend/app/director_recipe.py`、`backend/app/llm_minimax_skills.py`、`backend/tests/test_director.py`。
-- 验证命令：`python -m unittest backend.tests.test_director`、`pnpm --dir frontend test`、`pnpm --dir frontend build`；重点回归镜头 5→6 的因果开场、锁定字段不被覆盖和需要重拆的风险记录。
-- 回滚方式：恢复上述后端、测试和文档文件；无需数据库、历史 Recipe、媒体或 ComfyUI 资产回滚。
-
-## 2026-09-08 阶段3：剧本拆解模式
-
-/api/llm/split-script 新增可选 script_mode（默认 literal，兼容旧客户端）；literal 保留原对白和事件顺序，creative 允许扩写并要求标记 AI-added。后端将模式传入 MiniMax H3 提示词，不改变数据库、ComfyUI 或端口。验证：python -m unittest backend.tests.test_director -q。回滚：移除字段并恢复默认提示词。
-
-## 2026-09-08 局部连续性修复闭环
-
-新增 `POST /api/llm/repair-continuity`。后端仅接收当前 Recipe 与相邻镜头号，调用连续性修复模型并原子应用连续性字段，随后重新执行 QA。前端桌面、移动端和时间线检查器统一调用该接口，并只合并连续性字段，保留本地对白、时长、相机、素材和生成状态。验证：`python -m unittest backend.tests.test_director -q`、`pnpm --dir frontend build`。回滚：移除接口调用并保留旧 QA 展示。
-
-## 2026-09-08 H3 分辨率质量档位优先
-
-旧任务或导演草稿可能保留内部 `megapixels=0.4`，但用户可见的 `quality` 已选择 `0.9`。`h3_dimensions()` 现在以质量档位为权威值，只有缺少可识别 `quality` 时才回退到 legacy MP；不改 API、数据库、节点 ID、模型路径或端口。验证：`python -m unittest backend.tests.test_core.WorkflowTests.test_h3_dimensions_prioritize_quality_over_stale_internal_megapixels -q`、`pnpm --dir frontend build`。回滚：恢复相关后端与测试文件。
-
-
-## 2026-09-08 流式媒体请求卡死修复
-
-- 原因：请求日志中间件回放请求体后无限返回空 `http.request`，流式响应监听断连时可能进入无让出的忙循环，阻塞同进程健康检查和其他请求。
-- 当前基线：请求体仅回放一次，后续 `receive()` 委托原始 ASGI transport，保留真实等待与断连；上传期间断连不再派发残缺请求。
-- 受影响文件：`backend/app/request_log.py`、`backend/tests/test_request_log.py` 和三份主文档。
-- 兼容性：无 API、数据库、端口、工作流或媒体格式变更。需重建并更新服务器镜像，仅重启旧镜像不会修复。
-- 验证命令：`python -m unittest backend.tests.test_request_log -v`、`python -m unittest discover -s backend/tests -p "test_*.py"`、`pnpm --dir frontend build`。部署后打开媒体预览并同时执行 `curl --max-time 5 http://127.0.0.1:18189/api/health`。
-- 回滚方式：恢复上述代码并重建旧镜像；无需回滚数据库和数据卷，但旧版会恢复该忙循环风险。
-## 2026-09-08 手动分镜结构化对白
-
-为解决双人对白合并到单个语音标签的问题，RecipeShot 新增可选 dialogueLines（speaker/text），经 director_recipe.py 保存、director_compiler.py 和前端 types.ts/prompt-compiler.ts 编译为逐句独立标签；manual-import.ts 与 RecipeShotInspector.tsx 支持导入和编辑角色台词。角色编号在单镜内按首次出现顺序复用，角色名放在语音标签外。旧 dialogue 字符串保持兼容；旧数据丢失的角色信息需重新导入或编辑，不能自动恢复。
-
-验证：pnpm --dir frontend build；python -m unittest backend.tests.test_structured_dialogue backend.tests.test_director -q。当前系统 Python 缺少 pymysql，导演测试有一项启动失败。回滚：恢复上述前后端文件并重新构建；无需数据库迁移。
-
-
-## 2026-09-08 导演台八步双加速提交修复
-
-导演台预览、终稿及批量生成按所选工作流注册表校正速度：旧工程或默认预览中的 fast 在八步双加速下回退到注册表默认 balanced，避免“生成速度不是有效选项”；支持的速度保持原值。涉及 backend/app/director_compiler.py、backend/app/director_jobs.py 与 backend/tests/test_director_workflow_speed.py。不改变 API、数据库或 ComfyUI graph 协议，旧工程无需迁移。
-
-验证命令：python -m pytest backend/tests -q；pnpm --dir frontend build。回滚：撤销上述文件中本节对应的速度校正和测试改动，保留其他已有修改。
-
-## 2026-09-08 导演台导入与润色预览纠正
-
-修复 Markdown 时间码导入为默认 5 秒、声音遗漏和结构化对白重复；前后端编译保留画面描述。检查器区分当前编译预览与最近一次实际提交快照，明确词数按空白统计。开启润色而 LLM 不可用时返回错误，禁止静默跳过。受影响文件：manual-import.ts、prompt-compiler.ts、types.ts、RecipeShotInspector.tsx、director_compiler.py、director_operations.py、main.py。兼容性：不改数据库与工作流节点；旧工程不自动改写。验证：pnpm --dir frontend build；python -m unittest backend.tests.test_structured_dialogue backend.tests.test_director -q。回滚：仅撤销本次相关变更并重建前端，保留其他未提交改动；无需数据迁移。
-## 2026-09-08 导演台五阶段流程重构
-
-- 原因：阶段导航、创作视图和执行动作耦合，空态与失败态无法给出可执行下一步。
-- 实现：新增 `recipe-flow.ts` 派生阶段摘要、缺项和镜头运行/采用状态；`DirectorStageNav` 使用五阶段分组；保存队列和操作轮询提取为 `useDirectorProjectSession`、`useDirectorOperation`；工作流 payload 增加兼容的 `director_controls` 声明；导出增加排除镜头定位；手机参数进入 Drawer。
-- 兼容性：保留现有 stage、旧别名、`view=plan|timeline`、Recipe/Take/节点协议和工程 ID；仅改变导航不触发生成/导出的用户行为。
-- 验证：`pnpm --dir frontend build`（40 tests）；`python output/playwright/run-backend-check.py`（SQLite 隔离，379 passed / 6 个既有测试失败）；`node output/playwright/director-flow-check.cjs`（桌面/手机、浅色/暗色、导航和保存失败路径）。
-- 回滚：恢复本次前端组件、纯函数、注册表 `director_controls` 和三份文档；无需数据库迁移。
-
-## 2026-09-11 导演台剧本生成流式展示（SSE）
-
-- 原因：剧本阶段（片名/一句话梗概/完整故事）一直是可编辑输入框，用户误以为是输入区，实际是 script agent 生成后一次性回填；生成过程只有 1.2 秒轮询状态文案，看不到内容逐步产出。
-- 当前基线：`backend/app/director_stream.py` 提供 `ScriptFieldStreamTracker`（把 script agent `on_chunk` 的累积原文容错解析为 title/summary/fullStory 字段级增量，处理 `<think>` 块、``` 围栏、跨块转义与模型改写重置）和 `DirectorOperationEventBus`（按操作缓冲带递增 seq 的事件，`call_soon_threadsafe` 支持工作线程发射，订阅可重放 `since` 之后的历史并实时推送，终态后关闭并清理，最多缓冲 128 个操作）。`DirectorOperationService` 在生命周期发 `status`/`agent`/终态事件；`run_director_recipe`/`run_recipe_pipeline`/`run_agent` 新增 `on_stream` 回调，script agent 分支接入 tracker。新端点 `GET /api/director/operations/{operation_id}/events`（SSE，15 秒心跳；事件 `status`/`agent`/`script_delta`/`done`/`cancelled`/`error`，`id:` 为事件序号，查询参数 `since` 控制重放起点）与既有轮询接口同权限；断流由前端携带 `since` 重连，既有 1.2 秒轮询保留为兜底。
-- 前端：`director-operation-stream.ts` 手写 SSE 解析（fetch + ReadableStream、AbortController、最多 4 次断线重连）；`DirectorScriptStreamPanel` 生成中视图（脉动状态栏 + 9 Agent 任务行 + 打字机文档 + 骨架屏 + 耗时 + 取消，正文自动跟随滚动、上滚暂停）；`DirectorScriptDocument` 成稿只读文档（「编辑剧本」显式切回表单、「进入分镜设计」CTA）；`DirectorRecipeStudio` 剧本阶段四态 empty/streaming/document/edit，完整方案生成成功后停留在剧本页，不再自动跳转分镜。
-- 受影响文件：`backend/app/{director_stream,director_operations,director_agents,llm_provider,main}.py`、`backend/tests/test_director_stream.py`、`frontend/src/director/{director-operation-stream.ts,DirectorRecipeStudio.tsx,action-copy.ts,guided-flow.css}`、`frontend/src/director/components/{DirectorScriptStreamPanel,DirectorScriptDocument}.tsx` 和三份主文档。
-- 兼容性：不改既有 operation 创建/轮询/取消 API、Agent 提示词与 JSON 契约、数据库 schema、ComfyUI 节点或端口。SSE 为纯增量通道，事件仅在内存短期缓冲，服务重启或缓冲被逐出后前端自动回退轮询；旧客户端不受影响。
-- 验证命令：`python -m pytest backend/tests/test_director_stream.py backend/tests/test_director.py backend/tests/test_director_concurrency.py backend/tests/test_director_controls.py -q`；`pnpm --dir frontend build`。浏览器验证空态/流式/成稿/编辑/取消/失败/刷新恢复七个场景与双主题、移动端布局。
-- 回滚方式：还原本次提交即可回到输入框 + 纯轮询的现状，无数据库迁移。
-
-## 2026-09-11 导演台生成过程全面流式化与创意澄清
-
-- 原因：中间区域只流式展示剧本，script 之后的 Agent 运行时画面静止；研究与脚本两步缺少计划模式式的方向引导，用户无法影响剧情走向。
-- 当前基线：`director_stream.py` 的 `ScriptFieldStreamTracker` 泛化为 `AgentStreamTracker`（声明式 spec：`scalar_fields` + `AgentArraySpec(key, display_fields, extractor)`）。新事件：`agent_delta`（agent/field/index/delta/reset，index=null 为标量字段，否则为数组条目的展示字段流式）与 `agent_item`（数组条目闭合解析后整体发出，finish 时以权威解析值覆盖重发，上限 200 条）。多调用 Agent（storyboard 每场景片段、重拆重试）在每次 LLM 调用前 `begin_call()`，条目序号跨调用连续。spec 注册表覆盖 research/script/characters（含 props）/locations/storyboard（scenes+嵌套 shots）/voice/music/clarify；art_style（仅 id）与 media（无 LLM）不接流式。`run_agent`/`run_recipe_pipeline` 新增 `clarifications` 参数，script 分支用 `_clarified_goal_text()` 把问答以「创作方向确认」附加到 user content（goal 本身不改动，避免污染标题回退等逻辑）。
-- 创意澄清：新 operation kind `plan_clarify`（`models.py` 的 `DirectorOperationCreateRequest.kind` 增量、新增 `clarifications: list[DirectorClarificationItem]`）。`llm_minimax_skills.build_clarify_questions_prompt()` 要求 2-4 个剧情走向问题（每题 3-4 个选项含 recommended、allowCustom）；`LlmProviderService.run_director_clarify()` 流式生成问题并经 `parse_json_object` 归一化；`DirectorOperationService._run_clarify` 通过事件总线推送问题文本流，questions 存入 operation result 并由 done 事件携带；`_run_plan` 把 clarifications 透传 `run_director_recipe`。创建接口对 plan_clarify 校验 LLM 可用性与 goal 必填。
-- 前端：`DirectorScriptStreamPanel` 重构为聊天记录式生成视图——每个 Agent 一个段落块（运行中展开、完成折叠为一行摘要、点击回看），块内按 Agent 渲染：剧本手稿、画风揭晓卡、角色/道具/场景卡片（agent_item 逐张出现 + 活动卡片描述打字机）、镜头行（跨场景全局镜号）、声线分配行、配乐方案文本；顶部 Task Rows 与创作方向 chips 保留。澄清流程：点「生成创作方案」创建 plan_clarify → 问题文本流式 → Approval Card 逐题作答（选项 chip 单选 / 自定义输入 / 跳过这题 / 跳过全部）→ 答完自动等待前一操作落定后创建 plan_pipeline（携带 clarifications）。未答问题持久化在 `director-clarify:{projectId}`，刷新恢复后重新展示。
-- 受影响文件：`backend/app/{director_stream,director_agents,llm_minimax_skills,models,llm_provider,director_operations,main}.py`、`backend/tests/test_director_stream.py`、`frontend/src/director/{director-operation-stream.ts,DirectorRecipeStudio.tsx,director-api.ts,action-copy.ts,guided-flow.css}`、`frontend/src/director/components/DirectorScriptStreamPanel.tsx` 和三份主文档。
-- 兼容性：`script_delta` 事件被 `agent_delta`（agent=script）取代，SSE 事件协议随本次前后端同版本变更；既有 operation 创建/轮询/取消 API、数据库 schema、Agent JSON 契约与 ComfyUI 协议不变（kind 与 clarifications 为增量字段）。旧客户端轮询路径不受影响。
-- 验证命令：`python -m pytest backend/tests/test_director_stream.py backend/tests/test_director.py backend/tests/test_director_concurrency.py backend/tests/test_director_controls.py -q`；`pnpm --dir frontend build`。人工回归：提问→回答/跳过→生成、聊天记录滚动与折叠、取消/失败、刷新恢复、双主题与移动端。
-- 回滚方式：还原本次提交即回到「仅剧本流式」现状；无数据库迁移。
-
-## 2026-09-11 导演台 Prompt Bar 对话式创作室布局
-
-- 原因：创意简报输入位于左上角侧栏，与内容展示区（中部）割裂；生成/取消按钮在顶栏、阶段操作行、底栏三处重复，界面组织仍是「表单 + 内容」而非对话式创作。
-- 当前基线：新组件 `frontend/src/director/components/DirectorPromptBar.tsx`——对话式输入条（TextArea 自适应 + 圆形发送按钮），Enter 发送、Shift+Enter 换行、输入法组合键保护；三态 idle（可编辑+发送）/ streaming（锁定为状态条：脉动指示 + 状态文案 + 取消）/ clarify（禁用 + 「回答上方的问题以继续」）。剧本阶段改为对话式创作室 `.director-script-room`：内容区从上到下为用户创意气泡（`brief` prop，取本次操作 request.goal 快照）→ 澄清问题卡 → 生成记录块 → 成稿文档，底部 sticky Prompt Bar（`.director-recipe-main` 为滚动列，`min-height:100%` 保证空态时输入条也贴底）。空态改为 hero 欢迎区 + 3 个示例创意 chips（点击填入输入框）。
-- 入口收敛：剧本阶段移除顶栏「生成创作方案」（Prompt Bar 承担生成/取消，`scriptRoomActive` 控制）、移除 rail 内简报卡与移动端简报卡、隐藏移动端底栏（Prompt Bar fixed 于安全区上方，z-index 85）；画风阶段保留顶栏生成按钮；其他阶段 mobilePrimary/底栏逻辑不变。批量短视频页主题输入从「主题与参数」卡迁移到底部常驻 Prompt Bar（卡片改名「生成参数」，shell 改纵向 flex + `.director-batch-scroll` 滚动），顶栏「裂变并生成」与移动底栏移除。
-- 受影响文件：`frontend/src/director/{DirectorRecipeStudio.tsx,DirectorBatchStudio.tsx,action-copy.ts,guided-flow.css}`、`frontend/src/director/components/{DirectorPromptBar.tsx,DirectorScriptStreamPanel.tsx}` 和三份主文档。
-- 兼容性：纯前端布局调整；`goal`/`payload.theme` 的 state 绑定与自动保存逻辑不变，不改 API、后端协议、数据库或 ComfyUI。`SCRIPT_EMPTY_HINT` 等文案同步更新，删除 `.director-script-empty` 样式（index.css 中 `.director-brief-card` 系列成为死样式，留待下次清理）。
-- 验证命令：`pnpm --dir frontend build`；`python -m pytest backend/tests/test_director_stream.py backend/tests/test_director.py -q`（确认无后端回归）。人工回归：空态 hero→示例填入→发送→澄清→生成记录→成稿→改简报重新生成；生成中取消；画风阶段顶栏生成；批量页新输入流；桌面+移动端、双主题。
-- 回滚方式：还原本次提交即恢复侧栏简报卡 + 顶栏按钮布局。
-
-## 2026-09-11 导演台 Agent 对话界面重构（双模式）
-
-- 原因：对话创作界面上残留旧工作台元素（剧本/画风 Tabs、阶段头「继续」按钮、顶栏任务活动/取消按钮、Task Rows 为水平单行不符合 beautifului 形态），且分镜文字没有逐字流式打印——根因是活跃镜头（JSON 未闭合）只有 agent_delta 事件而无渲染载体，镜头行要等 agent_item 整行出现。
-- 当前基线：双模式布局——`script` 阶段为全屏 Agent 对话创作室（`.director-recipe-layout.is-chat` 单列：隐藏左侧导航、剧本/画风 Tabs 与 DirectorTaskHeader；顶栏收敛为返回/工程名/主题/串播/更多，「任务活动」移入更多菜单，取消生成由 Prompt Bar 状态条承担）；其他阶段（分镜/素材/镜头/声音/成片）保留现有编辑工作台与左侧导航，侧栏「剧本」即回对话。对话流新结构：用户气泡 → 垂直任务面板（新组件 `DirectorTaskRows`：每行状态图标+任务名+实时消息，头部总进度条+百分比+耗时，运行中常驻、终态折叠为一行可展开）→ 澄清卡 → 产出块卡片化（圆角卡+Agent 图标，运行中主色描边）→ 分镜块活跃镜头逐字打印（`activeIndex` 跟踪各 field 最新 delta 序号，活跃行以打字机 shown 值渲染+光标，title 未到时骨架行；活跃场景标题同理）→ 画风卡（`更换画风` 打开 Modal 内嵌现有 ArtStyleCatalogPicker，选完提示可重新生成）→ 完成卡（新组件 `DirectorCompletionCard`：成功/部分失败状态 + 下一步 chips「进入分镜设计」「重新生成」，由完成 effect 写入 `lastPlanCompletion` state 渲染在成稿视图上方）。
-- 受影响文件：`frontend/src/director/DirectorRecipeStudio.tsx`、`frontend/src/director/components/{DirectorTaskRows,DirectorCompletionCard,DirectorScriptStreamPanel}.tsx`、`frontend/src/director/{action-copy.ts,guided-flow.css}` 和三份主文档。
-- 兼容性：纯前端；不改 API、阶段 URL 协议（`?stage=`）、工作台阶段行为或后端（分镜 delta 事件已存在，本次为渲染修复）。删除水平任务 chips（`.director-agent-tasks`）与 `.director-style-reveal` 样式。
-- 验证命令：`pnpm --dir frontend build`；`python -m pytest backend/tests/test_director_stream.py backend/tests/test_director.py -q`（后端未改动，确认无回归）。人工回归：对话全流程（气泡→任务面板→澄清→分镜逐字→画风弹层→完成卡→进入分镜设计→侧栏点剧本回对话）、生成中取消/失败、刷新恢复、桌面+移动端双主题。
-- 回滚方式：还原本次提交即恢复 Tabs+侧栏+水平任务行布局。
-
-## 2026-09-12 导演台对话界面 beautifului 官方皮肤校准
-
-- 原因：此前皮肤按官网 CSS 推测实现，视觉与 beautifului.dev 有差距；用户找到官方源码仓库 `TurboKach/ai-native-react-components`（beautifului.dev 同源，MIT），提供 19 个组件的精确实现与完整双主题 token。
-- 使用方式：不安装（shadcn CLI 需 Tailwind v4 + shadcn 项目）、不整文件复制（组件为自驱动 demo 动画的视觉参考，且工作台规范要求 antd 统一）——将其源码与 `app/globals.css` token 块作为像素级样式规范，校准导演台对话创作室的皮肤。
-- 当前基线：`.director-recipe-layout.is-chat` 作用域内的 `--director-*` token 层替换为官方精确值（accent #0285ff/暗 #3d9aff、green/red/orange 及 tint 系、三层 `shadow-card`/`shadow-btn`/`shadow-raised` 阴影）。`DirectorTaskRows` 重写为官方 Capsules 语法：SVG 圆环序号徽章（灰底环+旋转弧+中心序号）、实心绿圆勾/红圆叉状态徽章（pop-in 弹出）、行右侧 tint 状态胶囊（已完成绿/失败红）、每行独立白胶囊卡（44px 高、22px 圆角、运行中收窄 14px、hairline 阴影、hover inset、fade-up stagger 进场）。产出块/澄清卡/完成卡/示例创意卡统一 `shadow-card`+14px 圆角+fade-up 曲线；用户气泡改 accent 蓝底白字；Prompt Bar 用 `shadow-raised`、聚焦 accent 描边、发送键按压缩放 `scale(.94)`、提示行虚线上边；关键帧补齐官方 `fade-up/pop-in/stream-in/fade-in`（cubic-bezier(0.23,1,0.32,1)）。
-- 受影响文件：`frontend/src/director/guided-flow.css`、`frontend/src/director/components/{DirectorTaskRows,DirectorScriptStreamPanel}.tsx`。
-- 兼容性：皮肤仅作用于对话创作室（`is-chat` 作用域），工作台模式与全局 `--studio-*` 主题不变；MIT 许可仅参考样式值，不引入任何新依赖或复制组件源码。
-- 验证命令：`pnpm --dir frontend build`。人工回归：对话创作室浅色/暗色双主题视觉、任务面板胶囊行、按压动效、移动端。
-- 回滚方式：还原本次提交即恢复 `--studio-*` 皮肤。
-
-## 2026-09-12 生成完成后对话记录常驻（历史回放）
-
-- 原因：对话记录（任务面板、产出块）只存在于流式内存中，生成完成或刷新后剧本阶段退化为纯成稿文档视图，用户看不到 Task Rows 与生成过程——浏览器实测发现。
-- 当前基线：`DirectorScriptStreamPanel` 新增 `historyMode`/`recipe` props。活动操作结束后以 `historyMode` 渲染：从已保存的 recipe payload 一次性重建全部产出块（剧本三字段、globalMusic/globalSoundscape 文本、角色/道具/场景卡、分镜镜头行、声线行）与任务面板（recipe.agentStatus），默认全部展开、可手动折叠；任务面板头部在历史模式隐藏耗时。空 recipe（工程查询未返回）不消费 seed 机会，等真实数据到达。完成状态 `lastPlanCompletion` 持久化到 `director-plan-completion:{projectId}`，刷新后完成卡恢复。成稿文档在历史回放下方常驻（运行中不显示）。历史头部显示「AI 导演创作记录」+ 完成图标，隐藏取消按钮与脉动点。分镜场景标题相邻去重、镜头描述两行截断（英文编译提示词属噪音）、道具芯片修复被 grid 拉伸的问题。
-- 受影响文件：`frontend/src/director/components/{DirectorScriptStreamPanel,DirectorTaskRows}.tsx`、`frontend/src/director/{DirectorRecipeStudio.tsx,action-copy.ts,guided-flow.css}`。
-- 兼容性：纯前端；不改 API 与数据。
-- 验证：浏览器实测（登录工作台 → 血与恩情工程剧本阶段）：任务面板 9 行官方胶囊形态、角色/场景/道具卡、9 镜头行、画风卡、846 字手稿、完成卡、亮/暗双主题截图确认。
-- 回滚方式：还原本次提交即恢复「完成后仅文档视图」。
-
-## 2026-09-12 对话创作室布局重构（官方 chat 固定高度卡内滚动）
-
-- 原因：剧本对话阶段使用页面级滚动 + sticky 输入条，输入框被页面滚动截断，需滚到底部才能看全；不符合官方 chat 的「整卡固定高度、消息区内部滚动、输入区常驻」布局。
-- 当前基线：`is-chat` 作用域内 `.director-recipe-main` 改为纵向 flex 容器（`overflow: hidden`），`.director-script-room` 弹性填充，对话卡（`.director-script-stream`）`flex: 1; min-height: 0` 固定视口高度，**唯一滚动区为消息列表**（`.director-stream-body { flex: 1; min-height: 0; overflow-y: auto }`），Prompt Bar 静态常驻卡底（不再 sticky）。完成卡与成稿文档经新 `transcriptFooter` prop 渲染在消息流末尾。任务面板 `max-height: min(46%, 360px)` 内部滚动，历史回放默认折叠为一行摘要（运行中保持展开），避免挤压消息区。空态判定改为仅看 `script.fullStory`（工程创建时 title/summary 会写入工程名，不能作为「已有剧本」依据）。文案/图标/指示条配色统一改用 `--director-*` token。
-- 受影响文件：`frontend/src/director/{DirectorRecipeStudio.tsx,guided-flow.css}`、`frontend/src/director/components/{DirectorScriptStreamPanel,DirectorPromptBar}.tsx`。
-- 兼容性：纯前端布局与样式；移动端断点保持原行为（页面自然滚动 + fixed 输入条）。
-- 验证：浏览器实测三个场景——已完成工程（无页面滚动、任务面板折叠/展开、消息区滚动到手稿与成稿文档）、生成中工程、空白工程（hero + 示例创意 + 输入框完整可见）；亮/暗双主题截图确认。
-- 回滚方式：还原本次提交即恢复页面级滚动 + sticky 输入条布局。
-
-## 2026-09-12 剧本 Beat 数量由澄清问答确认（beat_count）
-
-- 原因：剧本 Agent 固定 800-1500 字导致短句创意也生成数十个 Beat，无法做短剧级控制。
-- 当前基线：`plan_clarify` 返回「2-3 道剧情走向题 + 固定 `beat_count` 镜头数量题」（档位 8/16/30/50 硬编码于 `llm_minimax_skills.py`，`normalize_clarify_questions` 兜底）；`POST /api/director/recipes/{id}/operations` 的 `clarifications[]` 新增可选 `id` 字段。`plan_pipeline` 剧本 Agent 用 `_clarified_beat_target` 解析用户确认数量并经 `build_script_agent_prompt(target_beats=N)` 约束 Beat 总数（±2，钳制 3-120）；未确认时保持旧行为。
-- 受影响文件：`backend/app/llm_minimax_skills.py`、`backend/app/llm_provider.py`、`backend/app/director_agents.py`、`backend/app/models.py`、`backend/tests/test_director_clarify.py`、`frontend/src/director/{director-api.ts,DirectorRecipeStudio.tsx,components/DirectorScriptStreamPanel.tsx}`。
-- 兼容性：`id` 可选，旧请求/旧澄清记录不受影响。
-- 验证命令：`python -m unittest backend.tests.test_director_clarify backend.tests.test_director -q`；`npm --prefix frontend run build`。
-- 回滚方式：还原本次提交即恢复固定字数生成与纯方向澄清题。
-
-## 2026-09-12 复刻台（shot_replication）：参考片拉片与 Wan VACE 深度控制转绘
-
-- 原因：产品化"上传参考片 → 分镜反推提示词 + 深度视频 → 本地 VACE 复刻镜头"管线（对标 AniShort 一键转绘叙事，差异化在本地免费可换引擎）。预研确认整合包已具备全部底层资产：`vace-native-checkpoint/` 的 Wan2.1 VACE 1.3B diffusers 单文件 checkpoint（经硬链接归位 `models/diffusion_models/wan2.1_vace_1.3B.safetensors`，ComfyUI `model_detection` 识别 `vace_blocks` 键）、`models_t5_umt5-xxl-enc-bf16.pth`（原版命名 ComfyUI 0.30 不识别，改下载重打包版 `umt5_xxl_fp8_e4m3fn_scaled.safetensors` 6.74GB）、`wan_2.1_vae.safetensors`、核心 Depth Anything 3 节点 + `models/geometry_estimation/depth_anything_3_mono_large.safetensors`（1.34GB）、`toonflow_vace_multi_reference` 自定义节点（原生 `control_video` 输入）、VHS。实测：mp4 可经 `/upload/image` 落入 `input/`；DA3 视频深度 33 帧 10s 完成；VACE 复刻图（4 步 smoke）176s 出片。
-- 当前基线：导演台新增第三种 payload kind `shot_replication`（复刻台）。管线：上传参考片（`POST /api/director/replications/{id}/source-video`，mp4/mov/webm ≤2GB，`data/uploads/{user}/{project}/source/`）→ 操作 `analyze_reference_video`（ffmpeg 场景检测智能分镜/固定分段双模式 → 全片一次 DA3 深度提取（`ComfyService.run_depth_extraction`，输出节点 5）→ 逐镜 ffmpeg 切段+双关键帧 → 逐镜视觉 LLM 反推 H3 英文提示词+主体清单（JSON 契约，`analyze_video_shot`；无视觉模型降级为手动填写）→ 逐镜深度切段）→ 人工微调提示词 → 操作 `replicate_shots`（每镜 `wan21-vace-depth-v2v` 排队任务：references[0]=深度视频段、可选首帧参考图，`WanVaceMultiReference` 多参考/`WanVaceToVideo` 无参考回退，输出节点 30）→ 前端原片/复刻并排对比、单镜重试。任务走既有 jobs 串行队列与 `MediaOutput` 交付。`workflow_registry` 新增隐藏工作流 `wan21-vace-depth-v2v`（`hidden_from_catalog=True` 不出现在 `/api/modes`，`WorkflowDefinition` 新增该能力位；options：primary=vace_strength/keep_first_frame，advanced=steps/seed，其余 internal；`normalize_options` 对带 schema 的非 H3 工作流改为按 schema 归一化；seed 沿用平台"归一化即随机"约定，分发层读原始提交值 0=随机并回写生效快照）。复刻台操作经 `POST /api/director/replications/{id}/operations`（复用 SSE 事件流与轮询），OpenAPI tags 新增"复刻台"。
-- 受影响文件：新增 `backend/app/{video_analysis.py,video_depth_workflow.py,wan_vace_depth_workflow.py,director_replication.py}`、`frontend/src/director/{DirectorReplicationStudio.tsx,replication-model.ts}`；修改 `backend/app/{models.py,workflow_registry.py,comfy_service.py,director_recipe.py,director_operations.py,main.py,llm_client.py,llm_provider.py,llm_minimax_skills.py}`、`frontend/src/{paths.ts,director/{director-api.ts,DirectorStudioModule.tsx,DirectorHome.tsx,guided-flow.css}}`、`backend/tests/test_core.py`。模型归位脚本 `.zcode/link-vace-models.ps1`（等价 python os.link）。另修复存量阻断项：`xiaji_episode_api.py` 缺 `Response` 导入（OpenAPI 生成崩溃）、compose/export 路由参数缺中文说明。
-- 兼容性：payload kind 判定向后兼容（timeline/recipe/batch 不变）；`flatten_recipe_shots` 对顶层 `shots` 的既有兜底使进度统计自动兼容；旧 payload 无需迁移。深度模型文件位于整合包 ComfyUI 目录（符合模型路径规则），未新建第二 ComfyUI 实例，未迁移 VACE 自定义节点。
-- 验证命令：`python -m pytest backend/tests -q`（440 通过，新增 `test_wan_vace_depth_workflow_parameter_layers_and_builder_mapping`、`test_shot_replication_payload_normalization`）；`npm --prefix frontend run build`（40 测试+构建通过）。ComfyUI 实跑验证：DA3 深度提取与 VACE 复刻图均出片。人工检查：复刻台桌面/移动端双主题（--studio-* 令牌）。
-- 回滚方式：还原本次提交即移除复刻台；已归位模型硬链接/下载文件可保留（不影响既有工作流）。回滚 `normalize_options` 需连同 `workflow_registry.py` 一并还原。
-
-## 2026-09-12 任务队列原子认领与后端并发/健壮性修复批次
-
-- 原因：后端代码审查发现，多宿主共享 MySQL（代码注释明确支持的生产拓扑）下任务认领无原子性——GRS 图片任务可能被多机重复提交重复扣费、同机重复入队双提交、T2V 被另一宿主误标丢失重提；另有运行存储取消竞态、最后一个超管保护为 check-then-act、导演台文件端点按当前登录用户而非工程属主定位文件、批量裂变可静默覆盖任意工程 payload，以及一批解析/计时/资源泄漏健壮性问题。
-- 当前基线：`storage.py` 新增 `claim_generation`（条件更新原子认领：仅 QUEUED 且未取消可认领，成功后刷新轮次与任务状态）；`worker.py` 视频 QUEUED→RUNNING 与 GRS 图片提交统一走认领，新增 `queued_generation_ids` 去重集合，参考图不在本机的宿主对 GRS 项留队不认领；`xiaji_episode_run_store.update()` 改为只写显式传入字段（用户取消标志不再被管线进度回写复活）；`auth.py` 新增 `LastSuperAdminError`，`update_user` 以同事务锁（SQLite BEGIN IMMEDIATE / MySQL 锁定读）校验「最后一个活跃超管」；导演台首尾帧上传/读取、TTS、试听、BGM、FCPXML/EDL 导出端点统一使用工程属主 `owner_user_id` 定位文件；`create_director_batch` 携带 project_id 时先校验目标工程为 batch 类型（否则 422，且在 LLM 裂变调用之前）；`request_parameters` 与任务创建对未声明 `negative_prompt`/`image_size` 的工作流容错（不再 KeyError、写路径按 `accepts_*` 忽略）；`replace_dialogue_in_prompt` 改用 lambda 替换（对白含 `\d`/`\1` 等反斜杠序列不再抛 `re.error`），`_speaker_matches_shot` 以角色名词干（前两字）泛化匹配取代「同门/灵石」硬编码加分；`format_srt_time`/ASS 时间按总毫秒/总厘秒取整进位（不再出现 `00:00:60,000`）；`generate_recipe_stills` 增加在途任务守卫（静帧排队/运行中不再重复建任务，force 仍可强制重生成，且对已删除任务 ID 容错）；create_job/create_job_round 参考图保存失败统一清理已落盘目录；`comfy_service.wait` 对 200+非 JSON 响应按瞬时故障处理、`record.status` 空值安全、缺失检查由全量 `/history` 轮询改为轻量 `live_queue_ids`；GRS 轮询超时文案改用 `grs_timeout_seconds` 动态生成；七牛 `object_url` 对 object key 百分号编码；登录限流在 key 失效后回收条目；`verify_credentials` 从 `authenticate` 拆出（修改密码不再污染 `last_login_at`）。同批次补充：`retry_failed_items` 对不存在的轮次 ID 抛 KeyError 并由端点映射 404（此前静默重试最后一轮）；`create_round` 捕获 `UNIQUE(job_id, sequence)` 冲突并抛 ValueError、端点映射 409 并清理已上传参考图（此前 500）；create_job/create_job_round/retry-failed-items 的存储读写包 `asyncio.to_thread`（远程 MySQL 抖动不再阻塞事件循环）；`xiaji_auto_pipeline` 镜头重取使用显式缺失检查（镜头被删除时给出明确错误而非 StopIteration）；worker 的 fire-and-forget 任务（GRS 余额刷新）改经 `_spawn_background_task` 持强引用并在 `stop()` 统一取消（不再可能被 GC 中途丢弃）。
-- 受影响文件：`backend/app/{main,storage,worker,auth,comfy_service,dialogue_timing,xiaji_auto_pipeline,xiaji_compose,director_jobs,director_export,xiaji_episode_api,xiaji_episode_run_store,qiniu_storage,llm_provider,api_documentation}.py`、`backend/tests/{test_core,test_director,test_dialogue_timing,test_dev_reloader,test_xiaji,test_ai_studio}.py`。
-- 兼容性：API 请求/响应结构与工作流协议不变，无数据库迁移；行为变化：`POST /api/director/batches` 对非 batch 工程返回 422（此前静默覆盖 payload）、对不接受 `negative_prompt`/`image_size` 的工作流这两个表单字段被忽略（此前入库脏数据并可能令任务列表 500）、管理员访问员工工程时导演台文件端点改按工程属主目录读写（此前必然 404 或写错目录）；其余为并发安全与健壮性加固。
-- 验证命令：`python -m pytest backend/tests -q`（407 passed；另有 2 个依赖本机工作流 JSON 目录的既有环境性失败，与本批次无关）；`pnpm --dir frontend build`。
-- 回滚方式：还原本次提交即恢复原无条件认领/读改写回写/端点级超管检查等逻辑。
-
-## 2026-09-12 导演台生成过程直播工作区视图（单行环节记录 + 当前环节直播 + 始终跟随滚动）
-
-- 原因：剧本阶段「每环节一张折叠卡片」的展示不可用——运行中已完成环节缩成一行摘要、历史回放全量堆叠且漏种子 `researchNotes`（研究块展开为空）、自动跟随滚动依赖不完整且无回底入口，用户无法直观看出当前 agent 正在生成什么。
-- 当前基线：`DirectorScriptStreamPanel` 管线视图改为直播工作区时间线：已完成/失败环节渲染为单行完成条目（官方 tool-chips 行语法），整行点击打开 antd Drawer（`rootClassName=director-agent-drawer`，抽屉根节点成对配置官方浅色/暗色 `--director-*` token，因 Drawer 挂载在 body 下拿不到 `.is-chat` 作用域 token），抽屉内容复用 `renderBlockBody`；失败条目内联重试（`onRetryAgent`）。当前运行环节渲染为唯一的全宽直播卡片（`director-block is-live`，官方 thinking「工作中」头部语法，无折叠交互）；`manualExpanded`/`blockPreview` 折叠逻辑移除。滚动跟随改为 ResizeObserver 监听 `.director-stream-body` 与内容容器（`.director-stream-feed`）高度变化贴底，上滚超 48px 解除跟随并显示「回到底部」胶囊（即时 `scrollTop=scrollHeight`，不用平滑滚动——目标值会随流式内容过期），`runningAgentId` 变化强制恢复跟随，终态出现后 `scrollIntoView` 定位到完成卡页脚。历史回放种子补 `research|notes|`（`RecipeProject` 新增可选 `researchNotes` 字段，后端 payload 原样透传）。`DirectorTaskRows` 新增 `onOpen`（完成/失败行点击打开同一抽屉，重试按钮 `stopPropagation`）。
-- 受影响文件：`frontend/src/director/components/{DirectorScriptStreamPanel,DirectorTaskRows}.tsx`、`frontend/src/director/{recipe-model.ts,action-copy.ts,guided-flow.css}`。
-- 兼容性：纯前端展示层；SSE 事件、REST API、存储结构不变；旧工程历史回放自动获得新视图。
-- 验证命令：`pnpm --dir frontend build`（vitest + tsc + vite）、`python -m unittest discover -s backend/tests -t . -p "test_director*.py"`。人工回归：浅/暗双主题历史回放与抽屉、390px 移动端、真实运行中单行记录累积/直播卡贴底/上滚解除跟随/回底后持续跟随、失败态红行与内联重试。
-- 回滚方式：还原本次前端提交即恢复折叠卡片视图。
-
-## 2026-09-12 导演台生成过程两栏化（左侧任务栏 + 右侧全宽直播）
-
-- 原因：自查发现运行中「生成任务」面板（max-height 360px）与直播时间线上下堆叠：同一份 agentStatus 呈现两遍、直播区被压缩、无流式内容的环节（画风/媒体类）只剩标题卡 + 大片空白、阅读顺序为任务→方向→创意→过程。
-- 当前基线：`DirectorScriptStreamPanel` pipeline 分支在桌面端（`!isMobile`）渲染 `.director-script-layout`（flex 两栏）：左 `.director-task-rail`（248px，`DirectorTaskRows variant="rail"`——常开、纵向头部「生成任务 n/m + 进度条 + 百分比/已进行」、行内不渲染 message，点击完成/失败行走 `onOpen` 抽屉），右为原 `.director-script-stream` 直播卡（flex:1）。创作方向 chips 从流卡外移入 `.director-stream-feed`（创意气泡之后）。空 body 运行环节渲染 `.director-live-skeleton`（shimmer 骨架行）。澄清/空态分支维持单栏流卡。移动端断点隐藏侧栏并回落为折叠任务面板置顶。
-- 受影响文件：`frontend/src/director/components/{DirectorTaskRows,DirectorScriptStreamPanel}.tsx`、`frontend/src/director/guided-flow.css`。
-- 兼容性：纯前端布局；数据流、SSE、API、存储不变。
-- 验证：`pnpm --dir frontend build`；浏览器实测双主题两栏、侧栏进度条、侧栏行抽屉、移动端回落形态。
-- 回滚方式：还原本次提交即恢复单栏 + 顶部任务面板。
-
-## 2026-09-12 分镜直播镜头级行列表
-
-- 原因：分镜直播把全部镜头平铺且描述 clamp 两行，无法观察单镜头实时生成；流式过程中跟随滚动易丢。
-- 当前基线：`renderBlockBody("storyboard")` 在直播态（`runningAgent?.id === "storyboard"` 且非 historyMode）渲染 `.director-shot-stream-row` 行列表——完成镜头一行（镜号 + 标题 + CheckCircle2，title 悬停显示描述），当前镜头展开完整流式 title/description/dialogue（光标跟随最后一个非空字段），场景标题行置顶；`agent_item` 闭合即收起、新镜头 delta 开始即展开。`activeIndex["storyboard|shots"]` 变化时强制恢复跟随（`followTailRef=true` + 跳底）。历史回放与 Drawer 保持原平铺渲染。
-- 受影响文件：`frontend/src/director/components/DirectorScriptStreamPanel.tsx`、`frontend/src/director/guided-flow.css`。
-- 兼容性：纯前端展示层。
-- 验证：`pnpm --dir frontend build`；雨夜抉择历史回放回归（侧栏/条目/失败行重试）通过。
-- 回滚方式：还原本次提交。
-
-## 2026-09-12 分镜直播 activeIndex 键不匹配修复
-
-- 原因：`agent_delta.field` 为显示字段名（title/description/dialogue）、`index` 为数组内全局序号，前端 `activeIndex` 键为 `storyboard|<field>`；分镜渲染读取不存在的 `activeIndex["storyboard|shots"]` 导致当前镜头直播从未渲染（历史遗留 bug，非本次重构引入）。另场景/镜头字段同名同序号导致前端文本键串字。
-- 当前基线：前端 `storyboardShotOrdinal = max(activeIndex["storyboard|title"|"description"|"dialogue"])` 作为当前镜头序号，`activeShot >= len(shots)` 时才追加活跃行防键重复；后端 `_stream_active_item` 新状态首条 delta 发 `reset=true`（前端按 key 替换，场景标题不再拼进镜头标题）。后端改动需重启进程生效。
-- 受影响文件：`frontend/src/director/components/DirectorScriptStreamPanel.tsx`、`backend/app/director_stream.py`。
-- 兼容性：SSE 事件结构不变；旧事件流兼容。
-- 验证：`pnpm --dir frontend build`、导演台 119 项单测通过。
-- 回滚方式：还原本次提交。
-
-## 2026-09-12 分镜打磨阶段进度面板
-
-- 原因：分镜打磨（按秒分配对白与动作/校验镜头衔接）的 LLM 调用不进 tracker（`chat_fn.on_chunk` 被替换为字数上报），打磨期间前端无 delta 流，无法展示当前处理的镜头。
-- 当前基线：`director_agents.py` 打磨/衔接运行消息附镜头范围（timing chunk 取 `shotNumber` 首尾，continuity 窗口取 `editableShotNumbers` 首尾）；前端 `parseStoryboardPhase` 解析运行消息，storyboard 直播卡在打磨阶段渲染 `.director-phase-panel`（阶段名 (i/N) + `director-phase-chip` 镜头芯片网格：已完成/处理中/未到三态 + 已收字数），阶段切换强制恢复跟随；写分镜阶段维持镜头行直播。
-- 受影响文件：`backend/app/director_agents.py`、`frontend/src/director/components/DirectorScriptStreamPanel.tsx`、`frontend/src/director/guided-flow.css`。
-- 兼容性：运行消息文本变化，前端兼容旧格式（无范围时不高亮芯片）。
-- 验证：`pnpm --dir frontend build`、导演台 119 项单测通过。
-- 回滚方式：还原本次提交。
-
-## 2026-09-12 逐步确认流程（分环节 plan_clarify + 引导链）
-
-- 原因：创意澄清只覆盖剧本方向，画风/角色/场景/分镜/配音/配乐由 Agent 自动决定，用户无确认点。
-- 当前基线：`plan_clarify` 请求新增可选 `agent`（取值 `STAGE_CLARIFY_AGENT_IDS = art_style/characters/locations/storyboard/voice/music`，`main.py` 校验；`DirectorOperationService._run_clarify` 按环节加载 Recipe 上下文并透传 `run_director_clarify(goal, recipe, agent)`，复用 `AGENT_STREAM_SPECS["clarify"]` 流式问题）。`plan_clarify`/`plan_pipeline` 请求新增 `guided` 标记；`DirectorClarificationItem` 新增 `agent` 归属——剧本 Agent 只消费无标记答案（`_clarified_goal_text/_clarified_beat_target` 过滤），`run_agent` 的 art_style/characters/locations/storyboard/voice/music 经 `_clarified_stage_text` 把对应环节答案注入 user 消息。初始流水线从「一次跑全量」改为只跑 `script`，之后前端编排引导链：每个 `guided` `plan_pipeline` 成功且无失败 agent 时，用 `guided-flow.ts` 的 `nextGuidedStep(payload)`（按画风/角色/场景/镜头/声线/配乐派生，幂等、刷新安全）自动发起下一环节 `plan_clarify`；链条走完或失败/取消才落完成卡。澄清作用域持久化为 `{agent, questions}`（键 `director-clarify:{projectId}`，兼容旧数组）。`plan_pipeline` 的 `agents` 子集与单飞约束、SSE 事件、审批流均不变。
-- 受影响文件：`backend/app/{llm_minimax_skills,llm_provider,director_operations,director_agents,models,main}.py`、`frontend/src/director/{guided-flow.ts,guided-flow.test.ts,action-copy.ts,director-api.ts,DirectorRecipeStudio.tsx,guided-flow.css}`、`frontend/src/director/components/DirectorScriptStreamPanel.tsx`。
-- 兼容性：不带 `agent` 的 `plan_clarify` 与不带 `guided` 的 `plan_pipeline` 行为不变；旧 clarifications（无 agent）仍作用于剧本；前端兼容旧 localStorage 格式。
-- 验证：`pnpm --dir frontend build`、前端 vitest 45 项、导演台 120 项单测通过。
-- 回滚方式：还原本次提交。
-
-## 2026-09-12 逐步确认链 E2E 联测修复
-
-- 原因：真实全链路联测发现：旧澄清问题卡在新一轮提问期间仍可作答（作答走过期作用域后被静默丢弃）；配音完成误判（归一化填默认 voiceId，`characters.some(voiceId)` 恒真）；环节澄清流式期间标题回退剧本轮文案。
-- 当前基线：面板以 `initialQuestions`（澄清作用域）为唯一事实源，作用域清空/换轮即重置问题卡与作答进度；`handleRun`/`continueGuidedFlow` 创建新操作前清空待答作用域；`handleStartPipeline` 作用域缺失时提示并忽略作答（3 秒竞态宽限），单飞等待超时改为明确提示。`nextGuidedStep` 改为「产出存在或 agentStatus=completed 视为完成」，配音环节只看 `agentStatus`。面板 `clarifyAgent` 回退读活动 plan_clarify 的 `request.agent`。已在测试工程（proj-79bc4dc943d14c03）跑通 剧本→画风→角色→场景→分镜→配乐→配音 全链路并验证刷新恢复。
-- 受影响文件：`frontend/src/director/{guided-flow.ts,guided-flow.test.ts,DirectorRecipeStudio.tsx}`、`frontend/src/director/components/DirectorScriptStreamPanel.tsx`。
-- 兼容性：纯前端修正；后端协议不变。
-- 验证：`pnpm --dir frontend build`、前端 vitest 46 项、浏览器自动化全链路实测。
-- 回滚方式：还原本次提交。
-
-## 2026-09-12 分镜打磨阶段直播化（当前镜号 + 流式字幕）
-
-- 原因：打磨期间直播卡只有镜头芯片和静态「已收 N 字」，用户看不到正在处理哪个镜头、更看不到被改写的内容，要等整段跑完才有反馈。
-- 当前基线：`director_stream.py` 新增 `scan_current_shot_number()`（跳过 `<think>`/围栏后取累计流中最后一个 `"shotNumber": N`）与独立命名空间 spec `storyboard_polish`（shots 数组，display 字段 description/dialogue）。`director_agents.py` 的 Timing/Continuity pass 每个分块/窗口新建一个 `storyboard_polish` tracker 与字数上报合并挂到 `chat_fn.on_chunk`：①运行消息追加「· 正在第 N 镜」（复用既有 SSE `agent` 事件）；②当前正在改写镜头的 description/dialogue 以 `agent_delta` 实时推送（每分块索引归零，前端仅作瞬时直播字幕，不落 `storyboard|shots` items，历史回放不受影响）。前端 `parseStoryboardPhase` 解析 `currentShot`，`.director-phase-panel` 芯片按 currentShot 逐镜推进（已完成绿/当前脉冲），新增 `.director-phase-live` 当前镜直播行（标题取已完成镜头 items，正文流式打字机 + 光标），「已收 N 字」加千分位与 live 脉冲点。
-- 受影响文件：`backend/app/{director_stream,director_agents}.py`、`backend/tests/test_director.py`、`frontend/src/director/components/DirectorScriptStreamPanel.tsx`、`frontend/src/director/components/DirectorScriptStreamPanel.phase.test.ts`、`frontend/src/director/guided-flow.css`。
-- 兼容性：SSE 事件为纯增量（新 agent 命名空间 `storyboard_polish`，旧客户端忽略未知字段即可）；运行消息新增片段但旧格式仍可解析（无 `正在第 N 镜` 时回退 range 高亮）；不改 API、数据库、ComfyUI 协议。
-- 验证：`python -m unittest backend.tests.test_director.DirectorAgentPipelineTests`（含新增 `test_storyboard_polish_reports_current_shot_and_streams_deltas`）、`pnpm --dir frontend test`、`pnpm --dir frontend build`。
-- 回滚方式：还原本次提交即回到芯片网格 + 静态字数面板。
-
-## 2026-09-12 已完成环节「重新生成」（含级联清空后续）
-
-- 原因：逐步确认链走完后每个环节只有「已完成」徽章和抽屉回看，用户对某环节产物不满意时没有任何重做入口，只能放弃整案。
-- 当前基线：任务栏（rail/panel）与聊天结果行（`renderStepRow`）的已完成环节新增「重新生成」入口（官方重试图标语法，hover 显现、触屏常显、运行中禁用；仅历史回放/终态展示，直播中隐藏）。点击弹出确认框：①范围单选「仅重做本环节 / 重做本环节并清空后续环节」（无已完成下游时省略）；②动作「直接重新生成 / 调整要求后重新生成」（脚本/研究/媒体无阶段澄清，仅提供直接重生成）；分镜附媒体关联失效提示。`plan_pipeline` 请求新增 `reset_following: bool`——`DirectorOperationService._run_plan` 在目标环节**成功后**调用 `director_recipe.reset_recipe_following(recipe, agent_id)`：按 `PIPELINE_AGENT_ORDER` 清空其后环节产物（artStyle、characters/props、locations、scenes+continuityQa、characters[].voiceId、globalMusic/globalSoundscape）并重置 agentStatus 为 pending（失败/取消不动下游）；旧 shot 的 takes/jobId 随 scenes 替换解绑，沿用「原任务媒体不删除」语义。`result.reset_following` 回显是否执行。前端重生成请求一律带 `guided: true`，级联清空后 `nextGuidedStep` 自然指向下一缺失环节，引导链自动从下一环节续跑；「调整要求」路径复用 `continueGuidedFlow(agent)` 重新生成该环节确认问题卡，级联标记经澄清作用域 `{agent, questions, regenerateResetFollowing?}`（键 `director-clarify:{projectId}`）持久化并在 `handleStartPipeline` 注入。顺带修复 `handleRerun` 的 `skip_research` 反向条件（`agentId !== "research"`）。
-- 受影响文件：`backend/app/{models,director_recipe,director_operations}.py`、`backend/tests/test_director.py`、`frontend/src/director/{action-copy.ts,action-copy.test.ts,guided-flow.ts,guided-flow.test.ts,director-api.ts,DirectorRecipeStudio.tsx,guided-flow.css,index.css}`、`frontend/src/director/components/{DirectorTaskRows,DirectorScriptStreamPanel}.tsx`。
-- 兼容性：`reset_following` 默认 False，不传行为与旧版完全一致；澄清作用域新增可选字段，`parseClarifyScope` 兼容旧格式；无数据库迁移。
-- 验证：`python -m unittest backend.tests.test_director`（117 项，含新增 `ResetRecipeFollowingTests` 7 项）、`pnpm --dir frontend test`（51 项）、`pnpm --dir frontend build`、浏览器双主题/桌面+移动端自查。
-- 回滚方式：还原本次提交（前端隐藏入口 + 后端忽略新参数即等价回滚，无数据迁移）。
-
-## 2026-09-12 确认题强制保留自定义输入
-
-- 原因：所有澄清/确认题必须允许用户自填答案，`allowCustom` 不能交给 LLM 决定。
-- 当前基线：`_normalize_clarify_item` 强制 `allowCustom=true`；两份 clarify prompt 声明禁止关闭自定义；前端 `DirectorScriptStreamPanel` 无条件渲染自定义输入行。`plan_clarify` 协议不变。
-- 受影响文件：`backend/app/llm_minimax_skills.py`、`backend/tests/test_director.py`、`frontend/src/director/components/DirectorScriptStreamPanel.tsx`。
-- 兼容性：纯收紧性修正，接口与数据结构不变。
-- 验证：导演台单测 129 项、前端 vitest 54 项、前端构建通过；浏览器实测自定义答案提交并生效（beat_count 自填 12 → 剧本 12 Beat）。
-- 回滚方式：还原本次提交。
-
-## 2026-09-13 剧本封面上传与澄清自定义选项
-
-- 变更原因：导演台设计稿缺少“输入你的想法”自定义选项的明确表达，且剧本创意中的人物被误画成无数据来源的背景图；系统需要一个真实的剧本封面上传位置。
-- 当前基线：Recipe 的 `script` 支持可选 `coverUrl`；新增 `POST/GET/DELETE /api/director/recipes/{project_id}/cover`，图片按 `data/uploads/{user}/{project}/cover.*` 隔离保存，并通过 `cover_url` 回显到工程列表。导演台剧本空态和成稿文档使用 Ant Design `Upload` 提供上传、替换、移除；首页工程卡有封面时显示用户图片。无封面时保持纯 UI 空态，澄清卡逐行保留全部预置选项并额外包含“输入你的想法”可输入项。
-- 受影响文件：`backend/app/{director_recipe,director_jobs,main,models,storage,api_documentation}.py`、`frontend/src/director/{recipe-model,director-api,DirectorRecipeStudio,DirectorHome}.tsx`、`frontend/src/director/components/{DirectorScriptCoverPicker,DirectorScriptDocument}.tsx`、`frontend/src/director/{guided-flow.css}`、`frontend/src/index.css`、`docs/导演台设计图生图提示词.md`、`docs/导演台流程与界面结构.md`、`功能说明与扩展指南.md`、`README.md`。
-- 兼容性：旧 Recipe 没有 `coverUrl` 时继续正常打开和生成；无数据库迁移；内容版本校验沿用现有 409 冲突机制。回滚可移除新增入口、路由和封面文件，不影响镜头任务或既有媒体。
-- 验证命令：`python -m unittest discover -s backend/tests -p 'test_*.py'`、`pnpm --dir frontend build`；补充浅色/暗色桌面与 390px 移动宽度的真实工作台检查。
-- 回滚方式：还原本节涉及代码与文档，删除 `data/uploads/{user}/{project}/cover.*`（可选），旧工程数据无需迁移。
-
-## 2026-09-13 导演台「AI 生成 / 手动编辑」创作模式切换
-
-- 变更原因：导演台九阶段产物此前只有零散的手动编辑入口（如对话流底部的「编辑剧本」），没有一个总开关让用户在 agent 自动创作与手动创作之间显式切换；同时确认三处编辑缺口——配乐方案文本（`globalMusic`/`globalSoundscape`）无任何编辑 UI、角色/场景/道具无手动新建、创作视图分镜空态无「新建镜头」。
-- 当前基线：新增纯前端创作模式 `DirectorCreationMode = "agent" | "manual"`（`frontend/src/director/creation-mode.ts`），真源为 URL `?mode=manual`（可分享），缺省读工程级 localStorage（`director-creation-mode:<projectId>`），再缺省 AI 生成；切换双写 URL + localStorage，切阶段/刷新保持。顶栏与移动端头部常驻 antd Segmented 切换（`components/DirectorCreationModeSwitch.tsx`，AI 写作进行中禁用）。手动模式：剧本阶段与普通阶段同布局（显示左侧阶段导航与任务头，可直接跳转其他环节），主区渲染专属手动工作区（`DirectorScriptDocument` 默认编辑态，860px 居中栏，隐藏 Prompt Bar/澄清卡/继续生成/AI 记录流）；隐藏 AI 写作类入口（画风「生成创作方案」、「根据剧本生成分镜」、「按剧本重新生成分镜」菜单、任务活动抽屉「生成/重跑」、移动端 FAB 同步过滤），保留全部执行类操作（定妆/静帧/渲染/TTS/合成）；补齐缺口——`DirectorExportPanel` 配乐段新增「配乐方案/环境声方案」TextArea（两种模式可见），角色/场景/道具工具条新增「新增」按钮（`createEmptyRecipeCharacter/Location/Prop` + 导出 `newRecipeEntityId`，两种模式可见），分镜空态与 bin 工具条新增「新建镜头」（复用 `insertRecipeShotAfter`，空 scenes 自动建首场景）；「更多操作」菜单项为空时不渲染按钮。手动填写内容经既有 `PUT /api/director/projects/{id}` 整包保存，就绪度由 payload 派生，切回 AI 生成时引导链自动跳过已有内容环节，**后端零改动**。
-- 受影响文件：`frontend/src/director/{creation-mode.ts(新增),DirectorRecipeStudio.tsx,recipe-model.ts,types.ts,DirectorMobileChrome.tsx,guided-flow.css}`、`frontend/src/director/components/{DirectorCreationModeSwitch.tsx(新增),DirectorExportPanel.tsx}`、`docs/导演台流程与界面结构.md`（含新增参考截图 `22-script-manual.png`、`23-storyboard-manual-empty.png`，重拍 02-12/17/18/19）、`功能说明与扩展指南.md`、`README.md`。
-- 兼容性：无 API/数据库变更；默认 AI 生成模式行为与旧版完全一致（对话创作室复刻组件零样式改动）；localStorage 缺失或被禁用时回退 URL/默认值。
-- 验证命令：`pnpm --dir frontend build`、`python -m unittest discover -s backend/tests -p 'test_*.py'`（470 项；`test_director_stream.test_plan_clarify_emits_stream_and_done_with_questions` 为 dev 分支既有失败，与本变更无关，已用 git stash 基线复现确认）、真实工作台浏览器自查（桌面 1920/1440 + 移动 390 宽、浅色/暗色双主题、模式切换与刷新保持、手动编辑自动保存、AI 模式回归对照）。
-- 回滚方式：还原本次前端提交即可（无数据迁移、无后端变更；localStorage 键与 URL 参数残留无害）。
-
-
-## 2026-09-13 镜头正文“中文编辑、英文提交”（中文镜头正文 + 一键翻译）
-
-- 变更原因：镜头检查器此前只暴露英文 `promptText`（MiniMax H3 官方要求英文镜头正文），中文用户读写困难；且前端编译预览错误地把中文卡片描述 `description` 前置拼进正文（`prompt-compiler.ts` 623-624 行），与后端实际提交内容（`recipe_shot_as_timeline_shot` 只取 promptText，为空才回退 description）不一致，用户会误以为中文会被提交。
-- 当前基线：检查器文案 Tab 以「中文镜头正文」承载中文内容——即镜头既有 `description` 字段（AI 分镜生成后直接有值，同时仍是静帧提示与编译回退来源），原「描述（中文卡片）」编辑框移除，中英正文一一对应；`RecipeShot` 另有 `promptTextStale`（中文改过、英文待同步）、`promptTextManual`（用户手动改过英文，翻译需确认覆盖）与兼容字段 `promptTextZh`（已不再由界面写入，接口仍作输入回退）三个可选键，`_normalize_shot` 按需透传（缺省键不落盘，旧工程零迁移）。字段顺序：标题 → 中文镜头正文 → 英文镜头正文（提交用，可手动微调）+「翻译为英文正文」按钮与同步状态徽标（待同步 / 已手动调整 / 已同步；手动改过英文时翻译需 Popconfirm 确认覆盖）。新增同步接口 `POST /api/director/recipes/{project_id}/shots/{shot_id}/translate-prompt`（body 可选 `text`，缺省读镜头中文正文：`promptTextZh` → `description`，规范化产生的标题占位不算中文正文）：用已配置 LLM 按官方 `h3-prompt-writing` skill 翻译（对白/画面文字保留原语言、人名不翻译、保留时间码与 `<Picture n>`），只返回 `{promptText}` 不落库，由前端随既有 `PUT /api/director/projects/{id}` 保存链写回。LLM 未配置返回 503、缺中文正文 422、未知 shot 404。同时移除前端预览的中文描述前置拼接，编译预览与真实提交（润色前）一致；`handleRender` 对“英文正文为空但有中文正文”的镜头给出非阻断提醒（仍走 description 回退编译）。
-- 受影响文件：`backend/app/{director_recipe,llm_minimax_skills,llm_provider,main,models,api_documentation}.py`、`backend/tests/test_director.py`、`frontend/src/director/{recipe-model,director-api,prompt-compiler,DirectorRecipeStudio}.tsx/ts`、`frontend/src/director/components/{RecipeShotInspector,DirectorTimelineView}.tsx`、`frontend/src/index.css`、四份文档。
-- 兼容性：提交/编译/润色链路零改动（`promptText` 仍是唯一提交正文来源）；旧工程无新字段时翻译按钮禁用、原直接写英文的工作流不变；无数据库迁移。
-- 验证命令：`python -m unittest backend.tests.test_director.DirectorTranslatePromptEndpointTests backend.tests.test_director.DirectorRecipeModelTests`、`python -m unittest discover -s backend/tests -p 'test_*.py'`（475 通过 1 失败；失败项 `test_director_stream.test_plan_clarify_emits_stream_and_done_with_questions` 为 dev 分支既有失败，git stash 基线复现确认）、`npx tsc --noEmit` 与 `npm run build`（frontend，54 项前端单测全过）。
-- 回滚方式：还原本次提交即可；新字段为可选键，存量数据无需迁移。参考截图 `11/12/19` 因检查器新增字段待按附录重拍。
-
-## 2026-09-13 分镜失败「重试」续跑（保留已产出镜头，不重头拆镜）
-
-- 变更原因：分镜 Agent 先写镜头再做对白补全、按秒时长分配与衔接校验，后续步骤的 LLM 失败会把整个环节标记失败，但已产出的镜头仍在工程里；此时完成卡只有「继续生成：下一环节」，用户想修分镜只能从任务栏失败 pill「重跑」——而那是整环节重拆，会替换全部镜头，与“只补完失败部分”的直觉相悖。
-- 当前基线：`plan_pipeline` 请求新增可选 `resume: bool`（`DirectorOperationCreateRequest`，默认 False）→ `DirectorOperationService._run_plan_pipeline` → `run_director_recipe` → `run_recipe_pipeline` → `run_agent` 透传。分镜 Agent 在 `resume=True` 且工程已有镜头时跳过「读剧本拆镜」与 `_apply_storyboard`（不覆盖 `scenes`），直接补跑 `_normalize_recipe_dialogue_fields` → 对白覆盖率检查/剧本对白回填 → 按秒 Timing Pass → 衔接校验与因果修复 → completed（运行消息「保留已有 N 个镜头，继续完成对白与衔接处理」）；`resume=True` 但无镜头时回落为完整重拆，非分镜环节忽略该标记。前端：完成卡（`DirectorCompletionCard`）在有失败环节时渲染「重试<环节名>」按钮（title「保留已产出结果继续这一步，不重头生成。」），点击经 `handleRetryFailedAgent` 分派——分镜走新增 `handleResumeStoryboard`（`agents:["storyboard"]` + `resume:true` + `guided:true`，成功后引导链自动衔接下一环节；无镜头回落 `handleGenerateStoryboard`），其余环节仍走 `handleRerun`；任务栏失败 pill（`onRetryAgent`）与 `handleRerun` 的分镜分支统一改走同一续跑入口，重试语义全局一致。
-- 受影响文件：`backend/app/{models,director_operations,llm_provider,director_agents}.py`、`backend/tests/test_director.py`（新增续跑 2 项）、`frontend/src/director/{action-copy.ts,director-api.ts,DirectorRecipeStudio.tsx}`、`frontend/src/director/components/DirectorCompletionCard.tsx`、`frontend/src/director/guided-flow.css`、四份文档。
-- 兼容性：`resume` 默认 False，不传行为与旧版完全一致；无数据库迁移；旧工程失败态直接可续跑。全量重拆入口不变（分镜设计页「按剧本重新生成分镜」仍走 `handleGenerateStoryboard` 并保留替换确认弹窗）。
-- 验证命令：`python -m unittest backend.tests.test_director`（130 项通过）、`pnpm --dir frontend build`；浏览器自查完成卡重试按钮双主题渲染。
-- 回滚方式：还原本次提交即可（前端不传 `resume`、后端忽略该字段即等价回滚，无数据迁移）。
-
-
-
-## 2026-09-13 「道具定妆」独立子阶段（前端阶段模型）
-
-- 变更原因：视觉素材步骤左侧阶段导航只有角色/场景两个子项，右侧内容区却是角色/场景/道具三个 Tab；「道具」此前仅靠组件本地状态（`assetTab`）寄生在角色定妆阶段下，无导航入口、无 URL 阶段、无就绪度，两侧清单不一致。
-- 当前基线：`recipe-readiness.ts` 的 `RECIPE_STAGE_IDS` 新增 `props`（位于 `locations` 后；同日 `storyboard` 阶段并入 `shots`，阶段总数为 9），`RECIPE_STAGE_GROUPS` 视觉素材组为 `["characters", "locations", "props"]`，`RECIPE_STAGE_LABELS` 新增「道具定妆」，`recipeReadiness` 新增 props 就绪度（已采纳转面图 `turnaround` 计数）；`recipe-flow.ts` 的 `next` 映射新增 `props: "shots"`。`DirectorRecipeStudio` 删除 `assetTab` 本地状态，Tab 栏与内容渲染统一由 `?stage=` URL 参数驱动；`DirectorTaskHeader` 的 `STAGE_DETAILS` 补 props 条目。后端九环节 agent 流水线（`AGENT_IDS`）不变，道具仍由 characters 环节产出。
-- 受影响文件：`frontend/src/director/recipe-readiness.ts`、`frontend/src/director/recipe-flow.ts`、`frontend/src/director/DirectorRecipeStudio.tsx`、`frontend/src/director/components/DirectorTaskHeader.tsx`、`frontend/src/director/recipe-readiness.test.ts`、`frontend/src/director/recipe-flow.test.ts`、`docs/导演台流程与界面结构.md`、`README.md`。
-- 兼容性：纯前端导航层变更，无 API / 数据库 / ComfyUI 协议变化；`?stage=characters` 等旧链接与既有工程数据不受影响，`parseRecipeStage` 对未知阶段仍回落剧本阶段。
-- 验证命令：`pnpm --dir frontend test`（54 项通过）、`pnpm --dir frontend build`；浏览器实测左右导航联动与 `?stage=props` 深链。
-- 回滚方式：还原本次提交即可，前端回滚后道具退回角色定妆内 Tab 形态，无数据迁移。
-
-
-## 2026-09-13 「分镜设计」阶段并入「镜头设计」（设计 / 制作双模式）
-
-- 变更原因：左侧导航的「分镜设计」（`storyboard`）与「镜头制作」（`shots`）两个阶段底层是同一份镜头数据（`recipe.scenes[].shots`），就绪计数 8/8 与 0/8 数的是同一批镜头，用户感知为重复内容；两者渲染同一个镜头工作台（镜头列表 + `RecipeShotInspector`），仅 focus 不同（design=编辑分镜与提示词，production=画质设置与逐镜出片）。
-- 当前基线：`recipe-readiness.ts` 删除 `storyboard` 阶段 id，`shots` 标签改为「镜头设计」，`RECIPE_STAGE_GROUPS` 收敛为 4 组并按 故事与风格 → 视觉素材（角色/场景/道具）→ 镜头设计 → 声音与交付 排序（与后端 Agent 流水线顺序一致）；导出 `placeholderBoard` 供流程判断；`parseRecipeStage` 的 legacy 映射把 `storyboard` / `board` 重定向到 `shots`（旧链接 `?stage=storyboard` 仍可用）。`DirectorRecipeStudio` 新增 `shotMode`（`design | production`，默认 design，切换工程重置），镜头工作台批量条左侧新增 antd Segmented「设计 / 制作」；原 `activeStage === "storyboard"` 分支全部改由 `shotMode` 承载，检查器 `focus` 直接传 `shotMode`，设计模式底部按钮改为「切换到制作」（模式内切换，不再跳阶段）。`recipe-flow.ts` 的 next 映射改线性：script/art_style → characters，characters/locations/props → shots，shots → voice，export → shots；镜头设计阶段 summary 合并为「N 镜已设计 · X / Y 镜可用」。后端 9 个 LLM Agent（`storyboard` 仍为拆镜环节）不变。
-- 受影响文件：`frontend/src/director/recipe-readiness.ts`、`frontend/src/director/recipe-flow.ts`、`frontend/src/director/DirectorRecipeStudio.tsx`、`frontend/src/director/action-copy.ts`、`frontend/src/director/components/DirectorTaskHeader.tsx`、`DirectorStageNav.tsx`、`RecipeShotInspector.tsx`、`DirectorExportPanel.tsx`、`DirectorCompletionCard.tsx`、`frontend/src/director/recipe-readiness.test.ts`、`docs/导演台流程与界面结构.md`、`docs/API.md`、`功能说明与扩展指南.md`、`README.md`。
-- 兼容性：纯前端导航与交互层变更；不改后端 Agent、payload、数据库与 ComfyUI 协议，既有工程数据零迁移；旧 URL `?stage=storyboard` / `board` 经 legacy 映射落到 `shots`。
-- 验证命令：`pnpm --dir frontend build`（vitest + tsc + vite）、`python -m unittest backend.tests.test_director`（129 项通过）；浏览器桌面/移动端检查导航分组计数、设计/制作切换、主按钮流转与旧链接兼容。
-- 回滚方式：还原本次前端提交即可（导航层回退到双阶段结构，数据无影响）。
-
-## 2026-09-15 导演台2 AI 取消与直播记录对齐
-
-- 变更原因：导演台2 取消接口只写入 `cancel_requested`，前端收到响应后却立即关闭 SSE，导致看不到后端稍后写入的 `cancelled`；生成记录区也只渲染骨架，没有消费导演台 Agent 的直播事件。
-- 当前基线：`AiGenerationService.cancel` 写入取消标记后立即广播 `status`，流式回调、澄清返回后和最终 adapter 写库前均检查取消，最终以明确的 `cancelled` 终态关闭事件流；Director2 前端点击后先乐观标记“正在停止”，保持 SSE 与 1.2 秒状态轮询直至终态。`DirectorLiveStepFeed.tsx` 是导演台与导演台2共用的步骤行/展开直播块视图，Director2 消费 `status`、`agent`、`agent_delta`、`agent_item`、`done`、`cancelled`、`error`，已完成阶段显示摘要行，当前阶段显示真实流式正文和条目卡。
-- 受影响文件：`backend/app/media_studio/{routers/project_router.py,services/ai_generation_service.py}`、`backend/tests/test_director2_ai_generation.py`、`frontend/src/director/components/{DirectorLiveStepFeed.tsx,DirectorScriptStreamPanel.tsx}`、`frontend/src/director2/{director2-ai-operation-state.ts,director2-ai-operation-state.test.ts,panes/Director2AiStudioPane.tsx}`。
-- 兼容性：API 路径、operation JSON 与数据库结构不变；SSE 新增标准 `id` 行并补充取消中的 `status` 事件，旧客户端会忽略新增字段。已完成数据和手工内容不会因取消删除。
-- 验证命令：`python -m unittest discover -s backend/tests -p "test_*.py"`、`pnpm --dir frontend build`；在 5173 验证运行中、取消中、已取消、失败、完成及桌面/移动双主题。
-- 回滚方式：还原上述前后端文件即可；无数据迁移或数据回滚。
-
-## 2026-09-15 导演台2 AI 任务中断恢复与自动接管（修复“已有进行中的 AI 任务”死锁）
-
-- 变更原因：`AiGenerationService.recover_orphaned_jobs()` 虽已实现（进程重启后把 `queued/running/clarifying` 的 `ai_pipeline` 孤儿任务标记为 `failed`），但 `main.py` lifespan 只调用了 `EpisodeVideoService` 与 `StoryboardImageService` 的恢复，漏掉了它——后端重启后 `ai_pipeline` 任务永久停留在活跃状态，`create` 的唯一活跃任务校验从此拒绝该项目的一切新提交，报「该项目已有进行中的 AI 任务：aiop-xxx」，且界面上看不到任何运行中的任务（0/5、0%）。前端又只依赖 localStorage 里的 operation id 恢复视图，换浏览器 / 清缓存 / 旧版本创建的任务一律不可见，用户既不能取消也不能重试，形成死锁。
-- 当前基线：`main.py` lifespan 在 `EpisodeVideoService` / `StoryboardImageService` 之后调用 `AiGenerationService.recover_orphaned_jobs()`，重启后被中断的任务标记为 `failed`（error=「服务进程重启，AI 任务已中断，请重新提交或重试。」），可走既有「重试本阶段」。`AiGenerationService` 新增 `get_active(project_id)`，路由新增 `GET /api/projects/{project_id}/ai/operations/active`（注册在 `/{operation_id}` 之前避免路径参数误捕获；无活跃任务时返回 JSON `null`）。前端 `Director2AiStudioPane` 挂载时先调 active 接口认领进行中的任务（订阅 SSE + 1.2s 轮询），无活跃任务才回退 localStorage 恢复；`createAiOperation` 失败（400 活跃任务冲突等）时同样自动认领并提示「该项目已有进行中的 AI 任务，已恢复显示其进度」，认领失败才回退展示原始错误 toast。
-- 受影响文件：`backend/app/main.py`、`backend/app/media_studio/{services/ai_generation_service.py,routers/project_router.py}`、`backend/tests/test_director2_ai_generation.py`、`frontend/src/director2/{api.ts,panes/Director2AiStudioPane.tsx}`、`docs/ARCHITECTURE.md`、`功能说明与扩展指南.md`、`README.md`。
-- 兼容性：新增只读端点，既有 AI 操作 API 路径、operation JSON 与数据库结构不变；`active` 与既有任务 id 命名空间不冲突（任务 id 为 `aiop-` 前缀）。历史残留的活跃孤儿行在下次后端重启时自动收敛为 `failed`，无需手工修库。
-- 验证命令：`python -m unittest backend.tests.test_director2_ai_generation`、`pnpm --dir frontend build`。
-- 回滚方式：还原上述前后端文件即可；无数据迁移或数据回滚。
-
-
-## 2026-09-13 存储目录弹窗不再因 /api/storage 瞬时错误误弹（七牛云场景）
-
-- 变更原因：七牛云启用时 `GET /api/storage` 正确返回 `requires_local_directory: false`，但前端把该查询的瞬时失败（后端重启、网络抖动）也当作「需要本地目录」，导致七牛云用户在刷新/登录时偶发被「设置作品存储目录」弹窗拦截。
-- 当前基线：`frontend/src/App.tsx` 的 `storageQuery` 成功后把能力结果缓存到 `localStorage`（`zly-storage-capability`）并作为 `initialData`；`localDirectoryRequired` 在有能力数据（实时或缓存）时只信 `requires_local_directory`，仅当完全没有任何能力数据且查询失败时才保守回退为需要（默认 browser-stream 场景）。后端 `/api/storage` 契约不变：七牛云持久存储 `false`，本地暂存/流式交付 `true`。
-- 受影响文件：`frontend/src/App.tsx`、`README.md`、`功能说明与扩展指南.md`。
-- 兼容性：无 API / 数据 / 后端变化；未启用七牛云的部署仍按原逻辑弹目录授权；缓存只影响瞬时错误时的兜底判断，接口成功后立即覆盖。
-- 验证命令：`pnpm --dir frontend build`（vitest 54 项通过）。
-- 回滚方式：还原 `App.tsx` 本次改动即可。
-
-## 2026-09-14 澄清待答不再锁定「创作模式」切换（修复手动模式切不回 AI 生成）
-
-- 变更原因：创作模式切换的禁用条件原为 `planPipelineRunning || clarifyActive`（`DirectorRecipeStudio.tsx`）。澄清问题卡会持久化在工程级 localStorage（`director-clarify:<projectId>`），用户拿到问题后未作答就离开（关页、切走、或另一标签页触发澄清）时该残留长期存在；而澄清卡只在剧本对话室渲染，其余阶段既看不到卡片也得不到任何提示，模式开关却被整体 disabled，表现为「手动编辑模式下点任意步骤后切不回 AI 生成」。同一条件还牵连 `scriptManualActive`，使手动模式下的剧本阶段漏出 AI 对话室，违背 3.0 节「手动模式隐藏 Prompt Bar/澄清卡」的承诺。
-- 当前基线：`creationModeLocked` 仅由 `planPipelineRunning`（流水线进行中，含 `plan_pipeline`/`plan_clarify` 活动操作恢复）驱动，流式进度与「取消生成」入口仍可见，符合原锁定意图；澄清问题待答不再影响开关可用性与 `scriptManualActive`。未答问题卡继续保留在 localStorage，切回 AI 生成后在剧本对话室仍可见、可作答或跳过；新一轮生成（`handleRun`/`continueGuidedFlow`）沿用既有「丢弃旧卡」逻辑，不会出现新旧卡片叠答。同时 `setCreationMode` 在切换时用 antd message 即时反馈（「已切换到手动编辑，可直接编写各环节内容」/「已切换到 AI 生成，可继续用 AI 打磨各环节」）：画风等阶段两种模式界面几乎一致，无提示时用户会误以为切换无效（实测同一工程画风页两种模式按钮完全相同）。
-- 受影响文件：`frontend/src/director/DirectorRecipeStudio.tsx`（锁定条件与切换反馈）、`docs/导演台流程与界面结构.md`（§3.0）、`功能说明与扩展指南.md`、`README.md`。
-- 兼容性：纯前端交互条件变化，无 API/数据库/存储格式变更；流水线运行中的锁定行为与旧版一致；残留澄清卡的清理解析不变。回滚仅还原该行表达式即可。
-- 验证命令：`pnpm --dir frontend test`、`pnpm --dir frontend build`、`python -m unittest discover -s backend/tests -p 'test_*.py'`；浏览器实测：注入 `director-clarify:<projectId>` 待答状态后，手动模式在各阶段点击「AI 生成」立即生效（桌面 1280 + 移动 390），剧本阶段显示手动编辑器而非对话室；无残留状态时各阶段「点步骤 → 切模式」回归正常。
-- 回滚方式：还原 `DirectorRecipeStudio.tsx` 中 `creationModeLocked` 表达式与四份文档对应段落，无数据迁移。
-
-## 2026-09-14 接入 MiniMax H3 Director 加速版
-
-- 原因：新增 MiniMaxH3Director 节点结合双 Sage 优化的工作流（单镜自动路由 T2V/I2V/R2V），提升出片速度。
-- 当前基线：\ackend/app/models.py\ 新增 \JobMode\ 包含 \minimax-h3-director-accel-t2v\, \i2v\, 2v\。\workflow_registry.py\ 新增 \CATALOG_GROUP_DIRECTOR_ACCEL\，参数层级对齐加速版特性（无 Turbo LoRA，双 Sage，默认 0.4MP/20步/pruned）。\minimax_h3_director_accel_workflow.py\ 提供构建器，支持 0-9 张参考图并使用外部 Group 接线给 Director 节点，最后输出到 SaveVideo。
-- 前端：\rontend/src/director/director-workflows.ts\ 的 \FALLBACK_DIRECTOR_WORKFLOW_FAMILIES\ 增加 \h3_director_accel\ 降级配置，使其在 API 未就绪时显示下拉项。
-- 测试：\ackend/tests/test_minimax_h3_director_accel.py\ 新增 builder 和注册表的单测。\	est_director_controls.py\ 补充对该模式的界面控制测试。
-- 兼容性：新增流程，向前兼容；工作台需要连接已安装 ComfyUI_MiniMaxH3_Director 的实例。
-
-## 2026-09-14 夏姬模块下线，导演台2（AI Media Studio）整体替代
-
-- 变更原因：旧 xiaji（夏姬）前后端模块整体退役，由复刻自 dev0914 终态的「导演台2 / AI Media Studio」替代：后端 `media_studio` 模块 + 前端 `director2` 应用。
-- 当前基线：后端删除 `backend/app/xiaji_*.py`（analyze/api/art_style/asset_api/asset_prompts/asset_store/auto_pipeline/compose/episode_api/episode_prompts/episode_run_store/episode_store/literal_script/llm_jobs/parser/project_api/project_store/store/visual_styles，共 19 个文件）；新增 `backend/app/media_studio/`（`db.py` 启动重放建表、`models.py`、`provider_bridge.py`、`routers/`、`services/`）。`main.py` 移除全部 xiaji store 与路由装配，改为 `media_studio.routers.project_router.register_project_routes`，并接入 `EpisodeVideoService` / `StoryboardImageService`（启动时恢复孤儿与中断任务）；`llm_provider.py` 移除 xiaji ingest 分析方法。数据库新增 `sql/013_media_studio_init.sql`：`ai_projects` / `ai_project_documents` / `ai_project_assets` 等 5 张 `ai_*` 表（索引内联建表、每次启动重放、禁止 ALTER），与旧 `xiaji_*` 表并存。前端删除 `frontend/src/xiaji/`（9 个文件）与 `index.css` 中约 2600 行 xiaji 样式；新增 `frontend/src/director2/`：`Director2App` / `Director2Home` / `Director2ProjectDetail`，panes（内容库 / 资产库 / 剧集工坊 / 任务中心，各 pane 独立 CSS）与 settings（LLM / GRS / Comfy / 七牛存储）；路由重构为 `/director2/projects/:projectId/:menu`、`/director2/projects/:projectId/workshop/:episodeId`、`/director2/settings`，`App.tsx` 以 lazy `Director2App` 装配（workspaceView `director2`）；`ArtStylePicker` 样式类由 `xiaji-art-style-*` 更名 `director-art-style-*`（行为不变）。
-- 受影响文件：`backend/app/{main,llm_provider}.py`、`backend/app/media_studio/**`、`backend/app/xiaji_*.py`（删除）、`backend/tests/media_studio_test_*.py`（新增 3 个）、`sql/013_media_studio_init.sql`（新增）、`frontend/src/{App.tsx,index.css,paths.ts,router.tsx}`、`frontend/src/director/ArtStylePicker.tsx`、`frontend/src/director2/**`（新增）、`frontend/src/xiaji/`（删除）。
-- 兼容性：`sql/001-012` 与既有 `xiaji_*` 数据表保留、不迁移不删除；旧 xiaji HTTP API 与 `/director2/art-styles`、`/director2/:projectId` 旧链接不再可用（导演台2 改用新路由结构，无重定向）；`__pycache__` 已在 `.gitignore` 中。
-- 验证：`python -m unittest backend.tests.media_studio_test_character_content backend.tests.media_studio_test_h3_video backend.tests.media_studio_test_storyboard_images`、`pnpm --dir frontend build`。
-- 回滚方式：还原本提交即恢复 xiaji 模块、旧路由与旧样式；`ai_*` 新表与旧表并存，无需数据回滚。
-
-## 2026-09-15 移除导演台2内置设置页
-
-- 变更原因：导演台2顶栏的设置入口及其独立页面与现有管理后台重复，且该页面源自 dev0914 复刻分支。
-- 变更内容：删除 `frontend/src/director2/` 顶栏「设置」按钮、`/director2/settings` 路由解析与全局路由注册，并移除 director2 专用设置页及 LLM / GRS / Comfy / 七牛配置卡组件；配置统一使用 `/admin/accounts` 及管理员配置页。
-- 受影响文件：`frontend/src/director2/Director2App.tsx`、`frontend/src/director2/paths.ts`、`frontend/src/director2/director2.css`、`frontend/src/paths.ts`、`frontend/src/director2/settings/**`（删除）。
-- 兼容性：无 API、数据库或工作流协议变化；直接访问旧 `/director2/settings` 地址不再进入导演台2设置页，现有项目路由不受影响。
-- 验证命令：`pnpm --dir frontend build`；浏览器打开 `/director2/projects/:projectId/content` 确认顶栏无设置按钮。
-- 回滚方式：恢复上述前端文件及 `frontend/src/director2/settings/` 目录即可；无数据回滚。
-
-## 2026-09-15 导演台2多集分镜直播流水线
-
-- 变更原因：原 AI 生成仅产出单集，分镜直播把场景与镜头平铺，且阶段消息无法传递到前端。
-- 当前基线：澄清题新增 `episode_count`；剧本按 `# 第N集 标题` 分节；分镜 agent 按集生成并在每集内完成“写分镜→按秒分配→校验衔接”打磨。SSE `agent_delta` / `agent_item` 新增可选 `episode`，`status` 携带阶段 `message`；`ai_project_episodes` 按集落库。
-- 前端 `Director2AiStudioPane` 使用共享 `DirectorStoryboardLiveBody` 与 `storyboard-stream-view`，按集→场景→镜头分组渲染，支持当前镜头打字机、打磨字幕和阶段摘要；旧导演台 `parseStoryboardPhase` 保持 re-export 兼容。
-- 受影响文件：`backend/app/{llm_minimax_skills.py,director_agents.py,director_stream.py,director_recipe.py,media_studio/services/ai_generation_service.py}`、`frontend/src/director/{director-operation-stream.ts,storyboard-stream-view.ts,components/DirectorStoryboardLiveBody.tsx,components/DirectorScriptStreamPanel.tsx}`、`frontend/src/director2/panes/Director2AiStudioPane.tsx` 及对应测试。
-- 兼容性：默认 1 集时行为与旧流程一致；SSE 新字段为可选，旧客户端可忽略；不改变节点 ID、端口、数据库结构或工作流协议。
-- 验证命令：`python -m unittest backend.tests.test_director_stream backend.tests.test_director2_ai_generation`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述代码与文档即可；无需数据迁移或资源清理。
-
-## 2026-09-15 导演台2分镜等待态与阶段文案持久化
-
-- 变更原因：分镜阶段要连续等待远端 LLM，轮询会丢掉 `result.message`，页头又优先展示进程重启残留的 `error_message`，直播卡在镜头出现前是空的，看起来像卡死。
-- 当前基线：`on_progress` 把运行中 agent 文案写入 `result.message`；仅在 `completed_stages` 增长时调用 `_adapt_recipe`；分镜切入不再覆盖「正在读剧本并构思」；`status=running` 时清掉残留 `error_message`。前端页头忽略进行中任务的 error，轮询同步阶段文案；空分镜显示等待骨架，`parseStoryboardPhase` 识别带集前缀的读剧本 / 写分镜文案。
-- 受影响文件：`backend/app/media_studio/services/ai_generation_service.py`、`frontend/src/director2/panes/Director2AiStudioPane.tsx`、`frontend/src/director2/director2-ai-operation-state.ts`、`frontend/src/director/storyboard-stream-view.ts`、`frontend/src/director/components/DirectorStoryboardLiveBody.tsx` 及对应测试。
-- 兼容性：GET 仍返回既有 `result.message` 字段；不改表结构、端口或工作流协议。
-- 验证命令：`python -m unittest backend.tests.test_director2_ai_generation`、`pnpm --dir frontend test`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-15 导演台2双层 Timeline 渲染架构
-
-- 变更原因：导演台2需要同时支持单镜快速重试、整集一次提交，以及超过 H3 安全长度的长集稳定出片。
-- 当前基线：`timeline_rendering.py` 定义统一的 `renderScope=shot|episode` 请求和分段规划；单镜与整集都由 `ComfyVideoClient` 生成同一份 `timeline_data`。H3 Director 加速版注册表声明 `supports_timeline`、`supports_multi_segment`、`max_segments=6`、`max_total_frames=1152`、连续性与音频批处理能力。
-- 调度行为：6 个 8 秒镜头以内一次提交；超过能力上限按镜头边界分段，在同一 ComfyUI 实例串行执行，全部成功后由 ffmpeg concat 合成并上传七牛。分段状态、时间码和每个 Beat 的 `segmentIndex/renderStatus/outputStart/outputDuration/promptSnapshot` 保存在任务 payload 中；重试时保留已成功分段。
-- API：新增 `POST /api/projects/{project_id}/episodes/{episode_id}/beats/{beat_id}/generate-video`；整集接口保持不变。导演台2默认改为 `minimax-h3-director-accel-r2v`，旧 `/director` 单镜行为不变。
-- 兼容性：旧任务 payload 可继续查看；不改 ComfyUI 节点 ID、数据库表结构和旧接口字段。七牛未配置时，单镜仍可返回 ComfyUI 预览，分段整集合成会明确失败并保留已完成分段，待配置存储后重试。
-- 验证命令：`python -m unittest backend.tests.test_timeline_rendering backend.tests.media_studio_test_h3_video.ComfyWorkflowTests`、`pnpm --dir frontend build`。
-- 回滚方式：恢复 `timeline_rendering.py`、视频服务、Comfy 客户端、注册表、路由和导演台2 API/面板改动即可；无需数据迁移。
-
-## 2026-09-15 导演台2 AI 资产回写内容库
-
-- 变更原因：AI 生成模式抽屉能看到角色/场景/道具，但适配层只把剧本文本解析进内容库；人物设定不在剧本文本里，且资产完成时 `current_stage` 会回落到 `script`，导致内容库识别人物/场景/道具为空。
-- 当前基线：`_recipe_text` 把 recipe 角色、场景写成内容库可解析的 Markdown；`_adapt_recipe` 把 recipe 资产合并进 `analysis_json`，只要有具名资产就写入 `ai_project_assets`；内容库读取 AI 文档时若分析缺资产，会从最近一次 `ai_pipeline` 任务的 recipe 回填。
-- 受影响文件：`backend/app/media_studio/services/ai_generation_service.py`、`backend/app/media_studio/services/project_detail_service.py`、`backend/app/media_studio/services/script_parser.py`、`backend/tests/test_standard_script_parser.py`。
-- 兼容性：不改表结构、端口或 SSE 协议；手动导入的内容库文档不受影响。
-- 验证命令：`python -m unittest backend.tests.test_standard_script_parser backend.tests.test_director2_ai_generation`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-15 导演台2创意确认改为集数题
-
-- 变更原因：剧本已经按“分集 → 分镜”组织，导演台2不应再要求用户预估整部剧的 Beat 数量。
-- 当前基线：导演台2澄清请求携带 `surface=director2`，只生成 `episode_count` 固定题；旧 `/director` 保留原镜头数量兼容行为。导演台2旧任务读取时会过滤遗留的 `beat_count`，没有集数题时自动补上 `episode_count`。
-- 受影响文件：`backend/app/llm_minimax_skills.py`、`backend/app/llm_provider.py`、`backend/app/media_studio/services/ai_generation_service.py`、`frontend/src/director2/panes/Director2AiStudioPane.tsx`、相关测试。
-- 兼容性：不改数据库结构；旧任务 payload 无需迁移即可在读取时修正。大模型后续按剧本和集数自动拆分每集 Beat 数量。
-- 验证命令：`python -m unittest backend.tests.test_director2_ai_generation`、`pnpm --dir frontend build`。
-- 回滚方式：恢复上述文件即可，旧任务数据不受影响。
-
-## 2026-09-15 导演台2分镜打磨芯片按集分组
-
-- 变更原因：多集剧本进入「按秒分配对白与动作」后，直播卡把全剧镜头平铺成一排无标签序号（例如 1–26）。用户会误以为是集数、秒数或当前集镜数；`(1/3)` 实际是本集打磨批次，也容易看成「第 1 集 / 共 3 集」。
-- 当前基线：`parseStoryboardPhase` 保留集号；芯片上方写明「全剧 N 集 · 共 M 镜 · 当前第 X 集」；多集时按集分行；标题把 `(i/N)` 改成「第 i/N 批」。当前镜号优先用消息里的「正在第 N 镜」，缺失时用本批起点 + 流式序号，不再把 tracker ordinal 直接当成镜号。
-- 受影响文件：`frontend/src/director/storyboard-stream-view.ts`、`frontend/src/director/components/DirectorStoryboardLiveBody.tsx`、`frontend/src/director/guided-flow.css`、对应测试与三份主文档。
-- 兼容性：纯前端展示；单集仍是一排芯片，只多「共 M 镜」说明。不改 API、库表或工作流。
-- 验证命令：`pnpm --dir frontend test`。
-- 回滚方式：还原上述前端与文档文件即可。
-## 2026-09-15 导演台2失败阶段可幂等重试并保留快照
-
-- 变更原因：失败态按钮在重复点击或 SSE/轮询尚未同步时会误报“只有失败或已取消的 AI 任务可以重试”；刷新后抽屉也无法继续查看已生成的部分内容。
-- 当前基线：`AiGenerationService.retry` 对 queued/running/clarifying 请求直接返回同一操作，不重复启动 worker；失败/取消时记录 `result.failed_stage`，重试优先从该阶段继续并复用 payload 中已有 Recipe。终态 GET 在 `result.recipe` 返回保存的 Recipe 快照，前端抽屉在无流式缓存时回显角色、场景、道具、分集与镜头。
-- 受影响文件：`backend/app/media_studio/services/ai_generation_service.py`、`backend/tests/test_director2_ai_generation.py`、`frontend/src/director2/api.ts`、`frontend/src/director2/panes/Director2AiStudioPane.tsx`、`frontend/src/director/storyboard-stream-view.ts`。
-- 兼容性：不改数据库表、端口、SSE 事件或工作流协议；旧任务没有 Recipe 快照时仍可通过内容库/剧集工坊查看已回写数据。
-- 验证命令：`python -m unittest backend.tests.test_director2_ai_generation`、`pnpm --dir frontend build`，并在 `http://127.0.0.1:5173` 导演台2终态页面检查按钮 loading 与抽屉回显。
-- 回滚方式：还原上述文件即可，无需数据迁移。
-
-## 2026-09-16 导演台2 AI 逐步卡点状态机
-
-- 变更原因：原先 `clarify` 后一次性跑完 `script → assets → episodes → storyboard`，中途只能取消；用户无法按阶段确认，也不可能只按反馈重跑当前步。
-- 当前基线：`AiGenerationService` 把 pipeline 改成逐 leg 状态机。`STAGES = script / assets / episodes / storyboard`，`STAGE_AGENTS` 分别为 `[script]`、`[characters, locations]`、`[episodes]`、`[storyboard]`。`_run_stage_leg` 跑完写 `awaiting_stage`、`status=awaiting_review`，发非终态 `status` 事件。`advance` 校验待确认后把当前步加入 `completed_stages` 并启动下一 leg，无下一 stage 则 `succeeded`。`revise` 对当前 stage 调 `run_director_clarify(agent=<stage>, feedback=…)` 进入 `revising`；`rerun_stage` 把 clarifications+feedback 并入 `stage_clarifications` 后只重跑当前 agents。因为每步前暂停，重跑时下游尚未生成。`ACTIVE` 不含 `awaiting_review`（无 worker），`OCCUPYING` 含待确认与调整中；`create` 的判重 SQL 与 `get_active` 使用占用集合。`recover_orphaned_jobs` 仍只收敛 `queued/running/clarifying/revising`，不把用户正在审核的任务标失败。导演台 `run_agent("episodes")` 写入结构化 `recipe["episodes"]`，分镜优先消费该大纲。路由新增 `POST …/advance`、`…/revise`、`…/rerun`。前端 `DIRECTOR2_ACTIVE_AI_STATUSES` 不含 `awaiting_review`，左侧 rail 把 `awaiting_stage` 标为「待确认」。
-- 受影响文件：`backend/app/media_studio/services/ai_generation_service.py`、`backend/app/media_studio/routers/project_router.py`、`backend/app/director_agents.py`、`backend/app/llm_minimax_skills.py`、`backend/app/llm_provider.py`、`backend/tests/test_director2_ai_generation.py`、`frontend/src/director2/{api.ts,director2-ai-operation-state.ts,director2-ai-operation-state.test.ts,panes/Director2AiStudioPane.tsx}`、`frontend/src/director/components/{DirectorLiveStepFeed.tsx,DirectorTaskRows.tsx,DirectorPromptBar.tsx}`、`docs/导演台流程与界面结构.md`、`功能说明与扩展指南.md`、`README.md`。
-- 兼容性：operation 仍写入 `ai_project_jobs`（`job_type=ai_pipeline`），无数据库迁移。旧一次性 pipeline 客户端收不到 terminal 就会停在第一步待确认，需使用本版前端的采纳/调整接口。`awaiting_review` / `revising` GET 回传 Recipe 快照供确认卡展示。导演台九环节 Recipe 存储不变。
-- 验证命令：`python -m unittest backend.tests.test_director2_ai_generation`、`pnpm --dir frontend test`、`pnpm --dir frontend build`；5173 浅色/暗色与移动宽度自查确认卡、澄清卡与只重跑当前步。
-- 回滚方式：还原上述前后端与文档文件即可；无需数据迁移。待确认中的历史任务回滚后可能停在 `awaiting_review`，需取消或按旧逻辑重试本阶段。
-
-## 2026-09-16 导演台资产库原片参考图
-
-- 变更原因：资产库角色/场景/道具生图只吃文字提示词，没有原片截图上传位，生成形象对不上原剧。
-- 当前基线：`extra.source_references` 保存最多 9 张七牛图；`POST/DELETE /api/projects/{project_id}/assets/{asset_id}/references` 上传删除。`generate_asset_image` 对 `avatar` / `identity` / `scene_master` / `prop_reference` / `asset` 把原片图排在 GRS `images` 最前并追加 SOURCE PHOTO REFERENCES 提示；`scene_reverse` / `scene_pano` / `prop_turnaround` / `prop_detail` 仍只跟已生成主图。无参考图时行为与改前相同。
-- 受影响文件：`backend/app/media_studio/services/asset_source_references.py`、`project_detail_service.py`、`project_router.py`、`frontend/src/director2/asset-source-references.ts`、`api.ts`、`panes/AssetsLibraryPane.tsx`、`panes/assets/{AssetSourceReferenceStrip,CharacterWorkspace,SceneWorkspace,PropWorkspace}.tsx`、`assets-library.css`、对应测试与三份主文档。
-- 兼容性：不改表结构、端口或 GRS 协议；旧客户端不上传则纯文生图。
-- 验证命令：`python -m unittest backend.tests.test_asset_source_references`、`pnpm --dir frontend test`；5173 资产库上传条与浅/暗主题。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-16 分镜直播卡集层 Task Rows 手风琴
-
-- 变更原因：多集分镜直播把各集镜头平铺，当前集容易被顶出视口；完成镜头也不能点开回看描述/对白。
-- 当前基线：`DirectorStoryboardLiveBody` 以「集」为父行胶囊（运行中展开、完成后收起、可回看）；写分镜子行仍是 `.director-shot-stream-row`。打磨阶段同样按集折叠，每个胶囊只显示这一集的镜头芯片（本集 1…N），不把全剧镜号铺进同一集。不改 SSE/API。行内手风琴不用于剧本直播卡、资产摘要卡、分集大纲卡、左侧任务栏 rail、阶段外层 `DirectorLiveBlock` / 已完成步骤行。
-- 受影响文件：`frontend/src/director/components/DirectorStoryboardLiveBody.tsx`、`frontend/src/director/storyboard-stream-view.ts`、`frontend/src/director/guided-flow.css`、`frontend/src/director2/panes/Director2AiStudioPane.tsx`、对应测试与三份主文档。
-- 兼容性：纯前端展示；单集同样走胶囊，不必硬造第二集。
-- 验证命令：`pnpm --dir frontend test`；5173 多集工程看直播与确认卡。
-- 回滚方式：还原上述前端与文档文件即可。
-
-## 2026-09-16 导演台2创意确认增加每集镜头数
-
-- 变更原因：导演台2 创意确认只问集数，每集镜头数由模型自行估算，单集体量不稳定。
-- 当前基线：`surface=director2` 时固定追加 `shots_per_episode`（「每一集默认拍多少个镜头？」），档位 4/6/8/12，推荐 6。剧本 Agent 按每集默认镜数约束 `### 镜头`；分集 Agent 把缺省 `targetShots` 填成该值；分镜继续消费集大纲目标镜数。旧 `/director` 仍用全剧 `beat_count`，不出现本题。读取旧澄清任务时过滤遗留 `beat_count`，并补齐 `episode_count` 与 `shots_per_episode`。
-- 受影响文件：`backend/app/{llm_minimax_skills.py,llm_provider.py,director_agents.py,models.py,media_studio/services/ai_generation_service.py}`、`backend/tests/{test_director_clarify.py,test_director2_ai_generation.py,test_director.py}`、三份主文档。
-- 兼容性：不改表结构、端口或工作流协议；未答本题时分集仍可自行估算镜数。
-- 验证命令：`python -m unittest backend.tests.test_director_clarify backend.tests.test_director2_ai_generation backend.tests.test_director.EpisodesAgentTests`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-16 导演台2可单独重试已完成阶段
-
-- 变更原因：取消或失败后只能「从当前阶段重试」，已完成的更早阶段（创意确认 / 剧本等）无法单独重跑。
-- 当前基线：`POST …/ai/operations/{id}/retry` 可带 `{stage}`。`failed` / `cancelled` / `awaiting_review` / `succeeded` 均可指定已完成阶段；该阶段之后从 `completed_stages` 作废，recipe 后续字段清空，跑完停在 `awaiting_review`。无 `stage` 时仍只续跑当前失败/取消步。`stage=clarify` 在同一条 pipeline 上重开场问题（`revising`），答完 `rerun` 从剧本开跑。左侧任务栏与记录流已完成行 hover「重新生成」；有 pipeline 任务时完成态以任务记录为准，不再和内容库存量并集。
-- 受影响文件：`backend/app/media_studio/services/ai_generation_service.py`、`routers/project_router.py`、`backend/app/api_documentation.py`、`backend/tests/test_director2_ai_generation.py`、`frontend/src/director2/{api.ts,director2-ai-operation-state.ts,director2-ai-operation-state.test.ts,panes/Director2AiStudioPane.tsx}`、三份主文档。
-- 兼容性：不改表结构；旧客户端不传 `stage` 行为与改前相同。库表已写入内容等该步再次跑完后由 `_adapt_recipe` 覆盖，不立即删除。
-- 验证命令：`python -m unittest backend.tests.test_director2_ai_generation`、`pnpm --dir frontend test`。
-- 回滚方式：还原上述文件即可。
-
-## 2026-09-16 导演台2取消后重试会清掉取消标记
-
-- 变更原因：取消落为 `cancelled` 后 `cancel_requested` 仍为 true；`_update` 无条件锁住该标记，重试入队后新 worker 立刻再次取消。
-- 当前基线：仅当当前状态与写入后状态都仍是活跃 worker（queued/running/clarifying/revising）时才锁住取消标记。从 `cancelled`/`failed`/`awaiting_review`/`succeeded` 入队允许清掉。页头「正在停止当前生成」只在任务仍进行中时显示。
-- 受影响文件：`backend/app/media_studio/services/ai_generation_service.py`、`backend/tests/test_director2_ai_generation.py`、`frontend/src/director2/director2-ai-operation-state.ts`、对应测试与三份主文档。
-- 兼容性：无表结构或接口变化；取消进行中的 worker 仍不能用旧快照清掉标记。
-- 验证命令：`python -m unittest backend.tests.test_director2_ai_generation`、`pnpm --dir frontend test`。
-- 回滚方式：还原上述文件即可。
+## 2026-10-27：并行制作与发布队列
+
+- 原因：全局单任务检查把不同剧目、不同集数全部拒绝，提示“按顺序执行”却未真正排队。改为按真实剧目目录与集号互斥，保护新建、续跑、单镜返修、排队、待核对发布与连接收尾；其他集数的独立 App Server 会话可并行。
+- 执行：`target=publish` 分为 `phase=production/publication`。制作回合必须使用 `--stop-before-publish`，禁止操作抖音页面；只有结构化 `ready_to_publish` 才申请入队。管理器读取本集本版本原工作流，核对归属、质检阻断、成片/封面与真实账号，再结束制作连接并按队列 `thread/resume` 原 session。用户当前要求暂停发布时，制作回合可返回 completed 而不入队；旧 schema 在本轮请求中兼容新交接状态。
+- 状态/API：任务新增 `queued_for_publish` 与可选 `phase`、`readyForPublication`、`publishQueue`，后者记录 account、order、queuedAt、state、attempted、notBefore、waitingFor；列表派生 position。state 为 queued/running/held/done/cancelled/paused。队列按制作完成后的入队顺序执行；同账号串行，并为共用日常 Chrome 的不同账号保留同一浏览器互斥。排队不占用 Codex 进程；工作线程纳入空闲关闭保护。原创建、停止、续跑与授权 API 路径保持。
+- 恢复与保护：取消排队保留制作结果和原会话；续跑只重新入队，不重新制作。进入发布回合前再次核对版本、账号和冷却。已有 nextAllowedAt 自动等待，本剧已有用户授权停用冷却时继续尊重该设置，不改外部配置。验证码、结果不明、中断或“模型完成但无 creator_ui 核验”保留 held 发布现场，后续发布等待；已核验 published/reviewing/rejected 才释放。不因原会话被其他连接占用而启动替代会话。启动应用将运行/排队标为 interrupted，发布现场保留 held，原排队取消；用户继续原会话后才恢复，绝不在重启时自动上传。旧任务已有未核对发布记录时也恢复现场保护。
+- 文件：`backend/app/drama/{runner.py,publication.py}`、`frontend/src/drama/{Automation.tsx,api.ts,Automation.test.tsx}`、`backend/tests/{test_drama_concurrency.py,test_drama_full_access.py,serve_drama_publication_ui.py,fixtures/codex_app_server.py}` 与三份主文档、桌面说明。数据库、素材/选片格式、原授权与完全访问设置不变，用户技能和全局 Codex 配置未修改。
+- 验证：`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q`；`pnpm --dir frontend build`。隔离的真实 stdio 夹具覆盖双阶段、原会话与权限、同账号 FIFO、跨剧/集并行、同集竞争、取消/重入队、验证码等待、结果不明、冷却与重启恢复。Vite 桌面页面验证浅/暗主题、排队说明、取消及前一集完成后下一集自动继续；不调用真实模型、抖音或生产资料。
+- 回滚：先取消本次排队并停止对应任务，等待连接收尾，再按文件还原以上变更并重新构建。保留全部任务/原 session、发布回执、制作文件与数据库；不删除外部锁或修改技能。旧安装包仍是其原打包快照。
+
+## 2026-10-27：管理器自动补齐封面并衔接发布
+
+- 原因：普通封面结果丢失被原会话的笼统防重复指令阻断，制作回合返回 needs_user 后没有控制器接管，用户不得不输入重试口令。
+- 执行：publish 制作回合明确区分原片/发布防重复与封面恢复，新增结构化 retryable / cover_recovery。控制器兼容旧 needs_user/blocked + 精确 cover_recovery 阶段，先检查当前集有效横竖图片、成片记录、质检与发布保护，再持久化 `automation.coverRecovery` 的 attempts/state/orientations/lastError，结束旧连接并继续同一 session。每个任务最多自动恢复一轮，只允许缺失方向各一次；已有有效图片仅登记、不重做。恢复完返回 ready_to_publish 后沿用原队列、账号和真实核验，未恢复则保留原因，停止循环生成。
+- 范围：review、单镜返修、登录/验证码和其他问题不自动回复；发布中、已发布/替代、质检阻断、路径越界或多张候选均不授予封面重试。用户明确暂停发布仍以本轮指令为准。空白续跑采用上述默认合同，不依赖手写补充说明。
+- 文件：`backend/app/drama/{runner.py,publication.py}`、`backend/tests/test_drama_auto_recovery.py`、stdio 夹具、`frontend/src/drama/{Automation.tsx,Automation.test.tsx}` 与三份主文档。任务 JSON 只增加可选恢复记录，旧 schema 在请求时兼容新枚举；API 路径、数据库、技能和全局 Codex 配置不变。
+- 验证：`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q`、`pnpm --dir frontend build`；真实本机 stdio 覆盖丢失竖版自动补齐→同会话发布、旧 needs_user 兼容、迟到图片不改写、次数持久化与越界/质检/已有提交保护，桌面检查空白续跑入口。测试不连接真实平台。
+- 回滚：等待任务及连接收尾后还原上述代码，保留任务、恢复次数、素材和发布记录；旧代码忽略新增字段，不删除数据或外部会话锁。
+
+## 2026-10-27：执行器模型目录与任务模型快照
+
+- 原因：AI 发布只能在设置中手填模型名，无法选择当前 Codex 目录，也无法区分后续不同 agent 的模型命名空间。
+- API：`GET /api/drama/ai/settings` 新增 `agentId`、`agents`、`modelSelectionSupported`；`POST /api/drama/ai/models` 接受可选 `agentId`、`codexExe`，只读获取 `{agentId, models:[{id,name,description,isDefault}]}`。可预览未保存的程序路径，不保存凭据或更改执行器配置。`model_catalog.py` 按 agent 分发独立目录加载器，目前仅注册 Codex；后续执行器同时需要接入目录和任务 transport。
+- Codex：短期 stdio 连接依次 `initialize`、`initialized`、分页 `model/list`，使用 `model` 推理 ID，过滤隐藏条目、去重，检查重复游标，整体读取限时 25 秒，成功/失败均关闭连接。不创建会话、不启动推理回合、不读取认证文件。
+- 任务：创建请求新增可选 `agentId/model`，省略沿用管理器设置，显式空模型沿用执行器配置；任务保存独立执行器/模型快照。`thread/start` / `thread/resume` 与 `turn/start` 传递所选模型，执行器返回实际默认模型后固定到任务，自动封面恢复和排队发布不受后续默认设置修改影响。续跑请求支持可选 `model`，省略或留空保留任务模型，切换模型仍使用原 sessionId。
+- 界面：沿用 Ant Design Select / AutoComplete / Form，设置、制作发布抽屉与任务续跑共享执行器模型字段；支持搜索、刷新、手填自定义 ID，目录失败仍可手填。旧后端无支持标识时禁用新制作提交，提示等待安全更新，避免静默忽略模型参数。浅暗主题继承根级 Provider。
+- 文件：`backend/app/drama/{model_catalog.py,api.py,runner.py}`、`frontend/src/drama/{AiModelFields.tsx,Automation.tsx,api.ts,Automation.test.tsx}`、`backend/tests/{test_drama_models.py,fixtures/codex_app_server.py}` 及三份主文档。
+- 兼容：无数据库迁移；旧设置默认 `agentId=codex`，旧请求/任务继续有效，保留完全访问、授权、原会话续跑、同集互斥、跨集并行、发布核验、单镜返修和下载边界。不修改用户技能、全局 Codex 配置、素材或生产数据。
+- 验证：`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q`、`pnpm --dir frontend build`；临时独立 data-dir 和 Vite 桌面双主题验证目录、模型覆盖、续跑、失败手填。协议夹具无模型调用和真实发布；本机目录仅作只读发现。
+- 回滚：先停止本次执行并等待连接收尾，仅撤回上述文件中的本次模型变更及重建前端；保留新增字段、任务、原 session、全部剧目文件与应用数据库。旧代码忽略额外任务字段；不要整体回滚工作区的其他未提交改动。
+
+## 2026-10-28：本机集数预约与抖音发布调度
+
+- 原因与入口：支持勾选集数、按版本和北京时间预约。缺封面曾导致按钮不可用，现允许已完成成片且有明确账号的版本预约，缺图自动准备；PublicationSchedules 显示缺失方向、准备状态、时间和改期/取消。复用 Ant Design、StudioThemeProvider 和 dayjs 1.11.23，不改变入口、端口或数据目录。
+- 调度：PublishScheduleMixin 通过原 FastAPI lifespan 启停单一调度线程。缺图预约在到点前启动 cover_preparation，复用原 _prepare_cover_recovery / _run_turn 和技能，只处理缺图及登记；完成后关闭连接、保留 session，回到 scheduled_for_publish，不提前入发布队列。时间到后继续原 session、按原 order 和 Chrome 互斥发布；其他集数可并行准备，未来已就绪预约不占模型或浏览器。活动准备计入原 workers/clients，保护安全重载。
+- 许可范围：成片固定，允许查询已有生图任务、复用迟到图片、生成缺失横竖版封面和补齐空文案；禁止原片生成、重剪、转写、新版本与提前发布。首轮失败仅对精确 retryable / cover_recovery 自动恢复一轮，每轮缺失方向各一次；使用持久 automation.coverRecovery 次数，已有合格图不重做。仍失败保留原因；用户明确暂停返回 completed 时不恢复预约。
+- 快照：schedule_snapshot(allow_missing_covers=True) 校验已验收成片和账号，允许 edited/ready_for_review/ready_to_publish/deferred 的缺图版本；cover_candidates 复用有效存档，包括未登记图片。成片路径限定本集制作目录或 `03_交付成片/<集号>/`。已有文件哈希、账号、制作内容指纹与非空发布文案固定，准备只接受封面登记、空文案补齐、版本暂存标记与就绪状态变化。每轮固定新成功图片，完成后保存完整工作流/交付哈希；拒绝已发布/待核对/质检阻断/越界/跨集/哈希冲突，首次取得发布资格前再验证。
+- 数据与恢复：沿用 `<data-dir>/ai-tasks/<id>/task.json`；schedule 增加 autoCovers / needsCoverPreparation / preparedAt，snapshot 增加 missingCovers / needsCoverPreparation / preparationFingerprint / publishingText。phase 增加 cover_preparation，状态仍为 starting/running/waiting_for_input、scheduled_for_publish、schedule_missed、schedule_cancelled 等。准备取消使整个预约失效；完成后可携原 session 改期，resume 不允许提前执行等待预约。准备中断恢复 interrupted，需原会话续跑；已开始发布仍 held。未来就绪预约重启保留，过期或休眠迟到超过 5 分钟不集中补发；连续执行的准备晚于预约时间时允许准备完成后入队。
+- API：`GET /api/drama/projects/{project_id}/publish-options` 返回版本 ready/account/reason 以及 needsCoverPreparation/missingCovers；POST publish-schedules 和 PUT tasks/{id}/schedule 保持原请求格式，改期保留原 session 并更新快照。settings 新增 publishCoverPreparationSupported，旧后端未安全更新前不创建新预约。stop 可取消准备。原发布队列、冷却、完全访问/授权、creator_ui 回执核验、剪辑 API 和数据库兼容。
+- 文件：`backend/app/drama/{scheduling,publication,runner,api}.py`、`frontend/src/drama/{PublicationSchedules,App,Automation,api,drama.css}`、预约前端/后端测试、`backend/tests/{serve_drama_scheduling_ui.py,fixtures/codex_app_server.py}`、package/lock 及三份主文档、桌面说明。不修改用户技能、Codex 全局配置、原任务、选片或生产剧目；旧 autoCovers 缺省预约保留原规则，主动改期后采用新规则。
+- 验证：`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q`、`pnpm --dir frontend build`；测试缺双版/单版、未登记复用、真实本机 stdio 原会话、限次恢复、取消/改期、恢复、晚到图片、哈希/账号、标准成片目录及不提前发布。独立 `tmp/publish-scheduling-ui-*`、API 17873/UI 15179 的 Vite 桌面页检查缺封面可预约、自动准备后等待时间、取消/改期和浅暗主题；不调用真实模型、生图或抖音。
+- 回滚：先取消预约、停止准备/发布并等待连接收尾，仅撤回本次变更并重建；保留任务、session、封面、成片、回执与数据库，勿整体回滚其他工作。正式安装版需另行构建。
+
+
+## 2026-10-28：发布成功后的会话与缓存清理
+
+- 原因：每次 AI 自动发布创建持久 Codex 会话，完成后长期累积在 Codex 列表与磁盘中。
+- 生命周期：`WorkflowRunner._run` 在 `_run_turn` 关闭原连接、`_finish_publication` 核验后调用 `SessionCleanupMixin`。仅 `target=publish`、`status=completed`、有原 session 且本集本版本 `publication.status=published`、`verification.platform=douyin/source=creator_ui` 并含 URL/时间的任务进入清理。`reviewing/rejected` 只释放发布队列，仍保留会话；失败、中断、验证码和无核验不清理。
+- 协议：单独建立短期 App Server stdio 连接，只 initialize、thread/read、thread/archive、thread/delete；不提交 AI 回合。核对 ID、创建时保存的 sessionOriginator（旧任务兼容 zly_drama_manager / Codex Desktop）、cwd、本地其他任务引用和非子会话、空闲状态。先归档，收到成功后永久删除；使用 Codex 自身接口处理会话日志、索引及关联数据，不手动扫删 `$CODEX_HOME` 或数据库。不支持协议或占用时记录失败，不降级为文件删除。
+- 数据：`ai-tasks/<id>/task.json` 增加可选 `sessionCleanup`，含 state（running/failed/completed）、sessionId、startedAt、archivedAt、deleteRequestedAt、deletedAt、completedAt、lastError。按阶段持久化；删除确认后仅删除本任务的 stderr.log/result-schema.json/result.json/events.jsonl，再写一条清理摘要。保存 task.json、原 session ID、发布摘要以及剧目文件与回执。缓存路径经过目录边界校验，不递归清理。已删除后缓存失败只重试本地缓存；删除响应丢失时，仅有本地删除请求记录且 thread/read 明确报告本 ID 不存在/未加载、再次 thread/delete 确认成功或本 ID 无 rollout 后才视为删除完成。重启把 running 清理改为 failed，允许人工重试。
+- API/UI：新增 `POST /api/drama/ai/tasks/{task_id}/cleanup-session` 支持已发布旧任务和重试，连接/工作线程互斥纳入 has_active_work；不启动发布。已进入清理的任务禁止 resume，界面隐藏续跑模型和发布按钮，展示成功、执行中或失败与重试；清理状态变化后重置事件游标。旧任务、队列、预约、授权、模型与剪辑协议兼容，无数据库迁移。
+- 文件：`backend/app/drama/{session_cleanup,runner,api}.py`、`frontend/src/drama/{Automation.tsx,Automation.test.tsx,api.ts}`、`backend/tests/{test_drama_session_cleanup.py,fixtures/codex_app_server.py}` 和三份主文档。
+- 验证：`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q`；`pnpm --dir frontend build`；隔离数据的 Vite 桌面浅暗主题检查。覆盖真实本机 stdio 的制作→同会话发布→连接关闭→归档删除、范围与活跃保护、失败重试、缓存失败、重启及 API；不连接真实模型或抖音。
+- 回滚：等待执行和清理结束，仅撤回本次文件变更并重建，保留 task.json、工作流、发布回执与应用数据库。永久删除的 Codex 会话无法通过回滚恢复；正式安装版另行构建。
+
+## 2026-10-30：按真实终态释放旧发布占用
+
+- 原因：原会话在管理器外完成发布后，旧任务的 `publishQueue.state=held` 没有再核对工作流，阻塞共用 Chrome 的后续预约；同集同版本的多条旧记录都会形成占用。
+- 实现：`WorkflowRunner._reconcile_publication_holders` 在启动恢复后、每次发布队列等待检查时读取原集原版本工作流。只有 `publication.verified` 接受的 published/reviewing/rejected 且具备 douyin/creator_ui、URL 和 observedAt 时，将空闲 held 记录更新为 completed/done，清除旧等待原因并通知队列。任务自身或共享 session 的 workers/clients 仍在运行或收尾时不释放；缺失、越界、版本不符和无有效核验时继续保留现场。
+- 范围：仅更新管理器任务摘要及追加状态事件，不改外部工作流、回执、素材或原会话，不触发旧任务发布、会话清理或重传；后续任务仍检查预约快照、账号与冷却。沿用现有 API、任务字段与数据库。
+- 提示契约：普通发布回合在 `qualityHold.active=true` 时限制为原提交核对；`active=false` 是已解除的历史记录，保留并继续原预约，与 `publication.validate_ready` 一致。人工已审成片的例外见 2026-10-31 章节；不得由 AI 自动将有效阻断改为 false。
+- 文件与验证：`backend/app/drama/runner.py`、`backend/tests/test_drama_concurrency.py` 及三份主文档。`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q`、`pnpm --dir frontend build`；隔离资料覆盖外部核验、重复旧占用、重启、不重复发布、活跃连接保护和无效核验。
+- 回滚：先停止队列并等待连接收尾，仅撤回本次 reconciliation 调用、方法及测试，保留任务、会话、业务资料与数据库。开发版安全重载后生效，正式安装版需重新构建。
+
+## 2026-10-28：剧集列表滚动位置恢复
+
+- 原因与实现：切换页面或剪辑路由会卸载剧集列表，返回时滚动归零。`frontend/src/drama/App.tsx` 在模块内按工作区、剧目和搜索条件记忆滚动位置，用 `useLayoutEffect` 等对应剧目数据加载完成后恢复，并随列表挂载/卸载管理滚动监听。缓存覆盖剪辑路由的组件卸载，仅保留在当前窗口页面生命周期内，不写磁盘。
+- 兼容：只调整列表浏览状态，不改 API、数据库、任务、选片或素材；现有搜索清空规则保持。README 与功能说明同步记录。开发版热更新，正式安装版需要重新构建。
+- 验证与回滚：后端全量 unittest 160 项通过，`pnpm --dir frontend build` 含 37 项测试及类型检查通过；独立临时资料、延迟加载的 Vite 桌面双主题完成 10 项位置检查，覆盖四个页面返回、跨剧独立记忆、搜索清除、资料刷新与独立剪辑路由返回。仅撤回本次 `App.tsx` 的缓存、监听、恢复及 ref 变更即可回滚，无数据迁移。
+
+## 2026-10-30：Codex 原会话连接自动恢复
+
+- 原因与实现：`WorkflowRunner._connect_task_session` 在初始化后的 `thread/resume` 写入占用错误上关闭本次失败客户端，按 1/2/4/8/15 秒退避建立新连接，最多 5 次重连；恢复后继续当前执行回合，复用 session ID、模型、权限与本次要求。适配现有 Agent 客户端接口，仅 Codex app-server 使用此恢复策略。
+- 状态与互斥：任务仍为 starting，stage 为“正在自动恢复原会话”，可选 `sessionRecovery` 保存 waiting/recovered/exhausted/cancelled/interrupted、尝试次数与时间。失败客户端关闭并解除本地登记后才等待；worker 在整个等待期间保留，同集互斥、发布资源和 has_active_work 不释放。Condition 等待可由停止立即唤醒；重启将 waiting 恢复标为 interrupted，不自动提交。
+- 归档状态：`codex_client.py` 将包含明确会话 ID 的 archived 错误分类为 `CodexSessionArchivedError`。仅在原会话 resume 失败时，runner 核对错误 ID 与 task.sessionId，并读取会话元数据确认 originator、cwd、非子会话、非临时会话与 idle/notLoaded 状态，再调用 thread/unarchive。只接受同一 ID 的成功回执，随后 resume；每次续跑仅解除归档一次，不调用模型或执行报错中的命令。`sessionRecovery.unarchive` 持久化恢复阶段、ID、时间与失败原因；中断、超时和身份不符停止且保留 result.json。
+- 提交边界：只有恢复成功才进入 turn/start；新建失败、其他错误和 turn/start 提交错误/超时都不自动重试。result.json 保留到新回合接收确认。重试耗尽回到 blocked/等待释放原会话，原会话和结果保留。不归档或删除其他客户端的会话，不改锁文件、不终止其他进程。
+- 文件与兼容：`backend/app/drama/{runner,codex_client}.py`、`backend/tests/fixtures/codex_app_server.py`、`backend/tests/test_drama_{full_access,session_recovery}.py`、`frontend/src/drama/{Automation.tsx,Automation.test.tsx,api.ts}` 及三份主文档与桌面说明。沿用任务状态、API、预约、发布队列与授权协议，新增字段可缺省，无数据库迁移。
+- 验证：后端全量 unittest、`pnpm --dir frontend build`、独立资料和本机 stdio 夹具的桌面双主题检查；包含占用自动释放、停止、超限、同集与重载保护、原要求和受限权限、错误不重放和重启；补充归档错误的真实 stdio 往返、身份与活跃保护、仅一次解除归档、回执丢失及停止。测试不连接真实模型或抖音。
+- 回滚：停止恢复并等待线程收尾，仅撤回本次连接重试、元数据和 UI 变更，保留任务、原会话和业务资料。开发版空闲后安全重载；正式版需重新构建。
+
+
+## 2026-10-30 通用 Agent 适配层
+
+- 原因：任务和程序路径绑定 Codex，现有执行器选择无法接入其他工具。本次采用统一生命周期和 ACP v1 适配，使制作、单镜返修、下载与发布队列共用原业务边界。
+- 注册：`agents.py` 集中声明 `codex`（App Server）、`qoder` / `codebuddy` / `acp`（ACP），负责发现程序、验证参数和连接快照。Qoder / CodeBuddy 默认 `--acp`；自定义 ACP 输入启动参数数组。Windows npm `.cmd` 经显式 cmd 启动，拒绝启动路径／参数中的 shell 控制字符；任务提示不进入命令行。
+- 协议：`codex_client.py` 提取 `JsonRpcClient`，Codex 子类保留现有协议；`acp_client.py` 负责 ACP `initialize`、`session/new`、`session/load` 或已协商的 `session/resume`、`session/prompt`、`session/cancel`，映射进度和单次许可到现有任务界面。历史重放和成员消息不作为当前最终结果。最终 JSON 校验状态、必填字段和字符串类型；无效结果需人工处理。断线保留会话，不自动重试执行回合。
+- 客户端能力：`acp_host.py` 提供 UTF-8 文本读写和有界终端输出。完全访问关闭时文件写入限于本剧及独立工程库，额外只读入口为显式技能文件，不提供客户端终端；Agent 自有工具的沙箱／网络隔离由 Agent 管理，任务标记 `sandbox=agent-managed`。许可按 Agent 返回的选项 ID 回复，不猜测创作选择或登录信息。终端、shim 子进程随连接清理。
+- 会话：Agent 与 sessionId 共同标识占用；任务保留执行器、路径、参数和模型快照。Codex 原会话冲突自动恢复逻辑保留；ACP 不套用 Codex writer 恢复。没有恢复能力时禁止自动制作并发布。发布账号队列、乐观锁、素材哈希、单镜范围保持。`session_cleanup.py` 只处理 Codex，不向其他 Agent 发送会话删除命令。
+- 设置/API：旧 `codexExe` 保留；GET/PUT `/api/drama/ai/settings` 新增 `multiAgentSupported`、`agentExe`、`agentArgs`、`agentConfigs: {id:{executable,args,model}}` 和各执行器 ready 状态。POST `/api/drama/ai/models` 新增 `agentExe`、`agentArgs` 用于未保存连接预览。Codex 继续只读 model/list；ACP 仅握手，返回 `connectionVerified`、能力和说明，不为目录查询建立会话或推理。模型从新建／恢复会话的 configOptions 或 models 读取，有明确模型要求但无切换接口时停止，不静默忽略。
+- 文件：上述后端文件、`runner.py`、`scheduling.py`、`api.py`、`model_catalog.py`，`frontend/src/drama/{AiModelFields,Automation,PublicationSchedules,api}`、任务界面测试，`backend/tests/{test_drama_agents.py,fixtures/acp_agent.py,serve_drama_agents_ui.py}` 及主文档和桌面说明。无新增依赖、数据库迁移、端口或剪辑协议变更。WorkBuddy 桌面版未声明支持；CodeBuddy Code CLI 为独立入口。
+- 验证：`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q`、`pnpm --dir frontend build`；独立 Vite / data-dir 桌面浅暗主题，ACP 离线握手、授权、文件／终端、模型切换、旧会话恢复与断线检查。未调用真实模型、WorkRally 或抖音；真实 Qoder / CodeBuddy 登录与工具链仍需现场联调。
+- 回滚：先停止本次新 Agent 任务并等待连接关闭，默认切回 Codex，再撤回上述变更并重建。保留应用数据库、ai-tasks、原会话、选片和素材；旧版本无法继续 ACP 任务，但原 Agent 会话仍保留。
+- 协议参考：[ACP v1](https://agentclientprotocol.com/protocol/initialization)、[Qoder ACP](https://docs.qoder.com/cli/acp)、[CodeBuddy ACP](https://www.codebuddy.cn/docs/cli/acp)、[WorkBuddy 连接器方向](https://open.workbuddy.cn/docs/connector)。
+
+## 2026-10-30：原任务衔接已采用的修订版
+
+- publication.publication_successor 是只读解析器：仅从当前工作流的明确 finalRetention 替代链定位目标，验证同剧同集、版本递增、keptPath 与新 finalVideo 一致、账号一致、成片与双版封面真实文件及哈希、最终版本可发布，并核对 00_项目管理/成片保留记录.json 的当前采用项。读取前后验证工作流和账本没有变化；不按文件名最大版本或模型 summary 切换。
+- WorkflowRunner._adopt_publication_successor 在原任务续跑、发布入队和队列准入前调用，保留原 task/session/队列顺序，原子更新 task.version 并追加 versionTransitions（fromVersion、toVersion、at、reason、最终成片路径与哈希）。空说明且替代版已就绪时跳过重复制作，有额外要求则按新基线继续制作。发布提示以当前版本为准并说明历史版本只用于核对。
+- 旧版 qualityHold 与业务工作流保持；原版已有发布/待核对状态时先核对原结果，有发布现场或账号不符时停止。schedule 快照固定版本，禁止自动换版；审看/单镜/下载任务不进入此路径。合集选择、登录、冷却、单次提交与 creator_ui 核验仍由既有发布协议处理。
+- 文件：backend/app/drama/{publication,runner}.py、backend/tests/test_drama_publication_handoff.py、frontend/src/drama/{Automation.tsx,Automation.test.tsx,api.ts} 及三份主文档、桌面说明。设置增加 publicationVersionHandoffSupported，任务增加可选 versionTransitions，沿用 API 路径和数据库，无迁移，不修改用户技能与全局配置。
+- 验证：后端全量 unittest、pnpm --dir frontend build、独立资料 Vite 桌面检查；涵盖明确替代/账本/哈希/路径/账号/旧阻断、原提交保护、定时快照、原会话直达发布与队列顺序。回滚前停止队列并等待连接收尾，仅撤回本次逻辑，保留已衔接任务的版本、会话及回执，不重置可能已提交的版本。开发版安全重载后生效，正式版需重建。
+
+## 2026-10-30：模型目录刷新与完整候选显示
+
+- 原因：AutoComplete 将已保存模型当作搜索词；目录不包含该值时，后端读取成功也看不到其他模型，刷新按钮也未展开候选。
+- 实现：`frontend/src/drama/AiModelFields.tsx` 将搜索词与表单模型值分开，聚焦或选中后恢复完整目录，仅主动输入时筛选；刷新清空搜索、聚焦输入框并展开目录。读取中和成功后的模型数量通过表单说明与 `role=status` 展示。设置、制作、预约及原会话续跑共用此字段。
+- 兼容：保留模型 ID、自定义输入、原有 Agent 连接参数和请求防抖；API、数据库与任务协议无变更，不调整用户全局配置或正在运行的任务。
+- 验证：`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q`；`pnpm --dir frontend build`；独立 data-dir 的 Vite 桌面浅暗主题检查预填值不在目录、选择后再展开、输入搜索、手填 ID、刷新与失败重试。
+- 回滚：仅撤回 `AiModelFields.tsx` 本次搜索和展开状态变更及对应说明；开发版热更新，正式版重新构建，保留应用数据与任务。
+
+## 2026-10-30：开发版剪辑引擎自动同步
+
+- 原因：开发启动器运行源码后端，而 release CLI 原先单独启动旧的打包 sidecar；两者版本可不一致，并可能同时访问同一数据目录。
+- 启动：`desktop-drama-manager/dev.mjs` 在源码服务就绪后增量构建 release CLI，传入开发端口与 data-dir 执行健康检查；失败明确报告，不强行停止其他服务。现有工作流继续使用指定 CLI 和原工程库。
+- 发现：`src-tauri/src/daemon.rs` 验证开发服务产品、版本、数据目录、实际 PID 与监督进程，在既有服务锁内登记 `daemon.json`；后端安全重载后按健康结果刷新 PID。不同目录不接入开发服务，其他活跃引擎不得覆盖；开发服务不可用且监督进程仍在时不回退打包引擎。开发进程已退出时清除其失效发现信息；CLI 不停止存活的开发服务。
+- 兼容：不改变技能、剪辑 API、项目数据库和任务协议；正式版仍使用打包 sidecar。`backend/tests/test_dev_cli_connection.py` 以隔离目录和本机夹具测试 CLI；需先构建并设置 `ZLY_TEST_EDIT_CLI`。运行中的开发版可通过当前 CLI 健康检查登记，后续启动由启动器自动完成。
+- 验证：`cargo build --release --manifest-path desktop-drama-manager/src-tauri/Cargo.toml --bin zly-edit`；设置 `ZLY_TEST_EDIT_CLI` 后运行 `python -X utf8 -B -m unittest backend.tests.test_dev_cli_connection -v`；另核对实际开发版和 CLI 返回同一 PID、版本与 data-dir。项目全量后端测试及前端构建使用既有命令。
+- 回滚：等待任务结束并关闭开发版，撤回上述启动器与 CLI 修改并重建；保留应用数据、剧目和发布记录，正式安装版另行重新打包。
+
+## 2026-10-30：成片人工审看与已审版本发布
+
+- 原因与入口：成片页原先只有播放器，无法在管理器记录人工审看。新增 `Finals.tsx`，按真实工作流登记的成片展示“标记已审”及“AI 发布”；集数列表和工作流页同步显示“已审看”。浅暗主题沿用根 Provider 和 Ant Design。
+- API：`POST /api/drama/projects/{project_id}/episodes/{episode}/finals/{file_id}/review` 接收 `workflowSha256` / `sha256`，核对本集本版、登记路径、真实文件 SHA-256、工作流乐观快照及空闲状态后原子保存 `humanReview`（source=manager_user、reviewedAt、version、path、sha256、size、mtimeNs）。保留工作流 status、stopBeforePublish、质检及历史字段；扫描仍只读。只有明确点击才保存人工审看，不冒充平台审核。
+- 发布：同路径 `/publish` 接收 `sha256`，须有仍有效的人工审看且未发布、未替代；质检阻断的人工放行规则见 2026-10-31 章节。已有该版制作任务优先继续原 task/session，否则创建发布任务。任务保存 `reviewedFinal`，原终点与要求保存在 `publicationAuthorization`。制作回合仅核对已有成片及补齐封面／文案，再进入既有发布队列；禁止重新剪辑、转写、生视频、新建或自动衔接其他版本。模型调用前与队列准入前重新核对已审快照；已有提交继续原结果核验。点击标记不会解除暂停或启动发布。
+- 展示与兼容：分集 workflow 新增可选 workflowSha256、finalFileId、humanReview、reviewState、reviewReason；分集成片也索引真实工作流登记的后期目录成片，FileRef.sha256 为实际摘要。状态 reviewed 是管理器显示值；旧工作流和任务继续兼容，设置增加 finalReviewSupported；不迁移数据库，不修改外部技能或全局配置，剪辑与预约 API 保持。
+- 文件：`backend/app/drama/{final_review,library,runner,api}.py`、`backend/tests/test_drama_final_review.py`、`frontend/src/drama/{Finals.tsx,Finals.test.tsx,App.tsx,api.ts,drama.css}` 和三份主文档／桌面说明。
+- 验证：`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q`；`pnpm --dir frontend build`。独立 data-dir、Vite 桌面浅暗主题验证标记→侧栏同步→发布按钮启用→任务页，覆盖哈希／路径／工作流冲突、质检／发布／替代保护、旧会话续跑和发布前失效；不调用真实模型或发布平台。
+- 回滚：先停止本次已审发布并等待连接收尾，仅撤回上述变更并重建。保留 humanReview、reviewedFinal、原会话、成片与回执，不把可能已提交的作品重置为未发布；开发版后端空闲后安全重载，正式版需重建。
+
+## 2026-10-31：人工审看优先于 AI 质检阻断
+
+- 原因：`assert_reviewable`、发布队列和 AI 提示均阻断 `qualityHold.active=true`，人工无法决定采用已有成片。现将质量意见与文件／发布现场检查分离，成片页保留提示并允许“标记已审”→一键“AI 发布”，不增加二次确认。
+- 审看：`final_review.REVIEWABLE_STATUSES` 增加 `needs_revision`；质检阻断不再是审看或已审发布的拒绝条件。人工审看原子保存的 `humanReview` 可选增加 `qualityOverride={status, reason}`，保留 `qualityHold`、工作流状态、停止发布标记及报告。原路径、SHA-256、工作流乐观锁和同集互斥保持。
+- 队列：`final_review.validate(task, state=...)` 返回已审快照是否有效；`publication.validate_ready(state, task=...)` 和 `cover_candidates` 仅为携带匹配 `reviewedFinal` 且真实成片哈希仍相同的任务放行质检与待修订状态。入队和准入均重检；普通制作与预约不因工作流中存在 `humanReview` 自动获得放行。已提交任务仍核对原结果，不重复上传。
+- AI 与界面：原会话提示明确人工对成片质量的最终决定，保留质检原记录；技能质量预检仍拒绝时使用已配置浏览器工具继续本版发布和真实核验，不修改外部技能。成片页以 Ant Design warning Alert 展示质量意见，人工通过后显示“人工已放行，质检意见已保留”；侧栏与工作流同步显示已审看。缺失文件、越界、成片变化、已发布／替代及同集占用不属于质量放行；账号、合集、登录验证、冷却与单次提交继续检查。
+- 文件与兼容：`backend/app/drama/{final_review,publication,library,runner}.py`、`frontend/src/drama/{Finals.tsx,App.tsx}`、对应审看测试和 `backend/tests/serve_drama_final_review_ui.py`，同步三份主文档和桌面说明。API 路径不变，`qualityOverride` 为可选数据，无数据库迁移，不修改全局配置。
+- 验证：`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q`；`pnpm --dir frontend build`；隔离 data-dir 的 Vite 桌面浅暗主题检查质检提示、人工标记、侧栏已审、发布任务和原提交保护，不连接真实模型或发布平台。
+- 回滚：停止相关任务并等待连接收尾，撤回本节代码并重建；保留人工审看／放行记录、已审快照、原会话、成片与回执。开发版后端空闲后安全重载，正式安装版重新构建。
+
+## 2026-11-01：未提交的发布前暂停让出队列
+
+- 原因：`publishQueue.attempted` 表示发布 AI 回合已提交，不足以证明平台发布按钮已点击；截图工具等发布前暂停被误判为未知提交，旧 `held` 永久阻塞后续自动发布。
+- 实现：`publication.paused_before_submission` 只认可正常暂停、无待回复请求，且本集／本版本／账号／本轮时间匹配的 `existing_chrome_extension` 回执，要求工作流和回执仍为 `publishing`、回执处于 `awaiting_browser_action`，明确 `publishClicked=false` 和整数 `publishClickCount=0`，无验证／提交证据。`runner` 在回合收尾、启动、刷新和排队重查时转为既有 `paused`，保存可选 `releaseReason=not_submitted`、`releasedAt` 并唤醒等待者；空闲重查保护任务及同会话的活动连接。
+- 保留：原任务状态、暂停原因、会话、草稿及工作流／回执不修改；旧任务不自动续跑，后续发布继续原会话。续跑重新排队清除让位元数据。已点击、验证中、未知提交、异常中断、旧轮／缺失／越界／身份冲突证据仍占位。
+- 文件：`backend/app/drama/{publication,runner}.py`、`backend/tests/test_drama_concurrency.py`、`frontend/src/drama/{Automation.tsx,Automation.test.tsx,api.ts}`。API、状态枚举、数据库和技能兼容，无迁移；任务页区分“发布前暂停，已让出队列”与“发布现场已保留”。
+- 验证：后端全量 `python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q`，`pnpm --dir frontend build`，隔离资料的 Vite 桌面浅暗主题检查。
+- 回滚：停止相关排队并等连接结束，仅撤回本次判断、界面与测试后重建；保留任务、原会话、成片和发布证据。开发版安全重载后生效，正式版需重新构建。
+
+## 2026-11-02：人工确认外部已完成的发布
+
+- 原因：用户已在浏览器完成发布，AI 因缺少截图等核验材料保持 `held`，后续发布永久等待。增加显式人工确认，不依赖模型、浏览器、截图或成片仍在本地。
+- API：新增 `POST /api/drama/ai/tasks/{task_id}/mark-published`，请求含 `version`、`expectedUpdatedAt`，可选 `url`、`note`。仅允许进入发布阶段的空闲发布任务；检查版本、任务时间、工作流归属、原工作区、账号、同集及同会话活动连接、已替代版本和路径边界。活动或收尾返回 409，需先停止；冲突不覆盖原状态。
+- 状态：`manual_publication.ManualPublicationMixin` 在本集 `07_质检/抖音发布/` 写唯一的人工确认 JSON 回执，在工作流 `publication.manualConfirmation` 与任务 `manualPublication` 保存 `source=manager_user`、剧目/集号/版本、原任务 ID、账号、确认时间、可选链接/备注及旧状态；工作流与发布状态设为 `published`，任务 `completed`、队列 `done`，通知等待者并释放同版本的空闲旧占位。原 `publication.receipt`、`verification`、冷却、质检与素材记录保留。
+- 恢复：`publication.confirmed` 接受原 `verified` 或有效人工记录；`verified` 仍只代表原 creator_ui 核验。保存工作流后、保存任务前中断，可在重试、启动或队列重查时恢复；重复确认不另写回执。人工完成任务禁止续跑发布，保留原会话和缓存，不进入自动会话删除。
+- 界面：任务页用 Ant Design Alert/Button/Modal/Form/Input 展示“手动标记已发布”，链接及备注可空；确认后显示“已发布（人工确认）”和时间、账号，刷新集数与工作流。继承根级主题。执行中及制作阶段不显示人工完成入口。
+- 文件：`backend/app/drama/{manual_publication,publication,runner,session_cleanup,api}.py`、`frontend/src/drama/{Automation.tsx,api.ts,App.tsx}` 及相应测试和发布 UI 夹具。新增字段可选，既有任务、剪辑/定时协议兼容，无数据库迁移，不修改外部技能与全局配置。
+- 验证：`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q`；`pnpm --dir frontend build`；`serve_drama_publication_ui.py --manual-publication --port 7881` 配合独立 data-dir 的 Vite 桌面浅暗主题检查，覆盖确认→已发布→后续队列继续、幂等/重启、活动连接与原记录保护，不调用真实模型或发布平台。
+- 回滚：先停止相关排队并等待连接收尾，仅撤回本次实现后重建；保留已写人工确认与实际发布记录，不能把已发布作品重置为未发布或自动重传。开发版任务空闲后安全重载，正式版重新构建。
+
+## 2026-11-02：未提交表单恢复与浏览器截图归档
+
+- 原因：已上传但未点击发布的表单，在截图保存依赖画图授权超时后暂停，临时标签随回合结束丢失；旧提示把恢复上传误作重复提交，反复返回 `awaiting_original_form`。
+- 实现：新增 `backend/app/drama/publication_recovery.py`。只在本版工作流/回执均为日常 Chrome `publishing`、明确 `publishClicked=false` 和整数 `publishClickCount=0`、无提交/验证/核验/不确定证据、剧目/集号/版本/账号匹配时生成恢复依据；核验本集回执路径、原回执哈希、原/现成片路径及真实 SHA-256。质检阻断仍须绑定本任务有效版本与哈希的 `reviewedFinal`，保留原意见。
+- 浏览器合同：先定位原表单，检查首页“继续编辑”及草稿；空白草稿不算恢复。AI 重新核对账号和作品管理，只有原表单/草稿确实不能恢复且平台没有本集时，才按既有授权恢复本版上传与表单。原意图/回执保留并追加实际恢复观察，不再 `publish --execute`、初始化、改版或生成素材。已点击、验证中、提交不明或核验终态不自动上传。
+- 截图与现场：提示优先使用当前浏览器标签 `screenshot` 原始字节，在同一工具会话直接落盘并目视检查；不要求打开画图，不构造 data: 页面，不绕过实际权限拒绝。返回暂停前对表单/验证标签 `markHandoff()` 并保存真实 URL/标签 ID，下一回合重新发现定位。
+- 执行器：`runner._run` 在已取得的同一发布资格内，对 `awaiting_original_form`、`awaiting_pre_publish_evidence`、`publishing_before_submit`、`publication_evidence_tool` 的正常暂停最多自动继续原会话一次；保留浏览器占位，不重新排队。`automation.publicationRecovery` 可选保存次数、状态、恢复依据与上次原因；重启不自动重放，手动补充说明、登录、待回复交互、权限拒绝和异常中断不触发自动恢复。原发布前让位规则不变。
+- 文件与兼容：`backend/app/drama/{publication_recovery,runner}.py`、`backend/tests/test_drama_publication_recovery.py` 及三份主文档；API、既有状态枚举、剪辑/预约协议不变，无数据库迁移，不修改用户技能或全局配置。
+- 验证：`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q`；`pnpm --dir frontend build`；隔离测试覆盖同会话恢复、单次恢复额度、已点击/验证码/不确定/身份与哈希冲突保护，当前日常 Chrome 实测截图字节可直接落盘。真实作品仅按用户已指定的 S01E19 v016 授权续跑。
+- 回滚：停止本次发布连接并等待收尾，撤回本节代码后安全重载或重建；保留原意图、恢复观察、成片与真实发布记录，不把已提交作品重置或重传。
+
+## 2026-11-02：发布封面来源选择
+
+- 原因与入口：第 18、19 集实际发布已使用抖音推荐图，旧管理器仍以本地双图作为入队和预约前提。工作流 Drawer、成片页、定时预约及发布前续跑增加原生 Ant Design Select，支持“本地封面（缺失时 AI 生成）”与“抖音 AI 智能推荐首图（横、竖封面）”，沿用根级双主题；任务显示实际保存的选择。
+- API 与数据：`POST /ai/tasks`、`POST /ai/publish-schedules`、成片 `POST .../finals/{file_id}/publish` 增加 `coverSource=local|douyin_recommended`（缺省 local）；`POST /ai/tasks/{id}/resume` 可选同字段，仅未尝试发布的非预约制作/发布任务可切换。`GET /projects/{id}/publish-options` 支持同名 query。`/ai/settings` 返回 `coverSourceSelectionSupported=true`，前端缺标识时禁用推荐选项并拦截提交。任务 JSON 持久化来源，推荐预约快照额外固定来源，原请求、任务和本地封面快照无需迁移。
+- 执行：`publication.validate_ready` 在明确推荐模式下允许已完成成片无本地双图入队，保留质检或有效人工审看、成片路径/哈希验证。预约快照仅固定该版成片和工作流/账号，`autoCovers=false`、`needsCoverPreparation=false`；缺本地图不触发提前模型调用或付费补图，到点后使用原发布队列。改期/重启保留来源，快照变化停止；来源选择不解除待发布终点，也不改变 Chrome 互斥、原 session、冷却、提交核验或已审成片边界。
+- 平台合同：推荐首图是明确的本次用户选择，优先于项目/历史本地封面默认值。制作阶段只准备成片、文案和账号；发布阶段从“AI智能推荐”选第一张同图，分别应用并保存 3:4 竖版、4:3 横版，目视检查人物、文字、裁切并读回实际结果。`publishing.coverSelection` 与回执 `formObservation.coverSelection` 如实记录方法、序号 1 和双方向结果；只有真实完成选图才登记 `selected_creator_ui`。旧技能仍要求本地双图时保留真实预检结果，使用已有浏览器工具执行，不伪造本地文件/哈希、不修改技能。推荐不可用或单方向无法完成时暂停，不自动换图或生成图片；有提交迹象只核对原结果。
+- 受影响文件：`backend/app/drama/{api,runner,publication,final_review,scheduling}.py`、`frontend/src/drama/{api.ts,Automation.tsx,Finals.tsx,PublicationSchedules.tsx}`、成片/预约/前端测试及 `serve_drama_final_review_ui.py`；同步主 README 和功能指南。数据目录、端口、数据库及本地剪辑协议保持。
+- 验证命令：`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q`；`pnpm --dir frontend build`。隔离回归覆盖无本地双图入队、预约不提前补图、到点发布、原会话切换与已尝试后拒绝、来源持久化/API 枚举、质检/成片哈希/账号快照保护；UI 使用 `serve_drama_final_review_ui.py --recommended-covers --port 17887` 与 Vite 开发页面检查桌面浅暗主题，不调用真实模型或发布平台。
+- 回滚：停止相关执行并等连接收尾，仅撤回本节所列实现后安全重载或重建。旧代码不识别推荐模式，未完成的推荐任务须保留并人工核对；不得重置已发布状态、删除回执/会话/素材或重复上传。正式安装版需重新构建才包含本功能。
+
+## 2026-11-03：JSON 文档语义展示与集数发布入口
+
+- 原因：资料页直接展示 JSON 难以阅读；集数过多时原侧栏按钮被 flex 压缩，单集预约也必须先勾选。`Documents.tsx` 接入 `JsonDocument.tsx`，默认以 Ant Design Descriptions／Table 展示业务字段、状态、模型及嵌套进度，长表分页，技术字段折叠，保留未知字段、原文切换与解析失败回退，不推断未记录的发布结果。
+- 前端状态：`EpisodeList.tsx` 管理按需批量模式与 Shift 范围锚点，App 保留批量选择，并以独立 `scheduleEpisodes` 固定本次 Drawer 的作用范围。单集顶部、行更多菜单和右键菜单均进入已有预约 Drawer；单集操作与取消 Drawer 不改写已有批量选择，确认预约仍调用原 `/ai/publish-schedules`。筛选保留选择并显示筛选外数量，每批上限 100 集，超限明确提示；清空／退出可撤回选择。
+- 布局：只有 `.dm-episode-list` 参与收缩并独立滚动，搜索、工具栏和底部操作区不收缩；窄桌面集数栏保持足够宽度。原有按工作区／剧目／搜索记忆滚动位置继续使用，菜单与文档沿用根 Provider 的浅暗主题。浏览和查看文件不启动 AI 或发布。
+- 受影响文件：`frontend/src/drama/{App,Documents,JsonDocument,EpisodeList,PublicationSchedules}.tsx`、`drama.css`、新增 `JsonDocument.test.tsx`／`EpisodeList.test.tsx` 及现有主文档、桌面使用说明。无依赖新增、API／数据库／任务／资料格式迁移，不改用户技能或应用配置。
+- 验证：`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q`、`pnpm --dir frontend build`。后端 259 项完成（跳过 6 项），前端 62 项通过；独立 data-dir、API 17883／Vite 15183 的 125 集夹具验证桌面双主题、原文／异常 JSON、Shift 连选、100 集上限、筛选外选择、菜单单集作用域、取消保留选择、滚动恢复和本地模拟预约提交，不访问真实模型或抖音。
+- 回滚：只撤回本节前端组件、样式、接入与对应测试，恢复原文展示和旧选择入口后重建；保留既有未提交修改以及全部剧目、选片、任务、会话与数据库。开发版热更新，正式安装版需另行构建安装包。
+
+## 2026-11-03：发布连接恢复
+
+- 原因：旧逻辑对 writer 占用只重连五次，持续占用后要求用户到另一客户端释放／归档，导致程序内发布无法继续。本节更新此前“持续占用不建立恢复会话”的处理；普通制作、下载、单镜返修及正常原会话续跑保持原协议。
+- 连接协议：发布阶段 `thread/resume` 的占用重试耗尽后，由 `publication_session.py` 核对原 ID、创建来源、cwd、非子／临时会话、无其他任务引用和 idle/notLoaded 元数据，再以 `thread/turns/list` 确认最新持久回合为 completed。核对工作流账号与发布队列、现有交付哈希后，`thread/fork` 使用明确 lastTurnId、excludeTurns、deferGoalContinuation，从已结束历史恢复一次连接，不自动继续旧 goal。恢复响应必须为同剧目录的新 idle 会话，forkedFromId 必须匹配来源；再次检查源回合与交付快照，随后才提交本任务本集本版的发布回合。
+- 持久化：task.json 新增可选 `publicationSessionRecovery`，记录 state、sourceSessionId、sourceTurnId、requestedAt、sessionId、snapshot、时间与错误。发送恢复请求前保存 requestedAt；超时或错误不重放。确认恢复 ID 后立即保存为当前 task.sessionId，原 ID 和原会话保留；后续继续此恢复会话，且开始回合前检查来源没有新活动。停止／重启保留记录，不自动提交或重复 fork；原回合未结束、身份冲突、文件变化、协议不支持时在本程序显示原因。
+- 发布行为：队列、账号、版本、人工审看、预约快照和已有提交的只读核验继续生效；恢复协议只建立连接，不新建管理器任务或执行平台提交。随后的执行回合按原工作流和真实浏览器记录继续单次发布及核验。缺失标题／描述可按本集既有剧本及项目规范在原技能中补齐，预约已有文案直接复用。
+- 界面：状态卡旁显示主操作“继续发布”，沿用现有 resume API，空说明即可继续；“手动标记已发布”放入 Ant Design 辅助菜单，不再作为主流程提示。旧 blocked writer 任务重载后更新提示。完全访问和审批协议保留，不修改用户技能、全局配置、锁文件或外部客户端。
+- Chrome 许可：真实续跑另发现 `cua_repl` 的 `Allow Codex to use Google Chrome?` 空表单没有 URL，旧网站许可匹配无法处理。`approvals.py` 在完全访问既有入口下仅识别此 serverName、完整消息和空表单，自动回复并记录“按完全访问设置允许”；其他应用、额外语句、URL 授权、含字段／必填项及登录验证继续等待，限制模式不启用。协议夹具验证新建及续跑均无需人工处理此许可。
+- 推荐封面兼容：`publication.recommended_cover_prompt` 区分仅文案保存与 covers 的本地图验收。复用本版真实文案草稿，只更新本版 publishing 文本，可调用已存在的无图保存函数，covers 保留真实空值；不伪造图片、哈希、页面选择或发布结果，不改用户技能。原意图、预检与平台核验规则保持。
+- 尚未完成：真实试跑确认外部 App Server 的 Browser access host 不可用，日常 Chrome 在 Codex 桌面会话中可见，但未提供给管理器的外部执行器；原生窗口尝试又因 Windows 当前 URL 无法可靠识别被 Computer Use 停止。已撤回该原生窗口降级提示，不重复尝试、不转用其他技术规避 URL 核验、不复制桌面会话的浏览器执行身份。浏览器执行通道仍需正式接入；真实任务保留 blocked，未上传或发布，不以会话恢复或本地模拟作为发布验收。（2026-11-04 已定位真因为后端进程血统未继承浏览器访问宿主，并加入队列预判，见同日期章节。）
+- 文件与兼容：`backend/app/drama/{publication_session,runner,approvals,publication,publication_recovery}.py`、`backend/tests/{test_drama_session_recovery,test_drama_full_access,serve_drama_publication_ui}.py`、stdio 夹具、`frontend/src/drama/{Automation.tsx,api.ts}` 与相关测试及说明。settings 增加只读 `publicationSessionRecoverySupported`，API 请求格式、数据库、剧目资料格式兼容，无依赖新增。
+- 验证：后端全量 `python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q` 266 项完成（跳过 6 项）；连接恢复、权限、发布恢复及预约专项 66 项通过；`pnpm --dir frontend build` 的 62 项前端测试、TypeScript 与生产构建通过。`serve_drama_publication_ui.py --writer-conflict --port 17884` 配合独立 data-dir／Vite 15184 桌面浅／暗主题，验证状态卡主操作、辅助菜单、空说明续跑、停止保留及模拟核验后放行下一集；夹具不访问模型或抖音。另通过真实 Codex App Server 核验已有任务可从写入占用恢复到执行中，平台发布结果仍以真实回执为准。
+- 回滚：等待相关连接收尾后仅撤回本节恢复模块、接入、界面及测试；保留全部任务、来源／恢复会话 ID、发布回执和素材。已保存的恢复会话仍可按原 resume 协议继续。开发版后端空闲后安全重载，正式安装版需重新构建。
+
+## 2026-11-03：浏览器宿主故障接管
+
+- 原因：发布执行器明确缺少 Browser access host 时，反复运行相同外部连接无法取得桌面浏览器宿主；原生窗口控制也不能代替可靠的网址核验。本次修正故障后的主操作，独立自动浏览器通道仍未接通。
+- 交互：仅 Codex、publication 阶段、held 队列且明确返回宿主不可用的暂停任务显示“在 Codex 桌面继续”。准备操作读取同版工作流，核对人工审看、成片哈希、队列账号、其他浏览器占用和原会话 UUID，返回原聊天深链及完整续跑指令。用户复制并打开后须在原聊天发送；程序不自动发送消息、创建／分叉聊天或替换浏览器身份。登录、验证码和权限拒绝仍沿用原处理。
+- API：新增只读 `GET /api/drama/ai/tasks/{id}/publication-handoff`，返回 `taskId/threadId/expectedUpdatedAt/url/prompt`；`POST` 同路径只接受 `expectedUpdatedAt/sessionId`，重新校验后通过系统注册的 `codex://threads/<uuid>` 打开原聊天。调用方不能提供任意 URL；陈旧版本或会话返回 409。打开失败不更改任务、工作流、发布回执和队列，不启动执行回合。既有 resume、确认与回执刷新协议兼容，无数据库或资料迁移。
+- 队列与结果：接管保留原 held 队列，只有既有真实 creator_ui 回执核验后才由 `refresh_tasks` 结束原任务并放行下一集。打开聊天、复制指令及 Codex 回合结束均不视为发布成功；已有提交迹象仍只读核验，不重传。
+- 文件：`backend/app/drama/{publication_handoff,runner,api}.py`、`frontend/src/drama/{Automation.tsx,api.ts}`、对应后端／前端测试和三份主文档。不修改用户技能、全局配置或浏览器安全设置。
+- 验证命令：`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q`、`pnpm --dir frontend build`。后端 263 项完成（跳过 6 项），前端 64 项测试、TypeScript 和生产构建通过。接管专项使用临时 data-dir 与模拟系统打开函数，核对指令保留、陈旧输入、文件变化、账号冲突、并发占用及真实回执后原任务收尾；不调用模型、抖音或真的打开 Codex。首次回合 Computer Use 因无法可靠确认 Windows 浏览器 URL 而停止，新增入口的完整桌面交互检查仍待完成；同日后续回合使用当前 Codex 桌面的正常 Chrome 扩展通道完成本集单次发布，未使用原生窗口或复制执行身份。
+- 回滚：仅撤回本节模块、API、界面与对应测试并重建，保留所有用户既有改动、任务、原聊天 ID、队列、成片和回执；原后台续跑协议继续可用。开发版后端空闲后安全重载，正式安装版需另行构建。
+- 开发服务核对：真实 `S01E21 v016` 的 GET 接管预览返回原任务、原会话深链及本版指令，当时任务仍为 `blocked/browser_connection`、队列 `held`，未调用 POST 打开。后续在当前桌面聊天单次提交后，作品管理显示“已发布”、目标合集显示第21集“通过”，经原技能记录真实 creator_ui 结果；再次 GET tasks 后原任务为 `completed/发布核验完成`、队列 `done`、原 sessionId 保留，未重复执行发布。该实测不代表外部 App Server 的独立浏览器宿主已接通。
+
+## 2026-11-04：浏览器通道缺失时不再重复烧发布回合
+
+- 原因：接管入口只处理已经阻断的任务，队列里排在其后的每一集仍会各自启动一个发布回合、拿到同样的宿主缺失再阻断，既耗时又消耗额度。真因是后端进程的血统：开发版经 `启动漫剧管理开发版.bat` → `desktop-drama-manager/dev.mjs` → Tauri `--entrypoint backend/drama_main.py`，正式版由桌面壳分离启动，都不在 Codex 桌面的进程树内，因此没有继承浏览器访问宿主三件套。
+- 只读探测证据（临时脚本放在已忽略的 `tmp/`，验证后删除；仅列标签页，不上传不点击）：`BROWSER_USE_ACCESS_EXECUTOR_ID`／`_PIPE_PATH`／`_VERIFYING_IDENTITY` 中 EXECUTOR_ID 的形态决定是否放行。任何 `ChatGPT.exe` 子进程（实测 powershell、python、`codex.exe app-server`）继承的都是两段式 `["<appInstanceId>","native-browser-plugin"]`，向 browser-service 请求即返回 `Local browser use is disabled in Work settings`；只有桌面自身的 `node_repl.exe` 执行器持有三段式 `["<appInstanceId>","<orgId>","user-..."]`，同一条命名管道实测可只读列出 5 个真实标签页。结论：在已登录 Codex 桌面的会话终端里重启后端只会得到 `native_plugin` 身份、仍被拒；取得 `user` 身份只能搬运其他执行器的环境变量，属项目红线，本次不实现也不提供任何旁路。
+- 判定：新增 `backend/app/drama/browser_host.py`，只做只读判断且不改环境、不写日志、不复制身份——`browser_host_available()` 核对三件套齐全，`executor_scope()` 把 EXECUTOR_ID 归类为 `absent`／`native_plugin`／`user`／`other`，`browser_channel_blocked()` 识别中英文两种来源的拒绝措辞——英文 `The browser access host is unavailable`、`Local browser use is disabled in Work settings`，以及 Codex 按会话语言回写的中文「浏览器访问宿主仍不可用／缺失／未继承」（登录失败、验证码、「宿主已接通」不算）。
+- 队列：`runner.py` 用进程内 `browser_outage_at` 记录由真实回合证明过的阻断，仅当任务 `stage == browser_connection` 且消息命中上述措辞时写入。该标记只在当前后端进程有效，重启后第一个发布任务仍实际尝试一次，避免把外部临时故障永久化；已记录且 `executor_scope() != 'user'` 时，publication 阶段的 Codex 发布任务在拿到槽位前直接置 `blocked/browser_connection` 并把队列改为 `held`，不启动回合、不上传、不提交，提示走「在 Codex 桌面继续」。继承到 `user` 授权后预判自动失效，恢复既有后台发布；`held` 仍由既有 `_reconcile_publication_holders` 与真实回执收尾，不放行下一集。
+- API 与界面：`GET /api/drama/ai/settings` 响应新增只读 `browserHost.{available,scope,missingKeys,outageAt}`。AI 设置弹框在 Codex Agent 下按 scope 显示提示条，分别说明「本后端进程没有可用的浏览器访问授权（absent／other）」「桌面尚未对管理器放行本地浏览器使用（native_plugin）」「已继承桌面用户级授权（user）」及其处置；文案不再承诺重启后端即可接通通道。接管指令改为优先在本聊天用正常 Chrome 扩展通道单次提交本版并按技能登记真实回执，再用 scope 说明管理器后台通道（absent／native_plugin／user）的判定与恢复条件；仍不新建或分叉聊天、不与其他执行器共用／复制浏览器访问身份、不用原生窗口绕过网址核验、不修改用户技能与全局 Codex 配置。
+- 文件与兼容：`backend/app/drama/{browser_host,runner,publication_handoff}.py`、`backend/tests/test_drama_browser_host.py`、`frontend/src/drama/{Automation.tsx,api.ts}` 与三份主文档。settings 与接管响应只新增只读字段，任务／队列／工作流资料格式、数据库、API 请求体和依赖均无变化。
+- 验证：`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q` 274 项完成（跳过 6 项），`pnpm --dir frontend build` 的 65 项前端测试、TypeScript 与生产构建通过。新增专项 11 项覆盖三件套判定与逐键缺失、四种 scope 归类（含干净环境为 `absent`）、中英文拒绝措辞命中而登录失败／「宿主已接通」不命中、中文措辞下接管资格仍成立、三种 scope 下首个回合都真实执行、阻断消息只由 `browser_connection` 记录、预判命中时不调用 `_launch` 即置 `held` 且工作流文件未变、任务消息保留宿主原文与接管入口、桌面策略拒绝同样持有、`user` 授权永不预判、review／production／非 Codex 不预判、settings 汇报 scope／missingKeys／outageAt；夹具使用仓库 `tmp/` 下的临时 data-dir 与 `_launch` 模拟，不调用模型、抖音或 Codex，也不产生真实发布。
+- 回滚：撤回 `browser_host.py`、`runner.py` 的 outage 记录与槽位预判、settings 的 `browserHost`、接管文案、界面提示条与对应测试后重建即可；任务、队列、人工审看、成片与回执全部保留，既有 resume／handoff 协议不变。开发版后端空闲后安全重载，正式安装版需重新构建。
+- 真实回合实测（`S01E22 v016`，任务 `c02e791d…`，原会话 `01a1a456…`，账号 tiana16919，独立于单测）：重启后端加载新代码后 `browserHost` 返回 `available:false / scope:absent / missingKeys=三件套全缺 / outageAt 空`，确认是进程血统没继承宿主而不是通道降级。第一次「继续发布」按设计仍真实启动 Codex 回合，约 44 秒后回到 `blocked/browser_connection`＋队列 `held`，`outageAt` 记为 `2026-11-04T13:14:00+08:00`；第二次「继续发布」在同一进程内秒级直接落到预判阻断文案，任务事件流没有新的模型回合、`publishQueue.attempted` 保留第一次的痕迹、工作流与素材未变，回合消耗归零得到实证。全程未上传、未提交、未改账号或合集。
+- 实测暴露并同日修复的缺陷：Codex 实际回写的是中文「当前执行器的浏览器访问宿主仍不可用」，而 11-03 的接管判定和前端 `needsDesktopPublication` 都只匹配英文原句，导致 `GET /publication-handoff` 返回 400、「在 Codex 桌面继续」对真实阻断任务根本不出现，`_note_browser_outage` 也不触发。改为中英文措辞共用一份判定（后端 `HOST_UNAVAILABLE_HINTS`、前端 `browserChannelBlocked()`），并补后端措辞与接管资格用例、前端中文措辞用例；修复后同一任务 `GET /publication-handoff` 返回 200 并带原会话深链。
+- 遗留：管理器侧自动浏览器通道仍受 Codex 桌面对外部执行器的放行策略限制，本轮未能确认桌面侧存在可授予外部执行器的设置入口；两次实测都只验证阻断与预判，本版仍未发布，需桌面会话写入真实 creator_ui 回执后由 `refresh_tasks` 收尾。在此之前阻断任务的既定路径仍是「在 Codex 桌面继续」，只有真实回执才算发布完成。界面提示条的完整桌面（浅／暗主题）交互回归本轮未做，仅有单测与生产构建。
+
+## 2026-11-04：管理器自有 Chrome 发布通道
+
+- 原因与边界：此前管理器发布依赖 Codex 外部执行器的浏览器宿主，后端进程血统拿不到桌面授权。本版新增管理器自己的有头 Chrome 通道：沿用用户已扫码登录的独立配置目录（`%LOCALAPPDATA%/com.zly.dramamanager/publish-chrome`，CDP 端口写 `publish-chrome.cdp-port`，默认 9333），通过原始 CDP 驱动创作者中心，只做发布、不承担制作；不复制桌面执行器身份，不修改用户技能与全局 Codex 配置。
+- 流程：成片页“管理器发布”先核对本版人工审看、工作流、账号、冷却与发布队列；`backend/app/drama/browser_channel.py` 的 `prepare` 上传成片，填写标题、简介、话题、合集与“内容由AI生成”声明，打开封面编辑器选择“AI智能推荐”第一张，同图分别应用 3:4 竖封面与 4:3 横封面，读回并保存截图，停在发布按钮前，任务为 `needs_user/等待你确认发布`。用户点击“确认发布”后 `publish` 重新核对表单，只点击一次并先写 `clickAttemptedAt/publishClickCount=1`；随后保存点击后截图、等待提交、打开作品管理核对标题与状态，写管理器回执并更新工作流 `publication`。已有点击记录、出现安全验证或核验失败时绝不再次点击，转人工核对。
+- 数据：准备记录 `02_分集制作/{episode}/07_质检/抖音发布/{episode}_管理器发布准备_{prepId}_{version}.json`，回执 `{episode}_管理器发布记录_{version}.json`，人工确认回执 `{episode}_人工确认发布_{version}_{uuid}.json`。任务使用 `publishChannel:'manager'`、`browserPreparation` 与既有 `publishQueue` 状态；人工确认限发布阶段、版本与更新时间匹配、无活动 worker，保留自动核验证据，写 `source:'manager_user'` 真实回执并释放队列。账号、冷却、单次提交与真实回执规则沿用。
+- API 与界面：`POST /projects/{id}/episodes/{episode}/finals/{file_id}/publish-manager`、`GET /ai/browser-channel`、`POST /ai/browser-channel/launch`、`POST /ai/tasks/{id}/browser-prepare|browser-confirm|browser-abandon`、`POST /ai/tasks/{id}/mark-published`。成片页显示通道登录/运行状态和“管理器发布”；任务卡显示准备进度、确认、放弃、重新准备及队列状态，沿用 Ant Design 与根级双主题。旧 Codex 发布、人工登记、预约与本地剪辑协议不变，无数据库迁移。
+- 真实实测（`S01E69 v001`）：专用 Chrome 登录身份为 我是李铁柱 / 抖音号 tiana16919；发布页标题、简介、4 个话题、合集、AI 声明和双封面均读回通过，15:56:12 在用户明确确认后只点击发布一次。自动核验因作品管理把标题与简介渲染在同一叶子节点、旧匹配要求节点文本等于标题而在 15:58:16 误判超时；现场截图已显示新作品“审核中”，改为按标题前缀匹配叶子并在同一行读取状态。人工刷新作品管理后确认作品数 103、发布时间 2026-11-04 15:56、状态“已发布”、封面为 AI 推荐第一张，16:00:37 经 `mark-published` 写入 `manager_user` 回执并释放队列；全程未再次点击发布。同日修正任务卡：已有 `manualPublication` 时显示“已发布（人工确认）”，不再保留“发布结果待人工核对”和“打开发布 Chrome”。
+- 文件：`backend/app/drama/{browser_channel,manager_publication,manual_publication,publication,runner,api}.py`、`backend/tests/test_drama_{manager_publication,manual_publication}.py`、`frontend/src/drama/{Finals,Automation,api}.tsx|ts` 与对应测试。验证：后端全量 unittest 281 项完成（跳过 6 项），前端 build 的 66 项测试、TypeScript 与生产构建通过；真实 Chrome 流程按上述实测，不以模拟结果冒充 `creator_ui`。
+- 回滚：停止发布线程并等待 Chrome 空闲，撤回本节通道、任务接入与界面后重建；保留准备记录、截图、人工确认回执、工作流与实际发布结果，不重置已发布状态、不重复上传。开发版安全重载，正式版需重新构建。
+
+## 2026-11-05：发布队列只保留真实占用
+
+- 原因：旧规则把「任意其他发布任务的 `publishQueue.state ∈ {held, running}`」和「队列 order 更小」都当作阻塞条件，于是一笔准备失败且从未点击发布的旧集（实例：《摸鱼Online》S01E04，`blocked/管理器发布准备失败`、`attempted=false`、准备记录 `state=failed`）会无限期占住共用 Chrome，把用户刚点击发布的 S01E24 挡在队列里。用户明确要求：点击发布即代表要马上发布当前集，不被前序历史任务阻断。
+- 实现：新增 `WorkflowRunner._holds_publication_channel(other)`、`_turn_proved_no_submission(other)` 与 `_publication_blocker(tasks, task)`，把阻塞条件收敛为「当前进程的真实占用」——`state=running`、该任务仍在 `workers`/`clients` 中连着执行器、`attempted=true` 且磁盘工作流拿不出「从未提交」的证据（`publication.status` 为空且无点击记录即视为未提交，由 `_turn_proved_no_submission` 判定）、或管理器通道存在活跃准备记录（`LIVE_PREPARATION_STATES = {preparing, awaiting_publish_confirm, publishing, unverified}`）。`runner._wait_for_publication` 与 `manager_publication._manager_wait_slot` 改用 `_publication_blocker`，`publish_final_with_manager` 的「立即准备还是排队」判定也换成真实占用。**按 `order` 比较的 `earlier` 公平排队仍保留**：无人占用浏览器时，已在排队的集数仍按发起顺序前进。
+- 中途发现的设计错误：第一步连同 `earlier` 一起删除，并发保护用例当场报 6 个失败（`test_stopping_active_publication_keeps_unknown_submission_reserved` 的 `publish_calls` 由 1 变 2，即两集同时向平台提交），据此加回 `attempted` 维度；第 29 项 `test_same_account_queues_and_automatically_resumes_original_sessions` 仍时快时坏（run1 失败 / run2 通过），定位为取消 FIFO 后 S01E02 与 S01E03 在浏览器释放时抢跑、实际发布顺序不再确定，因此恢复公平排队并在 `test_only_a_live_reservation_blocks_the_episode_being_published` 里加断言锁住它。用户的诉求本来也不依赖取消 FIFO：挡住他的是陈旧 `held` 占用，不是同批等待集数。第三处同类错误：把 `_assert_episode_available` 改写为“仅 ACTIVE/SCHEDULE_WAITING 或真实占用”时误删了 `other.id in self.clients / self.workers` 两个条件，`test_drama_full_access.test_finished_connection_must_close_before_another_run` 立即报错（连接尚未关闭时已允许同集抢跑）；已恢复连接独占判定，只把裸 `publishQueue.state == 'held'` 换成 `_holds_publication_channel`，使零提交残留不再锁死同一集。
+- 前端同步（同日补修）：`App.tsx` 的 `episodeBusy` 也照着裸 `publishQueue.state === 'held'` 判断，于是后端放行之后成片页三个按钮仍然禁用（实例：S01E24 v016 的「标记已审」点不动）。现改为由后端下发同一结论：新增 `WorkflowRunner.tasks_for_ui()`（`api.py` 的 `GET /ai/tasks` 已切换过去），在每笔任务的 `publishQueue` 上附带 `holdsChannel = _holds_publication_channel(task)`；`frontend/src/drama/{api.ts,App.tsx}` 消费该字段，不再自行推断占用。判定只存在于响应里，不写回 `task.json`，`refresh_tasks()` 的既有语义与测试不变。
+- 兼容性：同集同版本互斥（`_assert_episode_available`）保留，仍拦 ACTIVE/预约中任务、未关闭的执行器连接与真实占用，但不再把零提交残留算作占用，因此失败旧任务不会锁死同一集的新发布入口；跨账号仍共享一台 Chrome，因此活跃占用期间依旧串行；「已提交未核验」和「待确认发布页仍开着」两种情况继续阻塞，这是物理与防重复提交约束，不是排队偏好。文案由「前序发布结束后自动准备本集」改为「管理器空闲后自动准备本集」，准备失败提示补充「不会阻塞其他集数的发布」。无数据迁移，历史 `held` 记录无需改写即自动不再参与判定；`browser-abandon` 与 `mark-published` 仍是显式释放入口。本例中 CodeBuddy（ACP 执行器）发布回合因无浏览器工具而返回 `blocked/stage=browser_connection`，工作流 `publication=null` 且零上传零提交，属于可放行的未提交现场。
+- 验证：`backend/tests/test_drama_concurrency.py` 新增 `test_only_a_live_reservation_blocks_the_episode_being_published` 与 `test_submitted_turn_without_receipt_still_outranks_a_clean_workflow`，覆盖未提交失败现场不阻塞、同样等待集数保持顺序、`running` 与 `attempted=true` 阻塞、工作流有 `publication.status` 时阻塞而 `publication=null` 时不阻塞、`awaiting_publish_confirm` 阻塞、改为 `abandoned` 后释放、Codex 通道未提交残留不阻塞，以及零提交残留不锁同一集、有发布意图时同集仍报 `请先处理该集原任务`。回改后并发与完全访问专项 38 项通过、全量 unittest 连续 2 遍 289 项通过（跳过 6 项）。前端补修后：并发/发布/审看相关 55 项与全量 289 项再次通过（跳过 6 项），`pnpm --dir frontend build` 通过，只读浏览器快照确认 S01E24 成片页「标记已审」`disabled=false`、两个发布按钮仍因未审看保持禁用，`GET /api/drama/ai/tasks` 返回该任务 `queueState=held / attempted=true / holdsChannel=false`，全库 `holdsChannel=true` 为空。文件：`backend/app/drama/{runner,api,manager_publication}.py`、`backend/tests/test_drama_concurrency.py`、`frontend/src/drama/{api.ts,App.tsx}`。回滚：把 `blocker` 还原为「任意 `held`/`running` 或 order 更小」的原始集合判定并删除两个新 helper，即恢复陈旧占用行为；不涉及数据与前端协议变更。
+
+## 2026-11-05：管理器 Chrome 通道打通 AI 推荐封面并单次发布成功
+
+- 结果：`S01E24 v016` 经管理器通道完成真实发布，回执 `status=reviewing`、`publishClickCount=1`、`verification.source=creator_ui`（作品管理显示「审核中」），`coverSelection.method=douyin_ai_recommendation` 且竖 3:4／横 4:3 均 `selected+readBack` 通过，队列 `state=done`。该通道此前从未走通封面环节，本节补齐 11-04 章节未覆盖的封面自动化。
+- 根因一（站点改版）：抖音创作者中心的封面设置已改为**单弹窗两步向导**——`steps-*` 内含两个 `step-*`「设置竖封面」「设置横封面」，活动项带 `step-active-*`；AI 推荐列表为 `aiGenCoverList-* > aiGenCoverListInner-* > aiGenCoverListInnerTitle-* + aiGenCoverListInnerList-*`，生成中占位是 `container-*`（108×142）内的 `icon-*` + `text-*`「生成中」；编辑器 tabs 为「AI封面/模板/贴纸/标题/文字/滤镜」，按钮为「AI生成封面/完成/设置横封面」。旧实现假设竖横各开一次独立弹窗、并死等 `.aiCover-xxxx` 内部出现已解码 `<img>`，两条都不成立。完成后卡片**仍是 `.aiCover-*`，但图被渲染为 CSS `background-image`**（卡片内无 `<img>` 而「完成」已解禁），因此就绪判定必须同时接受 `<img>` 与 `getComputedStyle().backgroundImage` 的 `url(...)`。
+- 根因二（后台节流）：发布窗口被遮挡时 Chrome 将其标记为 occluded，`document.hidden=true`，抖音的封面生成协程被冻结。实测 `Browser.getWindowBounds` 已是 `windowState:'normal'` 而 `document.hidden` 仍为 `true`，`Page.bringToFront` 亦无效——Windows 前台锁不允许后台进程抢焦点。结论：CDP 侧无法可靠解除，必须由启动参数预防。`CHROME_FLAGS` 新增 `--disable-backgrounding-occluded-windows`、`--disable-background-timer-throttling`、`--disable-renderer-backgrounding`；**这些参数只在 Chrome 启动时读取，修复后必须让专用发布 Chrome 重新拉起**（仅重启后端进程无效，这也是本次一度误判"仍在生成中"的原因）。另保留 `_keep_page_awake` 作兜底：最多每 12 秒检查一次，仅在 `document.hidden` 为真时恢复窗口状态并 `Page.bringToFront`，不依赖它解除冻结。
+- 实现（`browser_channel.py` 封面区）：新增 `COVER_STEPS=('设置竖封面','设置横封面')`、`COVER_CONTROL_SELECTOR='[class*=coverControl]'`、`AI_COVER_TIMEOUT=240`、`_window_id`、`_active_cover_step`、`_wait_cover_step`，选择器一律去哈希做结构化匹配。`_open_cover(index)` 在活动步骤已等于目标标签时不重复点击，点击后等步骤条确认；`_ai_cover_list_expression(pick)` 用 `face()`/`painted()` 判定就绪并排除「生成中/生成失败/排队/登录/开通」文案；`_select_first_ai_cover` 轮询至多 240 秒，失败消息带 `total/ready/generating/modal/hidden` 计数（用于区分"真在生成"与"被冻结"；`hidden=true` 时额外指明该关闭这个 Chrome 让通道按最新参数重开——这是 CDP 唯一救不回来的失败形态），成功后等弹窗内「完成」按钮解禁作为抖音自身门禁；`_finish_cover_editor(advance_to)` 处理 promo「暂不设置」与二次确认「确定」弹窗，两步向导已推进到下一步时"弹窗仍在"视为正常不再报错。最终强门仍是 `coverControl` 读回 `count>=2` 且两图均有内容，否则不进入确认门；空步骤条按旧单步编辑器兼容。
+- 排查方法约束：DOM 普查**必须限定在当前 shown modal 内**。document-wide 查询会把发布表单页的推荐封面条带和弹窗内的推荐列表混在同一结果里，本次前几轮就是这么误判类名已消失的。
+- 队列判定补修：`manager_publication.browser_prepare` 的 `occupied` 仍复制了裸 `publishQueue.state in {'held','running'}`（上一节 `_assert_episode_available` 同类错误的最后一处），使别的集的历史残留让本集"重新准备"先闪一次 `queued_for_publish`；改为复用 `_holds_publication_channel`，占用判定收敛回唯一一处。
+- 数据与兼容：准备记录、管理器回执、证据截图路径与字段结构不变；`LIVE_PREPARATION_STATES`、单次点击、确认门、账号冷却、同集互斥、revision 乐观锁、素材哈希、越界路径校验、Codex 发布/预约/人工登记/剪辑协议全部未变，无数据库迁移。
+- 文件与验证：`backend/app/drama/{browser_channel,manager_publication}.py`、`backend/tests/test_drama_manager_publication.py`（新增 `stale_holder` 夹具与 `test_reprepare_uses_the_queue_verdict_instead_of_the_raw_held_flag`、`test_reprepare_still_queues_behind_a_live_browser_reservation`）、三份主文档。后端全量 unittest 291 项通过（跳过 6 项），管理器发布专项 15 项通过，`pnpm --dir frontend build` 通过；新 helper 在当时真实打开的编辑器上逐项现场验证（`editorVisible=true`、`activeStep="设置竖封面"`、取得 `windowId`、恢复可见后 `total:2, ready:2, generating:false`、`readBack.count=2`）。诊断脚本与日志仅在已忽略的 `tmp/`，收尾清理。
+- 过程中被当场证伪的两处自身判断：①先前得出"可见性不是根因"，被新参数拉起的全新 Chrome 推翻；②第一版就绪判定要求 `<img>` 已解码，被 CDP 时间线观察者在真实完成时刻抓出（卡片仍是 `.aiCover-*`、图是 CSS 背景、「完成」已解禁），据此补 `background-image` 分支。
+- 回滚：撤回封面区改写与三个 `CHROME_FLAGS` 参数、`occupied` 判定及两个新测试后重建，并重启发布专用 Chrome；已发布的 `S01E24` 回执、截图与队列 `done` 不回改，不重复上传、不重复点击。
+
+## 2026-11-06：定时发布支持管理器 Chrome 通道与受阻发布的救援切换
+
+- 背景与根因：一次抖音定时发布到点被派给 `codebuddy`（`transport=acp`）执行器；该执行器没有浏览器/Computer Use/creator_ui 通道，回合直接返回 `blocked/stage=browser_connection` 且 `publication=null`（零上传、零点击、零提交）。调度器只在 `dispatch_schedules` 里校验执行器可执行文件是否存在，不校验其是否具备浏览器能力，因此预约能创建、到点必然受阻；任务详情又只提供“继续发布”，续跑同一 ACP 会话只会重复失败。
+- 能力扩展一（预约通道）：`scheduling.create_publish_schedules` 新增 `publish_channel ∈ {agent, manager}` 与 `auto_publish`。`agent` 通道在预约时即校验 `settings.agentId == 'codex'`，否则拒绝并提示改用管理器通道或选择 Codex；`manager` 通道要求 `browser_channel.status().chromeReady`，强制 `cover_source='douyin_recommended'`，不启动 AI 会话。schedule 记录 `publishChannel/autoPublish`，`reschedule` 保留二者。`dispatch_schedules` 到点按通道分流：`manager` 走 `_start_manager_publish(auto_publish=…)`，`agent` 维持原 `_enqueue_publication + _launch`。
+- 能力扩展二（救援入口）：`manager_publication.use_manager_publication(task_id, expected_updated_at)` 把一笔已受阻的 agent 发布任务就地切到管理器 Chrome 通道（`publishChannel='manager'`、`autoPublish=False`，准备后停在确认门等待人工或按授权代点）。新端点 `POST /api/drama/ai/tasks/{task_id}/manager-publish`（复用 `BrowserTaskActionPayload.expectedUpdatedAt` 乐观锁）。`runner.settings()` 增加 `scheduledManagerPublishSupported=True` 作为能力开关。
+- 共享入口重构：抽出 `_start_manager_publish(task, auto_publish, account)`，供 `publish_final_with_manager`、`use_manager_publication`、`dispatch_schedules` 复用；`_manager_prepare_work` 在 `autoPublish` 且准备到 `awaiting_publish_confirm` 时于同一 worker 内直接调 `_manager_publish_work` 完成“到点自动点击一次并核验”，`_manager_publish_work` 增加前置守卫（非授权且未到“已确认，正在发布”则退回等待人工确认，不自动点击）。
+- 修复一（守卫 NameError）：`use_manager_publication` 原引用 `runner.ACTIVE`，但该 mixin 方法编译在 `manager_publication.py` 模块命名空间内，`ACTIVE` 从未定义——只有新救援路径会触发，旧测试未覆盖。改为模块内本地 `RUNNING_STATUSES = {'starting','running','waiting_for_input','stopping','queued_for_publish'}`，避免 `runner ↔ manager_publication` 循环导入。
+- 修复二（attempted 语义）：`attempted` 在 agent 发布回合“开始执行”时即置真（`runner.py` 回合起始处），并不表示平台已提交。原救援守卫 `if attempted: raise` 会误拒本次正是要救的 `browser_connection` 场景（真实 E73 即 `attempted=True` 但 `publication=null`）。改为 `if attempted and not _turn_proved_no_submission(task): raise`——`_turn_proved_no_submission` 以磁盘工作流 `publication.status` 为空且无管理器点击记录作为“确未提交”的证据，既放行浏览器受阻救援，又拦住真正已提交待核对的任务，杜绝重复发布。
+- 前端：`PublicationSchedules.tsx` 预约抽屉新增“发布通道”`Radio.Group`（AI 执行器会话 / 管理器专用 Chrome，后者在 `scheduledManagerPublishSupported && browserChannel.chromeReady` 才可选）、管理器通道下新增“到点自动点击发布”`Switch`（`autoPublish`）、封面来源锁定为抖音推荐且禁用、仅 `agent` 通道渲染 `AiModelFields`；`create()` 依通道传 `publishChannel/autoPublish`。`Automation.tsx` 任务详情新增 `managerRescuable`（非管理器、`target=publish`、非活动/完成/预约态、`stage==='browser_connection'`）与 `managerRescue()`；`managerOnlyRescue`（非 Codex 执行器的浏览器受阻）时用“改用管理器发布”取代无效的“继续发布”，Codex 浏览器受阻仍保留续跑/桌面接管；任务行显示“定时 · 管理器发布 / 管理器发布”。`api.ts` 补 `PublishSchedule.publishChannel/autoPublish`、`AiTask.publishChannel/autoPublish`、`AiSettings.scheduledManagerPublishSupported`。
+- 数据与兼容：仅新增可选字段，历史任务与预约无需改写；单次点击、确认门、账号冷却、同集互斥、revision 乐观锁、素材哈希、越界路径校验、Codex 发布/预约/人工登记/剪辑协议全部未变，无数据库迁移。
+- 文件与验证：后端 `manager_publication.py`、`scheduling.py`、`api.py`、`runner.py`；前端 `api.ts`、`PublicationSchedules.tsx`、`Automation.tsx`；测试 `test_drama_manager_publication.py`（新增 `agent_stall_task` 夹具与两条救援守卫用例：`attempted=True` 且未提交→放行、已记录提交→拒绝）、`Automation.test.tsx`、`PublicationSchedules.test.tsx`。后端全量 unittest 293 项通过（跳过 6 项），前端 69 项测试 + TypeScript + Vite 构建通过。
+- 实测：`S01E73 v001` 经救援切管理器通道，首次准备在 240s 内未取得 AI 推荐封面而安全停在点击前（未提交、现场保留），一次“重新准备”后 `awaiting_publish_confirm`（竖 3:4/横 4:3 均 `selected+readBack`），按授权代点确认发布，`creator_ui` 核验“审核中”、`publishClickCount=1`、回执与 4 张证据截图落盘、队列 `done` 释放。
+- 能力扩展三（一键全自动，同日追加）：应“点管理器发布即自动补齐缺失文案并直接发布、不要再阻断”的诉求，`publish_final_with_manager` 去掉建任务前的 `validate_publishing_copy` 硬抛错，新增 `auto_publish: bool = True`（`ManagerPublishPayload.autoPublish` 透传），成片页“管理器发布”默认全自动。`_start_manager_publish` 在置好队列/字段后判 `copy_missing(state)`：缺文案时经新 helper `_begin_manager_copy_fill` 先起一轮本机 Agent 补文案（`stage='AI 补齐发布文案'`、`copyFill.state='running'`、写 `result-schema.json`、`_manager_launch('copy_fill')`，此步不开 Chrome、不占用真实浏览器现场），补齐成功后 `_manager_copy_fill_work` 自动转 `_manager_prepare_work`，`autoPublish` 下再自动点击发布一次并核验；本机 Agent 未就绪则 `blocked/stage='等待补齐发布文案'`、`copyFillAvailable=True` 并给出配置指引，绝不空文案打开 Chrome。`use_manager_publication` 同步去掉 pre-emptive 文案抛错，救援也走同一自动补齐链（仍 `autoPublish=False`，补后停在确认门）。`_start_manager_publish` 的 stage/message 区分“定时”与“手动全自动”（`scheduled=bool(task['schedule'])`），手动全自动文案为“管理器自动发布”。安全边界不变：单次点击、已有提交/点击记录不重复、账号冷却、同集互斥、越界路径校验全部保留。前端 `Finals.tsx` 成功提示与通道说明改为“缺文案自动补齐、准备完成后自动点击发布一次并核验”。测试 `test_drama_manager_publication.py`：`create_task` 增 `auto_publish` 形参（默认 `False` 保留确认门用例），原 `test_publish_manager_rejects_missing_copy_without_creating_a_task` 改为 `test_publish_manager_auto_fills_missing_copy_before_publishing`（缺文案→建任务、`autoPublish=True`、首 worker 为 `copy_fill`、不起 agent 发布），新增 `test_publish_manager_blocks_when_copy_missing_and_no_agent_ready`（无就绪 Agent→`blocked`+`copyFillAvailable`）。后端全量 unittest 由 293 增至 294 项通过（跳过 6 项），前端 69 项 + TypeScript + Vite 构建通过。
+- 缺陷修复（一键全自动浏览器锁死锁，同日追加）：实测 `S01E28` 一键全自动时，补文案→准备均成功、进入“已确认，正在发布”后 `browser_channel.publish` 却 20 分钟不推进（磁盘准备记录停在 `awaiting_publish_confirm`、`publishClickCount=0`、无日志、Chrome 空闲）。根因是 `runner.browser_lock` 原为不可重入的 `threading.Lock()`，而 `autoPublish` 链由 `_manager_prepare_work` 持锁（`with self.browser_lock`）后在 `_manager_prepare_work` 内**同线程内联**调用 `_manager_publish_work`，后者再次 `with self.browser_lock` 自锁死；手动“确认发布”走 `_manager_launch('publish')` 新线程单次取锁故从不触发，单元测试又 mock 掉 `_manager_launch`/worker 而漏检。修复：`runner.py` 将 `browser_lock` 改为 `threading.RLock()`，允许 prepare→publish 同线程连续持有浏览器槽位（跨线程仍严格串行一次 Chrome 操作），语义与占用判定不变。新增回归用例 `test_auto_publish_chains_prepare_into_publish_without_deadlock`（真实起线程跑 `_manager_prepare_work`→内联 publish，join 超时即判死锁，修复前必挂、修复后 `completed`）。后端全量 unittest 由 294 增至 295 项通过（跳过 6 项）。重启后端后 `S01E28 v016` 经一次准备封面 240 秒未就绪而安全停在点击前（`state='failed'`、未提交、可重试），放弃旧草稿后重新一键全自动：准备就绪→自动点击一次→核验“审核中”，`publishClickCount=1`、队列 `done` 释放，验证死锁修复与全自动链贯通。单次点击、确认门、账号冷却、同集互斥、越界校验等边界全部保留；`Lock`→`RLock` 属放宽，不破坏既有正确用法。
+- 回滚：还原上述后端/前端/测试文件即可（`browser_lock` 改回 `threading.Lock()` 即恢复旧行为，但一键全自动会重新死锁），无数据迁移；已发布的 `S01E73`、`S01E28` 回执、证据与队列 `done` 不回改，不重复上传、不重复点击。详见《功能说明与扩展指南》《README》同日期章节。
+
+## 2026-11-06：抖音推荐封面超时自动回退 OpenAI 生图并上传
+
+- 背景与根因：`S01E27` 用户体感“还是阻断了后续”，实为管理器 Chrome 通道在 `_set_recommended_covers` 处等满 `AI_COVER_TIMEOUT=240` 秒仍未取到抖音 AI 推荐封面而抛 `ChannelError`，使整条 `prepare` 硬失败、每次白等 240 秒。队列层并非锁死（`/api/drama/ai/tasks` 显示该集 `blocked/q=held/att=False/holdsChannel=False`），问题只在封面环节把一次可恢复的超时放大成整集准备失败。
+- 能力设计：把“推荐封面超时”从失败改为可回退。`browser_channel.prepare` 新增可选形参 `cover_fallback`（签名 `(episode_dir) -> {portrait:{path,sha256}, landscape:{path,sha256}} | None`）。封面块捕获 `ChannelError` 后：`cover_fallback is None` 时如实 `raise`（旧行为完全保留，未开启回退的用户零影响）；否则先 `_dismiss_cover_editor(cdp)` 关掉卡住的弹窗，调用 `cover_fallback(episode_dir)` 生成横竖两张，成功后 `_set_uploaded_covers(...)` 上传进封面编辑器并继续走到 `awaiting_publish_confirm`，`record.coverSelection.fallbackFrom` 记录原始超时消息（截断 200 字），回退生图自身异常则合并抛出 `回退生图也失败：{gen}`。回退成功时 `record.coverSource='openai_generated'`、`coverSelection.method='openai_generated_upload'`。
+- 生图来源：后端直连 OpenAI Images API（复用 `llm_client.OpenAICompatibleClient`，新增 `generate_image(prompt, model, size, timeout)` POST `{base_url}/images/generations`，`gpt-image-1` 走 `b64_json` 之外的 url 分支自行下载，其余模型带 `response_format=b64_json`）。新模块 `backend/app/drama/cover_image.py` 负责：`normalize/availability/public_config/update` 管理加密设置，`generate_pair` 渲染最近的高/宽画布（竖 `1024x1536`、横 `1536x1024`）后用 Pillow 居中裁剪到抖音封面比例（竖 3:4、横 4:3），写入 `{episode}_管理器回退封面_{竖版_3x4|横版_4x3}_{version}.png`。视角提示词 `COVER_PROMPT` 按用户诉求固定为“坐着的男主第一视角仰视俯身靠近工位的女同事，灰色职业裙装＋黑色透肉丝袜长腿与高跟鞋脚部位于前景、浅景深、写实办公喜剧感”，`GENERATION_TIMEOUT=150`。已提示用户该尺度存在抖音审核风险，用户仍选择按原描述生成。
+- 凭证与配置：API Key 用 `CredentialManager`（Fernet）加密，主密钥与 LLM provider 同源（`data-dir/credential.key`，经 `local_credential_key.ensure_local_credential_key`）。配置块存于 `library.config['ai']['coverImage']`（`enabled/baseUrl/model/apiKeyEncrypted`，默认关闭、`baseUrl=https://api.openai.com/v1`、`model=gpt-image-1`）。`public_config` 只回显掩码 key（`hasApiKey/apiKeyMasked`）与 `defaultPrompt`，绝不回传明文；`update` 去 `Bearer ` 前缀后加密，支持 `clearApiKey`。`manager_publication._manager_cover_fallback(task)` 在未启用/Key 缺失/主密钥不可用时返回 `None`（即不注册回退、维持旧硬失败），可用时返回调 `generate_pair` 的闭包并作为 `cover_fallback` 传入 `browser_channel.prepare`。
+- API 与前端：`runner.settings()` 增加 `coverImageFallbackSupported=True` 与 `coverImage`（`public_config`），新增 `save_cover_image_settings`。`api.py` 增 `CoverImageSettings` 模型与 `GET/PUT /ai/cover-image`。前端 `api.ts` 补 `CoverImageSettings` 类型与 `AiSettings.coverImage/coverImageFallbackSupported`；`Automation.tsx` 的 AI 设置弹层在 `coverImageFallbackSupported` 为真时新增封面回退区块（`Switch enabled`、`Input baseUrl`、`Input model`、`Input.Password apiKey`＋掩码提示与保存），沿用现有 `Alert title/description` 约定。
+- 边界与兼容：未开启回退时行为与改前逐字节一致（超时仍 `raise`）；开启后仍停在“确认发布”门前，不自动点击、不改动单次点击、账号冷却、同集互斥、`browser_lock` 可重入语义、`coverControl` 双图读回强门、素材哈希与越界路径校验。`/api/standalone`、smart-edit、`zly-edit` 协议与数据库无迁移，历史任务无需改写；生图只写本集 `07_质检/抖音发布/`，不触碰抖音之外用户文件。
+- 生图不持浏览器锁（同日追加，修复回退反而跨集阻断）：`prepare` 整段跑在 `_manager_prepare_work` 的 `with self.browser_lock` 内，而 `cover_fallback` 的 OpenAI 生成是纯 HTTP 且每张最多 150 秒共两张——若持锁生成，一次封面超时会独占浏览器槽位最长约 240s+300s≈9 分钟，把“不阻塞其他集数”的承诺反噬成跨集阻断。修复：`manager_publication._manager_cover_fallback` 返回的闭包在调 `cover_image.generate_pair` 前 `self.browser_lock.release()`、`finally` 里 `self.browser_lock.acquire()`。`browser_lock` 是 `RLock` 且 prepare 只获取一次，故 release 归零即向其他集数开放槽位，生成完再重新获取后才继续 `_set_uploaded_covers` 上传；抖音发布 tab 与 targetId 在持锁间隙保持打开（与 `publish` 跨锁续接同一 tab 的既有模式一致），重新获取时串行恢复上传，占用判定与所有安全边界不变。回归用例 `test_fallback_releases_browser_lock_during_generation` 真起线程，在生成回调内断言另一线程能以 `acquire(timeout=2)` 抢到锁。
+- 已知边界：回退上传依赖抖音封面编辑器“上传封面”标签与图片 `file input`（经 `DOM.setFileInputFiles`＋结构化 `data-zly-cover-input` 标记＋裁剪确认），离线无法验证选择器，需在真实打开的封面编辑器现场核对一次；改动 Python 后需重启后端才生效。
+- 文件与验证：新增 `backend/app/drama/cover_image.py`、`backend/tests/test_drama_cover_fallback.py`；改 `backend/app/llm_client.py`、`backend/app/drama/{browser_channel,manager_publication,runner,api}.py`、`frontend/src/drama/{Automation.tsx,api.ts}`。`test_drama_manager_publication.py` 三处 `fake_prepare` 同步加 `cover_fallback=None` 形参。后端全量 unittest 由 295 增至 305 项通过（跳过 6 项，新增 10 项封面回退用例：设置默认关闭/加密/缺 Key 不可用、`generate_pair` 产出比例正确的两张/不可用抛 `LlmError`、`prepare` 超时无回退仍失败/有回退则上传并 `awaiting_publish_confirm`+`coverSource=openai_generated`、runner 门控禁用返回 `None`/可用返回 callable、回退生图期间释放 browser_lock 使其他线程可抢锁），前端 69 项测试 + TypeScript + Vite 生产构建通过。
+- 回滚：删除 `cover_image.py` 与其测试、还原 `llm_client.generate_image`、把 `browser_channel.prepare` 的 `cover_fallback` 参数与封面 `try/except` 分支、`manager_publication._manager_cover_fallback`、`runner`/`api`/前端的 `cover-image` 端点与设置区块一并撤回即可；因未开启时零行为差异，也可仅保留代码而不启用。已发布任务回执、证据与队列 `done` 不回改。
+
+## 2026-11-07 管理器发布从已保存文案继续
+
+- CodeBuddy ACP 正常结束回合时可能在 JSON 前附带说明。补文案 worker 在回合完成或缺少结构化结果时校验本集本版工作流的标题和简介，满足条件便进入发布准备。Agent 明确请求处理、主动停止或文案仍缺失时结束本次补齐并记录原因。
+- `browser-prepare` 对历史受阻任务复用已保存文案，缺失时走既有补齐 worker。准备和提交分别核对本版工作流、成片和既有发布状态。已有点击记录须先核对结果。排队期间等待逻辑槽位，轮到后再持有 `browser_lock`，使当前槽位的任务可以确认和释放。
+- 修改 `backend/app/drama/manager_publication.py`、`runner.py`、`publication.py`、`frontend/src/drama/Automation.tsx` 及管理器发布和 ACP 夹具测试。保留 `browser-prepare` 与 `fill-copy` 请求格式，原任务读取后即可重试。回滚时撤回本节代码与测试，重新启动对应构建，保留磁盘工作流及发布回执。
+
+## 2026-11-11 管理器发布通道不再接管占用端口的其他浏览器
+
+- 现场与原因：S01E72 v001 连续三次在准备阶段报“管理器 Chrome 尚未登录抖音创作者中心”，每次约 2 秒即失败，但管理器配置目录里的抖音登录态其实仍然有效。实测根因是别的工具留在本机的无头 Chrome（`--headless=new --user-data-dir=…\Temp\zly-admin-shot`）占用了管理器记录的 CDP 端口 9333：旧 `status()` 只要该端口 `/json/version` 有响应就判定通道在运行，`launch()` 因此直接跳过，`prepare` 便在这个临时配置目录里开标签页，看到的自然是登录页。
+- 修复：新增 `publish-chrome.cdp-id` 记录本次启动的浏览器端点 id，`status()` 仅在端点 id 一致且 UA 不含 `HeadlessChrome` 时才算“管理器 Chrome 在运行”；端口被他人占用时改报 `portBusy`，`launch()` 另选空闲端口自己启动。旧安装首次读取时自动收养一次并落盘 id，不需要手工清理。
+- 验证：新增 `backend/tests/test_drama_browser_channel.py`（无头占用、端点不一致、端点一致、旧安装收养、端口被占用后换端口启动、陈旧 id 被覆盖，共 6 项），后端全量 unittest 313 项通过（跳过 6 项）。现场实测：修复前 `running=false / portBusy=true`，`launch()` 在 50296 打开自有 Chrome，上传页读到文件输入框（已登录）。
+- 边界与回滚：不改 API、数据库、发布回执、单次点击门与队列语义，历史任务无需改写。回滚即撤掉 `_own_instance`/`publish-chrome.cdp-id` 校验，恢复“端口有响应就算运行”。已知边界：若占用端口的是**有头**外部 Chrome 且尚无 id 记录，旧安装的“自动收养”会把它当成自有浏览器；已落盘 id 或新装机器不受影响。
+
+## 2026-11-12 开发版启动器遍历全部 Python 候选并输出逐项失败原因
+
+- 现场：双击 `启动漫剧管理开发版.bat` 报「找不到具有后端依赖的 Python 3.10+」，但本机 `E:\anaconda3\python.exe` 已装齐 `backend/requirements.txt`。原因是 `desktop-drama-manager/dev.mjs` 的 `pythonCommand` 只测 PATH 上的第一个 `python`：本机三套解释器（`E:\anaconda3` 齐全、`E:\python` 缺 cryptography、Python312 缺 fastapi）同时存在，PATH 顺序只要把后两者排在前面就整体判失败，且报错不说明是哪个解释器缺什么。
+- 修复：候选顺序改为 `--python` / `ZLY_DRAMA_PYTHON` → `.venv-build` → 根 `.venv` → PATH 上全部 `python.exe`/`python3.exe`（按 PATH 顺序、大小写不敏感去重，零字节 WindowsApps 别名排到最后避免误弹应用商店）→ `py`。门禁从 4 个包扩到后端全部顶层依赖（`fastapi,uvicorn,cryptography,pydantic,multipart,requests,watchfiles`＋Pillow）并保留 3.10 断言，单次检查超时放宽到 30 秒以容纳冷启动；全部失败时错误信息逐行列出每个候选及其原因（文件不存在／缺少包名／版本过低）。
+- 边界与回滚：不改端口、API、数据目录与启动顺序，显式 `--python` 仍只验证指定解释器；回滚还原 `pythonCommand` 旧实现即可。
+- 验证：`node --check desktop-drama-manager/dev.mjs` 通过；临时脚本（`tmp/`，已清理）实测三种 PATH——当前环境、用户 PATH 前置（Python312→`E:\python`→anaconda）、无可用解释器，分别解析到 `E:\anaconda3\python.exe`、回退后同样解析到 anaconda、并输出三候选的逐项失败原因；显式传入 anaconda 正常、显式传入缺依赖的 Python312 报「缺少 Python 包 fastapi」。
+
+## 2026-11-13 管理器发布失败后可直接手动登记已发布
+
+- 现场：S01E76 v001 管理器通道在抖音 AI 推荐封面阶段超时，`browserPreparation.state='failed'`、零点击、队列 held，任务页只有“重新准备/放弃本次准备”；用户自行发布后没有登记入口，队列无法按已发布释放。
+- 调整：`Automation.tsx` 的 `canMarkPublished` 不再要求管理器通道先有点击记录，仍要求目标为 publish、已进入发布阶段、非活动状态、未人工确认、未进入会话清理，且发布队列未 `done`。管理器提示卡新增“手动标记已发布”按钮，复用 `POST /api/drama/ai/tasks/{id}/mark-published` 与现有确认弹窗；没有点击记录时弹窗额外提示必须已在创作者中心确认真实发布，登记后任务结束、队列释放，不会再自动点击。
+- 边界：后端 `manual_publication` 协议、活动连接保护、版本/时间乐观锁、回执与工作流写入、点击门、单次点击和队列协调均不变；`starting`/`queued_for_publish` 等准备或排队状态仍不显示入口。非管理器任务继续使用“其他处理”菜单。
+- 文件与验证：改 `frontend/src/drama/Automation.tsx` 与 `Automation.test.tsx`；`pnpm --dir frontend build` 通过（71 项测试、TypeScript、Vite 生产构建）。回滚：恢复 `(!managerTask || managerClicked)` 并移除提示卡按钮。
+
+## 2026-11-15 外部导入成片可登记工作流后发布
+
+- 现场：S01E0 的成片是从外部直接导入的（放在 `03_交付成片/<集号>/`），没有 `06_后期工程/工作流/` 工作流记录，成片页显示“未关联本版工作流，请先通过 AI 制作登记成片”，标记已审、AI 发布、管理器发布全部不可用。
+- 调整：`final_review.review_final` 在 `workflowSha256` 为空时走导入登记分支：校验该文件确为工作流未登记的本集成片（`final_path` 的目录/格式/存在校验）、同集无活动任务后，`register_imported_final` 在 `02_分集制作/<集号>/06_后期工程/工作流/` 原子创建最小工作流记录（`project/episode/version/status=ready_for_review/source={type:external_import,registeredBy:manager_user}/finalVideo={path,sha256,size,mtimeNs}/publishing/covers/options`），随后按既有流程保存 `humanReview`。版本取文件名 `vNNN`；文件名无版本时按既有工作流文件取下一个空闲版本（`imported_version`）。该版本已有工作流但不登记此文件时报“本集该版本已有工作流记录，但未登记本成片”；已登记成片仍必须走原乐观锁流程。发布、封面、文案、队列、核验全部复用原链路，无需改动。
+- API：`ReviewFinalPayload` 的 `workflowSha256`/`sha256` 允许为空（`^$|^[a-f0-9]{64}$`）；带工作流哈希的请求行为不变，空 `sha256` 在非导入分支因 `digest(path) != ''` 拒绝。
+- 前端：`Finals.tsx` 对未登记成片启用“标记已审”（审看请求发送空 `workflowSha256`），卡片提示“外部导入的成片：点击‘标记已审’后，管理器会登记本版工作流记录……审看后即可发布”；发布按钮仍需审看通过后可用。新增提示：另一工作流已占用该版本但未登记本成片时禁止登记。
+- 边界：登记只写新工作流文件，不覆盖既有记录；扫描、乐观锁、同集互斥、质检放行、`03_交付成片` 路径边界均保持。AI 侧（local-drama-workflow 技能）按既有发布回合读写该记录补齐 `publishing` 与封面。
+- 文件与验证：改 `backend/app/drama/{final_review.py,api.py}`、`frontend/src/drama/Finals.tsx` 及两处测试。`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q` 317 项通过（跳过 6 项，新增 `ImportedFinalCase` 4 项：登记+审看+发布、无版本自动分配、版本冲突/重复登记拒绝、活动任务阻断）。
+- 回滚：还原 `final_review.py` 的导入分支与 `api.py` 的 payload 约束、恢复 `Finals.tsx` 旧禁用逻辑即可；已登记的最小工作流记录是真实本集文件，回滚代码不删除用户数据。
+
+## 2026-11-15（同日补充）定时发布可为缺账号的版本登记发布账号
+
+- 现场：外部导入的 S01E01 v002 成片已审看，但定时发布下拉显示「v002 · 不可预约」。原因是 `schedule_snapshot` 在入队校验前要求 `publishing.account`（发布队列按账号预留冷却与一致性），而新登记的导入工作流 `publishing` 为空；本项目此前的版本也没有账号，只能先跑一次发布任务才能预约，形成死结。
+- 调整：`publication.publishing_account` 改抛 `AccountRequired(ValueError)`；`publish_options` 对仅缺账号的版本返回 `needsAccount: true`（其余阻断仍为不可预约），并新增 `knownAccounts`（来自管理器任务记录的 publishQueue/schedule snapshot 账号与本项目就绪版本账号）。`create_publish_schedules` 的 entry 支持可选 `account`（≤80 字）：工作流无账号时经 `publication.register_publishing_account` 原子写入 `publishing.account` 并记 `accountRecordedBy=manager_user`；已确定账号时按 `account_key` 归一化比对，相同则沿用、不同则报「工作流已确定发布账号」。响应结构改为 `{episodes, knownAccounts}`。
+- 前端：`PublicationSchedules.tsx` 对 needsAccount 版本可选中并在行内显示「发布账号」AutoComplete（建议 knownAccounts，必填）；预约请求携带账号；`unavailable` 与默认版本选择按 ready ∪ needsAccount 判定。
+- 边界：登记账号是用户显式选择，发布回合仍核对工作流账号与 Chrome 登录一致，不一致安全停止；已确定账号不可被预约请求改写；`reschedule`、队列、冷却、快照哈希校验不变。
+- 文件与验证：改 `backend/app/drama/{publication.py,scheduling.py,api.py}`、`frontend/src/drama/{PublicationSchedules.tsx,api.ts,drama.css}` 及测试。后端 318 项通过（新增缺账号登记用例），`pnpm --dir frontend build` 73 项通过。
+- 回滚：还原 publish_options 返回旧列表、去掉 entry.account 与 AutoComplete 即可；已写入的 publishing.account 是真实用户决定，保留不回删。
+
+## 2026-11-15（同日补充）排队状态的管理器提示卡不再宣称"正在准备"
+
+- 现场：定时任务（JS名场面 S01E01 v002，07:20 入队）排在前一集未核对发布结果的 held 占用之后，`queued_for_publish` 下提示卡标题却显示"正在准备管理器发布页"、描述显示"管理器会在专用 Chrome 中上传成片…"，与同页"等待发布队列/排队待发布"矛盾。
+- 根因：`Automation.tsx` 的 `managerPreparing` 为了保留排队任务"取消管理器发布排队"按钮的可见性，把 `queued_for_publish` 与 `starting` 一并纳入；提示卡标题/描述直接复用该标记，没有区分"排队中"与"准备中"。后端队列判定（`_holds_publication_channel`、`_publication_blocker`）本身正确——前置任务点击过发布且结果未核对时继续占道是防重复发布的设计。
+- 调整：仅改前端文案分支——标题在 queued 状态显示"已排队等待发布"，`!preparation?.state` 描述在 queued 状态显示"本集还在发布队列中等待，尚未开始准备。轮到后管理器会在专用 Chrome 中上传成片…"；`managerPreparing` 本身与按钮可见性不变。
+- 文件与验证：`frontend/src/drama/{Automation.tsx,Automation.test.tsx}`（新增 `does not claim active preparation while a manager publication is still queued`）；`pnpm --dir frontend build` 74 项测试 + TypeScript + 生产构建通过，后端无改动。
+- 回滚：还原标题三元分支与描述条件即可，不涉及数据与协议。
+
+## 2026-11-15（同日补充）成片页直发支持补填发布账号
+
+- 现场：项目“AI 创作”S01E01 的 `S01E01_解说版_v002.mp4` 已审看（17:15 由审看流程登记最小工作流），点“管理器发布”同步抛 `AccountRequired`（`manager_publication.publish_final_with_manager` 读取 `publishing.account`）。该路径没有原会话可续，原文案“请补充账号后继续原会话”指向死路。
+- 调整：两条成片直发入口（`final_review.publish_reviewed_final`、`manager_publication.publish_final_with_manager`）新增可选 `account`（≤80 字）：工作流无账号时经 `publication.register_publishing_account` 原子写入并记 `accountRecordedBy=manager_user`，随后重读工作流继续原校验；仍缺账号时抛新常量 `publication.ACCOUNT_REQUIRED_FINALS`（“请在发布账号中填写本剧账号后发布”）。`register_publishing_account` 的既有冲突语义（已确定账号不可改写）保持。API 载荷 `PublishFinalPayload/ManagerPublishPayload` 增加 `account` 字段。
+- 前端：`library.py` 工作流条目新增 `publishingAccount`；`Finals.tsx` 对已审且工作流缺账号的成片显示行内“发布账号”AutoComplete（建议来自 `publish-options` 的 `knownAccounts`），随两个发布请求提交；已有账号的成片不显示输入框。
+- 边界：登记账号是用户显式选择；发布回合仍核对工作流账号与 Chrome 登录一致，不一致安全停止；同集互斥、乐观锁、点击门、队列协调不变。成片页拉取 `publish-options` 仅用于账号建议。
+- 文件与验证：`backend/app/drama/{publication.py,final_review.py,manager_publication.py,api.py,library.py}`、`frontend/src/drama/{Finals.tsx,api.ts}` 及测试。后端 320 项通过（新增 `test_direct_publish_can_register_a_missing_publishing_account`、`test_manager_publish_can_register_a_missing_account`，更新导入成片用例），`pnpm --dir frontend build` 75 项通过。
+- 回滚：还原两个直发函数的 account 分支、载荷字段与 Finals 输入框即可；已写入的 publishing.account 是真实用户决定，保留不回删。
+
+## 2026-11-15（同日补充）超长发布标题的自愈重试
+
+- 现场：项目“AI 创作”S01E01 v002 管理器发布准备失败——AI 补文案拟定的标题 36 字超过抖音 30 字上限（`browser_channel._fill_title` 校验），任务 blocked，唯一出路是人工手改工作流 JSON。
+- 根因：`_fill_copy_prompt` 与发布回合提示词只写“遵守平台与项目规范”，未写明字数硬限；`browser_prepare` 的补文案路由只看 `copy_missing`，已登记但超限的标题直接进 Chrome 准备并失败。
+- 调整：`publication` 新增 `COPY_TITLE_LIMIT = 30` 与 `title_over_limit(state)`；两条补文案提示词写明标题 30 字、简介含话题 1000 字硬限并要求登记前读回核对字数、超限先压缩副题或去掉目录名前缀；`browser_prepare` 把“缺失或超限”一并路由到 `_begin_manager_copy_fill`（无 Agent 时分别明确提示）；`_manager_copy_fill_work` 完成校验在 copy_missing 之外增加超限分支，失败闭合并提示按字数要求重试。
+- 边界：Chrome 侧 `_fill_title/_fill_description` 的最终校验保持为最后防线；不改写发布回执、账号、封面与队列协调；标题措辞仍由 AI 按项目文案规范拟定，超限时保留有效信息压缩，不截断成病句。
+- 文件与验证：`backend/app/drama/{publication.py,runner.py,manager_publication.py}`、`backend/tests/test_drama_manager_publication.py`（新增 3 项用例）。后端 323 项测试通过，前端无改动。
+- 回滚：还原 title_over_limit 路由与提示词字数句即可；已改短的标题是真实内容决定，保留不回删。
+- 界面细节：`managerCopyFilling` 运行时提示卡降级为 info 并隐藏 `preparation.lastError` 旧记录（`frontend/src/drama/Automation.tsx`）。
+
+## 2026-11-17 macOS 制作与发布能力
+
+- 原因：源码、启动器、打包脚本和数据路径此前按 Windows 写死（`.bat`、`python.exe`、`%LOCALAPPDATA%`、NSIS、`taskkill`）。换到 mac 后开发版直接报“找不到 Python”，`daemon.rs::data_dir()` 在缺少 `LOCALAPPDATA` 时回退到 `env::temp_dir()`，导致 `zly-edit` 与桌面端数据目录分叉；发布用 Chrome 只认 Windows 安装路径，制作与发布链路无法成立。
+- 数据目录：新增 `backend/app/platform_paths.py`：Windows `%LOCALAPPDATA%`、macOS `~/Library/Application Support`、Linux `$XDG_DATA_HOME` 或 `~/.local/share`。`app/config.py`、`app/standalone/bootstrap.py`、`drama_main.py` 与 Rust `daemon.rs::data_dir()` 共用同一规则，CLI 与桌面端不再分叉。
+- GUI PATH：macOS 从 Finder 启动不继承登录 shell 的 PATH，`configure_environment` 在 `shutil.which` 之前补 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`~/.codex/bin`、`~/Library/pnpm` 等（只补存在且未出现的目录，可重复调用）。FFmpeg、PowerShell 与 Agent CLI 因此可被发现。
+- 进程与文件：`daemon.rs::process_is_running` 在 unix 用 `libc::kill(pid, 0)`（`EPERM` 视为存活），替换原先“非 Windows 恒为 true”；开发版监督进程校验、`clear_stale_development` 与“该目录已有其他引擎”判定在 mac 上按真实进程状态工作。`reveal_path` 在 macOS 用 `open -R` 在 Finder 中定位。
+- Agent：`agents.discover` 统一按 `codex.exe`/`codex.cmd`/`codex` 查 PATH，再回退平台安装目录（Windows `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`，macOS `~/.codex/bin`）；`runner.discover_codex` 复用同一实现，删除重复的 Windows 硬编码。
+- 发布通道：`browser_channel.chrome_candidates` 增加 `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` 与 `~/Applications/...`，并补 `google-chrome` 名称探测；专用配置目录、CDP 端口文件、登录态与回执协议不变。
+- 启动与打包：`dev.mjs` 按 `path.delimiter` 解析 PATH、按平台探测 `python3`/`python` 与 `.venv-build/{bin,Scripts}`、按平台命名探测 FFmpeg、默认数据目录改为平台路径、缺 Rust 时区分 MSVC 与 Xcode CLT 提示。新增根目录 `启动漫剧管理开发版.command`、`启动漫剧管理.command`，`desktop-drama-manager/build-mac.sh`（PyInstaller sidecar → `zly-edit-<host>` → Tauri `.app`/`.dmg`），以及 `src-tauri/tauri.mac.conf.json`（`targets=["app","dmg"]`、mac 资源清单、`minimumSystemVersion 11.0`、ad-hoc 签名）。Windows 的 `build.ps1`、`tauri.conf.json` 与 NSIS 配置未改。
+- 新建剧目：`library.create_project` 继续调用工作区标准 `tools/新建剧集.ps1`（只用 `New-Item`/`Copy-Item`/`[IO.Path]`，PowerShell 7 在 mac 可执行）；缺 PowerShell 时按平台提示 `brew install --cask powershell`。
+- 边界：HTTP 协议、数据库结构、任务与发布回执、账号/封面/核验门、完全访问与越界校验均未改；未签名构建仅供本机使用，分发需 Developer ID 与公证；外部技能内容与 Agent 登录不在仓库内。
+- 文件：`backend/app/platform_paths.py`（新增）、`backend/app/{config.py,standalone/bootstrap.py}`、`backend/drama_main.py`、`backend/app/drama/{agents,runner,browser_channel,library}.py`、`backend/tests/test_platform_paths.py`（新增）、`desktop-drama-manager/{dev.mjs,build-mac.sh}`、`desktop-drama-manager/src-tauri/{Cargo.toml,tauri.mac.conf.json}`、`src-tauri/src/{daemon.rs,lib.rs}`、`启动漫剧管理开发版.command`、`启动漫剧管理.command`、`frontend/src/drama/Automation.tsx`、`.gitattributes`、`.gitignore`、`docs/MACOS.md`（新增）及 README、本快照与《功能说明与扩展指南》。
+- 验证：Windows 上 `python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q` 336 项通过（跳过 6 项；新增 13 项平台路径用例，覆盖三平台数据目录、GUI PATH 去重、Chrome/Agent 候选与回退）；`pnpm --dir frontend build` 75 项测试 + TypeScript + 生产构建通过；Windows `cargo check --bins` 通过，macOS cfg 分支另以 `aarch64-apple-darwin` 独立 crate 完成 type-check。完整 `cargo check --target aarch64-apple-darwin` 在 Windows 主机上因缺少 macOS 交叉编译器（`cc`）在中途的 C 构建脚本处失败，属工具链限制；mac 实机按 `docs/MACOS.md` 复验。
+- 回滚：还原上述平台分支即恢复 Windows-only 行为；数据目录无迁移脚本，回退时把 `~/Library/Application Support/com.zly.dramamanager` 拷回 `%LOCALAPPDATA%` 即可，SQLite 与任务记录格式未变。仅回退打包可删除 `tauri.mac.conf.json` 与 `build-mac.sh`，不影响开发版。
+
+## 2026-11-18 删除视频并同步清理关联记录
+
+- 需求：分镜选片与成片页此前只有查看入口。坏 take、试生成成片或外部导入的错误成片只能手动删文件，列表仍以“本地未找到”长期保留，生成记录、选片和工作流继续指向不存在的文件。
+- API：新增 `DELETE /api/drama/projects/{project_id}/episodes/{episode}/videos/{file_id}`，无请求体，成功返回刷新后的本集 Detail，并额外带 `deletion` 回执摘要。只接受本集已登记且 `kind` 为 `video` 或 `final` 的文件；删除前重新扫描本集，要求目标为普通文件且位于本集制作目录或 `03_交付成片/<集号>/`，不接受符号链接、目录外路径或已不在本地的文件。
+- 关联清理：物理删除视频文件，并清理空的版本子目录；重写 `03_生成方案` 下含 `outputs` 的 JSON，移除 `path` / `localPath` 指向该文件的条目，其他 take、镜头与批次保留；若视频是本版工作流的 `finalVideo`，删除该工作流 JSON；路径命中 `00_项目管理/成片保留记录.json` 当前采用项时移除该集条目；从本集选片移除对应 `fileId` 并递增 `revision`；在 `02_分集制作/<集号>/06_后期工程/清理/<集号>_素材删除记录.json` 追加删除回执，记录原路径、文件名、SHA-256、字节数、资产 ID、take 及被清理的生成记录/工作流/选片/账本清单。
+- 守卫：发布中、待核对、已发布或已替代的成片拒绝删除（`publication.status ∈ PENDING_PUBLICATION`、`status` 为 `published`/`reviewing`/`publishing`/`superseded`、存在 `publishedRetention` 或 `finalRetention.status=superseded`）；仍被任一工作流 `inputs` 作为剪辑输入引用的原片拒绝删除；当前选片指纹已命中 `selection.edits`（已进入剪辑工程）的素材拒绝删除；同集存在运行、排队、等待发布或定时发布任务时由 runner 抛出 409。剧本、分镜、提示词、质检证据与发布证据不删除。删除后立即重扫本集，前端据此刷新选片、成片和工作流列表。
+- 文件：`backend/app/drama/{library,runner,api}.py`、`frontend/src/drama/{Shots.tsx,Finals.tsx,App.tsx,api.ts}`、`backend/tests/test_drama_delete_video.py`（新增 8 项）、`frontend/src/drama/{Shots.test.tsx,Finals.test.tsx}`、本快照与《功能说明与扩展指南》、README。无数据库迁移，不改任务、发布、授权、选片 revision 语义、用户技能或全局 Codex 配置。
+- 验证：新增后端 8 项用例覆盖候选片/成片删除、生成记录与选片清理、工作流与保留账本移除、已发布守卫、剪辑工程守卫、同集任务互斥及 API 路由；前端 77 项测试、TypeScript 与生产构建通过。全量后端 344 项中 `test_drama_scheduling` 的实时调度用例在整套并发下超时一次，单独复跑 4.9 秒通过，属于既有计时用例波动，与本次路由和 Library 改动无关。
+- 回滚：移除该路由、前端删除入口及 Library 删除方法即可恢复只读行为；已删除文件不可恢复，但回执保留原 SHA-256 与平台资产 ID，可按原生成记录补下载。回滚不触碰任务、工作流历史或已保留的删除回执。
+
+## 2026-11-18（同日补充）整集删除并清空本地内容
+
+- API：新增 `DELETE /api/drama/projects/{project_id}/episodes/{episode}?confirm=<集号>`。`confirm` 必须与路径集号一致（忽略大小写），否则返回 400；集号继续由 `episode_root` 的 `S01E01` 正则校验，拒绝目录穿越，集目录为符号链接时直接拒绝。
+- 清空范围：递归删除 `02_分集制作/<集号>`（剧本、分镜、生成方案、生成记录、原片、图片、成片、质检、工作流、选片、本集清理回执）和 `03_交付成片/<集号>`；删除 `99_临时文件` 下以本集号开头且带边界分隔的临时目录（`S01E010` 不会误中 `S01E01`）；保留其他集数、公共资产和项目根文件。
+- 项目级记录：扫描 `00_项目管理/*.json`，移除 `episodes[集号]` 条目（成片保留记录、发布后清理记录等），并移除 `files` 中路径位于本集 `02_分集制作/<集号>` 或 `03_交付成片/<集号>` 的键（版本保留记录）；`剧集删除记录.json` 本身跳过。每次整集删除向 `00_项目管理/剧集删除记录.json` 追加回执，记录文件数、字节数、工作流版本、临时目录和被更新的账本；回执写入失败时删除结果带 `warning`，不回滚已删除内容。
+- 守卫：runner 在同集有运行、排队、等待发布或定时发布任务时返回 409；任一工作流 `publication.status` 为 `publishing`/`submitted`/`needs_check`/`reviewing` 或工作流 `status` 为 `publishing`/`reviewing` 时拒绝删除，先处理 AI 任务。已发布（`published`）的本地集允许按明确确认删除，抖音线上作品不在本地删除范围。已完成的 AI 任务历史与独立剪辑工程不随整集删除，需在各自入口处理。
+- 界面：集数列表的“更多操作/右键菜单”新增“删除整集…”，打开确认弹层；弹层列出清除范围与不可恢复提示，必须手工输入完整集号后才能点“永久删除整集”。成功后刷新剧目集数与资料库；若删除的是当前打开集，则清除选中并返回剧目主页。
+- 文件：`backend/app/drama/{library,runner,api}.py`、`frontend/src/drama/{EpisodeList.tsx,App.tsx,api.ts,EpisodeList.test.tsx}`、`backend/tests/test_drama_delete_episode.py`（新增 6 项）、本快照与《功能说明与扩展指南》、README。无数据库迁移，不改任务、发布、授权、选片 revision 语义、用户技能或全局 Codex 配置。
+- 批量删除：新增 `POST /api/drama/projects/{project_id}/episodes/delete`，请求 `{episodes: [...], confirm: "删除N集"}`，N 为去重后的集数（1–100），确认串忽略空白差异。服务端先对全部集做预检（集号格式、目录存在、符号链接、正在发布/待核对工作流），runner 再逐集检查运行、排队、等待发布与定时发布任务；任一预检失败时不删除任何集。通过后逐个复用单集删除并跳过中间的项目详情重扫，返回 `{deleted, failures, project}`；文件占用等执行期失败写入 failures，已成功集保留删除回执，界面保留失败集的选择便于重试。
+- 批量界面：集数列表批量栏新增“删除已选（N 集）”，确认弹层列出去重后的集号，必须输入“删除N集”才能提交；单集与批量共用清空范围、项目级账本规则和删除回执。
+- 验证：新增后端 11 项用例（6 项单集、5 项批量）覆盖确认串、整集清空、跨集与临时目录边界、项目级账本清理、待核对发布拒绝、任务互斥、批量预检与 API 路由；前端 77 项测试、TypeScript 与生产构建通过；全量后端 355 项通过（跳过 6 项）。此前一次全量运行中既有实时调度计时用例在整套并发下偶发超时，单独复跑 4.9 秒通过，后续全量未再复现。
+- 回滚：移除该路由、集数菜单与确认弹层、Library 删除方法即可恢复；已删除的整集内容不可恢复，删除回执保留文件数、字节数、工作流版本与账本变更，但不保存每个大视频的哈希。回滚不触碰其他集数、AI 任务历史与独立剪辑工程。
+
+## 2026-11-18（同日补充）按剧本生成抖音横竖封面
+
+- 需求：图片页此前只能查看已有素材，封面要么在发布回合由 AI 补，要么手工放到目录。新增“按剧本生成封面”：管理器读取本集剧本，提取剧名与剧情摘要生成可编辑提示词，调用已配置的云端生图渠道一次生成横版 4:3 与竖版 3:4，直接落到本集封面目录；本版工作流可编辑时同步登记 `covers`，发布准备直接使用，不再依赖抖音推荐或发布回合临时生图。
+- 配置：沿用 AI 执行器设置里的 `coverImage` 区块，新增 `provider` 与 `skillScript`。`openai_images` 走 OpenAI 兼容 `/images/generations`（`baseUrl` 默认 `https://api.openai.com/v1`，模型默认 `gpt-image-1`，单张超时 150 秒）；`openai_api_skill` 执行本机 `openai-api-image` 技能脚本（默认模型 `gpt-image-2.5-flare`，超时 300 秒），脚本路径留空时依次探测 `~/.sclaw/agent/skills/openai-api-image/scripts/openai_image.py` 与 `~/.codex/skills/openai-api-image/scripts/openai_image.py`。旧配置没有 `provider` 时按直连模式处理，原有抖音推荐超时回退行为不变。
+- 凭据：管理器保存的 API Key 继续用本机凭证主密钥加密，界面只回显掩码；技能模式若管理器填了 Key，仅通过子进程环境变量 `OPENAI_API_KEY` 传入，不写命令行、提示词或项目文件，也不覆盖技能的既有配置；未填 Key 时用脚本 `--status` 检查技能自己保存的凭据（结果按脚本 mtime 缓存 30 秒），缺失则明确提示先保存凭据或在此填写。切换 provider 时若模型仍是另一模式的默认值，前端自动换成新模式的默认模型；自定义模型不覆盖。
+- 提示词：默认取本集最新一份 Markdown/TXT 剧本（可在弹层切换），标题取首个一至三级标题，文件名兜底；正文去掉 frontmatter、HTML 注释、代码块及角色/服装/时长/模型/提示词等元数据行，按句号截取约 1600 字摘要。提示词要求人物、关系、环境来自剧本，选取最有冲突或悬念的一刻，只保留剧名一处中文标题，模型写不好中文则改为纯画面，并分别适配横竖构图。用户可在弹层里改标题与提示词，标题上限 80 字，提示词上限 12000 字且不得短于 20 字；生成时再按横竖方向追加构图要求。
+- 生成与落盘：两张图并行请求，模型输出 1024×1536 / 1536×1024 后居中裁切到精确 3:4 / 4:3，写出 `S01E01_抖音封面_竖版_3x4_<版本>.png` 与 `S01E01_抖音封面_横版_4x3_<版本>.png`。目录优先用工作流 `paths.coverDir`，否则用 `02_分集制作/<集号>/04_生成素材/图片/封面/<版本>/`，并校验必须位于本集目录内。已存在同名文件时追加时间戳与序号，绝不覆盖旧图；旧文件即使被工作流替换也保留，便于回退。
+- 工作流登记：生成前检查本版工作流；存在 `publication.status` 属于待发布/待核对、工作流状态为 `published`/`reviewing`/`publishing`/`superseded`、有 `publishedRetention` 或 `finalRetention.status=superseded` 时直接拒绝，不生成也不改记录。生成期间不持管理器全局锁，完成后重新核对同集任务再写回，避免生图几分钟占住其他集的任务入口。登记时保留工作流其他字段，写入两张封面的 `path`/`sha256`/`ratio`/`provider`/`model`/`source=script_generation`/`script`/`prompt`/`generatedAt`，并追加 `coverGeneration` 摘要；随后由 `publication.cover_candidates` 优先使用显式登记的封面，不再被目录里多份历史封面的 glob 冲突挡住。本版没有工作流（仅剧本或还没成片）时仍生成文件并返回 `registered:false`，提示先生成或导入本版成片，不擅自创建工作流。生成后若同集已有任务启动，登记失败只返回 `registrationError`，已生成的图片保留。
+- API：新增 `GET /api/drama/projects/{project_id}/episodes/{episode}/cover-context?scriptId=&version=`，返回剧本列表、当前选中剧本、标题、默认提示词、可选版本及各版可登记/阻断状态、现有封面、渠道可用性与本集任务占用；新增 `POST /api/drama/projects/{project_id}/episodes/{episode}/cover`（201），请求 `{version?,scriptId?,title?,prompt?}`，返回 `{detail,version,title,prompt,script,provider,model,covers,registered,registrationError}`。`GET/PUT /api/drama/ai/settings` 的 `coverImage` 增加 `provider`、`skillScript`，`runner` 的公开设置增加 `coverGenerationSupported`。
+- 前端：`Images.tsx` 顶部新增“按剧本生成封面”，弹层可切换剧本/版本、改标题与提示词、预览本版已登记封面，显示当前渠道、模型、可能产生费用的提示以及本集任务占用或不可用原因；生成成功刷新本集资料，登记失败按警告保留结果。`Automation.tsx` 的封面生图区块增加模式选择与技能脚本路径，按模式显示 Base URL、模型和 Key 的填写说明。深浅两套主题沿用现有样式变量。
+- 边界：不改数据库结构、任务/发布/授权/选片 revision 语义、用户技能内容或全局 Codex 配置；不自动点击发布，不绕开发布前账号、文案、成片哈希、点击门与核验。生成是显式付费操作，只有用户点击并确认提示词后才调用；发布回合的抖音推荐超时回退仍是独立入口，继续使用固定回退提示词。
+- 验证：新增 `backend/tests/test_drama_cover_generation.py` 11 项，覆盖两种 provider 默认值与非法值、技能脚本缺失、Key 仅经环境变量传给子进程、剧本标题/摘要提取、直连双比例生成与命名/不覆盖、上下文、生成登记、已发布版本阻断、显式登记封面优先；相关封面回退 10 项保持通过。后端全量 `python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q` 366 项通过（跳过 6 项）；`pnpm --dir frontend build` 85 项测试、TypeScript 与生产构建通过。夹具使用本地伪造的 HTTP/脚本响应，未消耗真实生图额度，也未在真实抖音发布现场验证新封面；上线前请用一集未发布版本实际生成并核对横竖图与标题文字。
+- 回滚：移除两个封面路由、`Images.tsx` 生成入口与 `Automation.tsx` 新模式字段即可恢复只读封面；`cover_image.py` 的直连/技能分支和 `cover_generation.py` 可整体保留但不调用。已生成图片与已写入的 `covers`/`coverGeneration` 是用户内容，回滚代码不删除；需要撤销登记时手工恢复工作流 JSON。
+
+## 2026-11-18（同日补充）项目库直接生成项目合集封面
+
+- 需求：分集封面已经能从剧本生成，但项目库卡片仍只能展示 `01_公共资产/封面` 里已有的合集图或最新分集封面；想给整部剧做一张门面图，必须先手工找目录、用外部工具生成。项目卡新增“生成封面”，选中剧目就能从本剧剧本生成一张 16:10 横版合集封面，并立即成为项目库卡片封面。
+- 取材：`project_cover.project_scripts` 扫描本剧所有 `02_分集制作/<集号>/01_剧本` 下的 Markdown/TXT，按集号、剧本版本自然倒序排列；默认取最新一集的最新版本，弹层可切换。标题默认剧名，也允许在弹层改到 80 字。`cover_image.build_project_prompt` 去掉 frontmatter、代码块和角色/服装/时长/模型等元数据，截取约 1600 字剧情摘要，要求人物、关系和环境来自剧本，只保留剧名一处中文标题，模型写不好中文则改为纯画面，并明确 16:10 横版构图。
+- 生图：`cover_image.generate_project_cover` 复用现有 `coverImage` 配置的 `openai_images` 直连或 `openai_api_skill` 本机技能模式，只请求一张 1536×1024，再居中裁切到精确 16:10；直连单张超时 150 秒，技能 300 秒；Key 仍由本机凭证主密钥加密，技能模式只经子进程 `OPENAI_API_KEY` 传递。
+- 落盘：输出到 `01_公共资产/封面/合集/vNNN/<剧名>_合集封面_16x10_vNNN.png`，同目录写 `_提示词_vNNN.txt` 与 `_生成记录_vNNN.json`（含剧本集号、剧本 SHA-256、提示词 SHA-256、图片 SHA-256、比例、尺寸、provider/model）。每次生成分配下一个空闲版本，旧版本图片、提示词与记录全部保留；同一版本文件已存在时追加时间戳，不覆盖。生成先写系统临时目录，完成后在短锁内分配版本并原子替换到项目目录，慢速网络请求不占管理器全局锁。
+- 项目卡封面选择：新增 `00_项目管理/项目封面.json` 显式清单，记录本次生成的图片、提示词、记录和版本；`library.collection_cover` 先校验清单中的图片（必须在本剧目录内、普通文件、图片后缀）并优先返回，再回退原有“合集 > 剧名 > 其他图 > 最新分集封面”的扫描顺序。这样即使 `01_公共资产/封面` 里还有排序更靠后的旧合集图，项目卡也稳定显示本次生成结果。清单缺失或图片被删时自动回退旧规则，不破坏已有项目。
+- API：`GET /api/drama/projects/{project_id}/cover-context?scriptId=` 返回剧本列表、默认/选中剧本、剧名、提示词、现有项目封面、生图渠道可用性与不可用原因；`POST /api/drama/projects/{project_id}/cover`（201）接收 `{scriptId?,title?,prompt?}`，返回刷新后的 `project`、`version`、`title`、`prompt`、`episode`、`provider`、`model`、`cover{path,url,sha256,ratio}`、`promptPath`、`recordPath`，清单写入失败时带 `warning` 但保留图片。与分集封面路由分离，不改分集工作流、发布状态或选片。
+- 前端：`ProjectCard` 的可点击主体外新增“生成封面”按钮（与“打开封面文件夹”同处操作行，避免按钮嵌套）；新增 `ProjectCoverModal`，可切换取材剧本、改标题与提示词、预览当前项目封面、显示渠道与费用提示；成功后用返回的 `project` 立即替换项目库列表中的卡片，无需刷新整页。
+- 边界：本功能只生成项目库门面图，不登记任何分集工作流，也不替代分集 4:3/3:4 抖音封面；没有可用剧本时明确阻断，不生成占位图。生成是显式付费操作；标题文字仍由模型生成，可能出现错字或无字，首次使用需目视核对。
+- 验证：新增 `backend/tests/test_drama_project_cover.py` 5 项，覆盖最新剧本与剧名提取、版本化落盘/提示词/记录/清单、显式清单优先于旧合集图、二次生成保留旧版、无剧本阻断、单图 16:10 裁切与不覆盖；项目卡新增 1 项静态渲染用例。后端全量 `python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q` 371 项通过（跳过 6 项）；`pnpm --dir frontend build` 86 项测试、TypeScript 与生产构建通过。夹具使用伪造生图响应，未消耗真实额度，也未在桌面窗口目视验收弹层；首次真实生成请核对项目卡裁切、标题文字与 `项目封面.json`。
+- 回滚：移除两个项目封面路由、`ProjectCard` 生成按钮、`ProjectCoverModal` 与 `project_cover.py` 调用即可恢复原只读项目封面；已生成的图片、提示词、记录和 `项目封面.json` 是用户内容，回滚代码不删除。
+
+## 2026-11-18（同日补充）封面设置可从上游拉取生图模型
+
+- 需求：封面设置里的模型此前只能手填，用户需要自己记住服务商的模型 ID；中转或兼容服务的模型名又经常变化。现在直连模式可从服务端 `/models` 读取可用模型，选中后写回同一个模型字段，同时保留手动输入作为兜底。
+- 后端目录：`OpenAICompatibleClient.list_models()` 以 GET 请求 `{baseUrl}/models`，只读取目录、不生成图片；兼容标准 `{"data":[...]}` 和直接返回数组两种格式，复用 `parse_model_catalog` 解析 `id/label`，错误经 `raise_llm_http_error` 转成明确的鉴权、计费、超时或服务错误。新增 `cover_image.list_models()`：直连模式可按表单里尚未保存的 `provider/baseUrl/apiKey` 探测；`apiKey` 留空时使用已加密保存的 Key，临时 Key 只用于本次请求，不落盘、不回显。技能模式没有远程目录，直接返回 400 并提示手动填写技能支持的模型。
+- 筛选规则：按模型 ID 中的 `image`、`gpt-image`、`dall-e`、`flux`、`stable-diffusion`、`sdxl`、`seedream`、`kolors`、`qwen-image`、`wanx`、`hunyuan-image`、`ideogram`、`recraft`、`imagen` 等标记筛出图片模型；上游一个都没有时返回完整目录并标记 `filtered:false`，避免自定义代理使用不透明模型名时被误判为空。返回 `{models:[{id,label,image}],total,filtered,message}`。
+- API：新增 `POST /api/drama/ai/cover-models`，请求 `{provider?,baseUrl?,apiKey?}`，返回上述目录；未保存的新地址和新 Key 可直接测试，缺少 Key、非法 URL、技能模式或上游错误都经现有 `call()` 转成 400。原有 `GET/PUT /ai/cover-image` 和生成接口不变。
+- 前端：`Automation.tsx` 的“生图模型”在直连模式改为可搜索 `AutoComplete`，右侧“拉取模型”按钮只调用目录接口；拉到列表后展示“已筛选 N 个图片模型/未识别出明显图片模型”的说明，失败显示错误提示且不清空已填模型；当前模型为空时自动填入列表第一项，已有自定义模型不覆盖。切换到技能模式时隐藏拉取按钮和目录提示，恢复手填技能模型。交互修复：`AutoComplete` 会把表单里的当前模型当作搜索词，已保存的 `gpt-image-1` 不在新目录时，点开只命中 `gpt-image-1-mini`、`gpt-image-1.5`。现在将 `coverModelSearch` 与表单值分离，聚焦、选中和清空都重置搜索，只有主动输入才筛选；`allowClear` 可恢复全部候选，目录提示会额外说明当前值不在本次目录但仍可手动保存；弹层挂到 `document.body` 并提高 `z-index`，避免被说明或滚动容器遮挡。
+- 边界：拉取模型是只读网络请求，不会触发生图、不扣生图额度，也不验证该模型是否真的支持图片生成或当前账号是否有权限；最终仍需用户保存设置并实际生成一次确认。模型目录可能包含聊天、嵌入或语音模型，筛选只是启发式；中转服务的 `/models` 可能需要额外鉴权或根本不提供，此时继续手填。不改变任务、发布、授权、选片 revision 或数据库结构。
+- 验证：新增封面生图用例增至 16 项，覆盖图片模型筛选与全量回退、技能模式/缺 Key/非法 URL 阻断、`/models` 对象与数组响应解析、401 鉴权错误、路由透传未保存字段及 400 映射。后端全量 376 项通过（跳过 6 项）；`pnpm --dir frontend build` 86 项测试、TypeScript 与生产构建通过。另用已保存 Key 实测官方 `/models`：上游 98 个模型，筛出 11 个图片模型；管理器页面下拉候选共 11 项（虚拟列表可滚动），未记录或回显 Key。
+- 回滚：移除 `POST /ai/cover-models` 路由、`runner.cover_models`、`cover_image.list_models`/`looks_like_image_model` 与 `OpenAICompatibleClient.list_models`，并把前端 `AutoComplete`、搜索状态、`allowClear`、弹层样式、按钮和目录提示恢复为 `Input` 即可；模型字段和已保存设置不受影响。
+
+## 2026-11-18（同日补充）AI 设置弹层统一提交封面配置
+
+- 根因：`AiSettingsModal` 内并列两个 `Form`。底部 Modal `onOk` 调用 `save()`，只 `PUT /ai/settings`；封面表单的 `enabled/provider/baseUrl/model/skillScript/apiKey` 只由正文里的“保存封面生图设置”调用 `PUT /ai/cover-image`。用户打开“启用封面生图”后点底部“保存设置”，界面状态已变但请求未包含封面字段，所以重新打开仍从后端读回关闭状态。
+- 实现：抽出 `saveCoverValues()` 统一读取 `coverForm.getFieldsValue(true)`、提交封面接口并回写 `cover` 状态。`save()` 在 `settings.coverGenerationSupported === true` 时先校验执行器表单和封面表单，保存 `/ai/settings` 后再调用 `saveCoverValues()`；成功提示区分“AI 设置已保存”和“AI 设置和封面生图设置已保存”。若封面保存失败，执行器设置已保存、弹层保持打开，顶部错误和 `message.error` 同时说明“封面生图设置未保存”，避免误报全部成功。单独保存封面的按钮继续保留；正文增加“底部保存会同时保存这里”的说明。
+- 边界：`apiKey` 仍只在非空时提交，留空不清除已保存的加密 Key；不改后端接口、任务/发布/授权/选片语义或数据库结构。`saveCover()` 继续复用同一提交函数。
+- 验证：真实桌面窗口按用户路径操作——打开“启用封面生图”→点底部“保存设置”→`GET /api/drama/ai/settings` 返回 `coverImage.enabled=true`、`available=true`、`hasApiKey=true`→重新打开设置，开关可访问性状态为 `selected=true`。前端 `pnpm --dir frontend build` 86 项测试、TypeScript 与生产构建通过；未生成图片、未消耗生图额度。
+- 回滚：将 `save()` 恢复为只提交 `/ai/settings`，删除 `saveCoverValues()` 复用和底部说明即可；已保存的 `coverImage` 与加密 Key 不受影响。
+
+## 2026-11-18（同日修正）项目合集封面改为 1080×1080 方图
+
+- 问题：用户明确抖音合集封面最佳尺寸为 1080×1080；旧实现 `PROJECT_SIZE="1536x1024"`、`PROJECT_RATIO=(16,10)`，实际生成 16:10 横图，尺寸和比例都不符合要求。
+- 实现：`cover_image.py` 改为请求模型原生方图 `1024x1024`（OpenAI Images 支持的尺寸），`_crop_to_ratio` 先保证 1:1，再由新增 `_resize_to` 用 LANCZOS 精确缩放到 `1080x1080`；新增 `PROJECT_OUTPUT_SIZE/PROJECT_OUTPUT_TEXT`，生成结果返回 `outputSize`，记录中的 `width/height` 为实际 1080。提示词改为 1:1 方形、人物脸部和标题保持在中央约 60% 安全区，避免项目卡按 16:10 预览时裁掉关键信息。
+- 落盘与兼容：`project_cover.py` 文件名改为 `<剧名>_合集封面_1080x1080_vNNN.png`，ratio 回退改为 `1:1`；旧 `_16x10_` 图片、提示词、生成记录和 `项目封面.json` 均保持可读，不自动迁移、不删除。项目卡 CSS 仍是 16:10 + `object-fit:cover`，这是预览容器，实际输出文件是完整方图，卡片中会上下裁切。
+- 前端：`ProjectCoverModal` 的费用提示改为“1080×1080 的 1:1 方形抖音合集封面”。
+- 验证：`python -X utf8 -B -m unittest backend.tests.test_drama_project_cover -q` 5 项通过，断言请求 `1024x1024`、最终文件 `1080x1080`、比例 `1:1`、文件名 `_1080x1080_`，以及旧版保留和显式清单优先；后端全量 376 项通过（跳过 6 项，耗时约 328 秒）。`pnpm --dir frontend build` 86 项测试、TypeScript 与生产构建通过。夹具使用伪造生图响应，未调用真实 API、未消耗额度。
+- 回滚：恢复 `PROJECT_SIZE/PROJECT_RATIO/PROJECT_RATIO_TEXT`、删除 `_resize_to` 调用及文件名/文案改动即可；已生成的 1080 方图和旧 16:10 图都是用户内容，回滚不删除。
+
+## 2026-11-18（同日修正）桌面壳文件夹定位的成功判定
+
+- 根因：Tauri 2 命令返回 Result<(), String> 时，Ok(()) 序列化后由 invoke 解析成 
+ull。rontend/src/standalone/desktop.ts 的 invokeCommand 又把 invoke 拒绝也转成 
+ull，ProjectCard.openProjectCoverFolder 与 Images.openImageFolder 用 
+esult === null 当作失败，成功路径因此弹出“无法打开…请确认封面仍在本地”，而资源管理器随后才显示，形成“先报错再打开”。
+- 实现：desktop.ts 新增 
+unShellAction(command, path)，
+evealPath/openPath 改为返回 Promise<boolean>，只把捕获到的 invoke 拒绝视为失败；pickDirectory/pickMediaFiles/pickMediaFolder 仍用 invokeCommand，普通浏览器返回 
+ull 的既有语义不变。两个调用方函数改为返回是否真正定位成功，message.error 移到按钮点击处，仅在 alse 时显示。
+- 边界：
+eveal_path/open_path 的 Rust 实现、Tauri 权限清单、读取范围与路径校验均未改动；普通浏览器中不显示按钮，也不调用桌面命令。
+- 验证：rontend/src/drama/{ProjectCard,Images}.test.tsx 增加成功返回 	rue、失败返回 alse 的断言；pnpm --dir frontend build 通过（94 项测试、TypeScript、生产构建）。未运行后端测试（后端未改动）。
+- 回滚：恢复 invokeCommand 包装与 
+esult === null 判断即可。
+
+## 2026-11-18：项目标题复制与抖音合集描述（只读整理）
+
+- 原因：项目库只能打开剧目，剧名需要手工选择复制；抖音合集简介要在平台外另写，而管理器已保存每集真实发布标题、简介、话题和合集名，可以直接复用。
+- 实现：新增 `backend/app/drama/collection_copy.py`，按集号自然序扫描 `02_分集制作/<集号>/06_后期工程/工作流`，从新到旧按字段补齐 `episodeTitle`、`publishing.title/description/tags/collection.name`；合集名取 `Counter` 最高频（同频取较新），话题取标签与简介 `#` 的高频项，角色取最新剧本“人物：”行的“名字（岗位）”；无发布文案时用最新剧本标题《…》和剧名兜底。`compose()` 生成四行：合集名＋题材、最多三条看点、集数与角色、话题；`variant` 轮换看点。全部函数只读，不写工作流、剧本、台账或清单。
+- 接口与前端：新增 `GET/POST /api/drama/projects/{project_id}/collection-copy`（payload `collectionName`、`variant`），复用 `api.call` 的 400 映射；前端新增 `CopyTextButton`、`clipboard.copyText`（异步剪贴板失败回退 textarea + `execCommand`）、`CollectionCopyModal`；项目卡标题区改为“封面按钮＋标题按钮＋复制按钮＋集数按钮”，不再有嵌套按钮，卡片操作区新增“生成合集描述”；项目概览页也提供剧名复制与合集描述入口。
+- 边界：整理不调用模型/生图、不访问抖音、不写项目目录；合集名长度 40，`variant` 0–50；描述只是草稿，平台字数与审核仍以抖音页面为准，复制失败会提示手动复制。
+- 验证：`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q` 383 项通过（跳过 6 项，新增 7 项覆盖真实发布文案、旧版本补字段、无文案剧本兜底、手动合集名与看点轮换、未知剧目/超长名称、接口路由）。`pnpm --dir frontend build` 通过（92 项测试、TypeScript、生产构建）。用真实《我的同事都开挂了》只读调用确认合集名取到“女同事轮流来我工位”、话题与周屿/唐予宁两个角色，界面未做桌面截图验收。
+- 回滚：删除新增模块/组件/测试并还原 `api.py`、`manager_publication.py`、`App.tsx`、`ProjectCard.tsx`、`api.ts`、`drama.css` 即可；无数据迁移与落盘产物。
+
+## 2026-11-18（同日补充）项目库整剧删除
+
+- 需求：此前只能删单条素材、单集或批量集数，删掉一部不再做的剧必须离开管理器手工删目录；残留的 AI 任务、定时发布预约还会指向不存在的路径。项目库卡片新增“删除整剧”，一次清空一部剧的全部本地文件，并同步清空本剧在应用数据里的任务记录。
+- `Library.delete_project(project_id, confirm)`：要求 `confirm.strip()` 与本剧目录名完全一致，否则拒绝；只允许删除 `01_剧集项目/<剧名>` 这一层，命令拒绝工作区根目录（单剧模式）、`01_剧集项目` 之外的其他目录、符号链接/联接点目录。删除前遍历全部集调用既有 `_assert_episode_removable`，任一集处于 `publishing/submitted/needs_check/reviewing` 或 `publishing/reviewing` 时整部不删。新增 `is_link`（Windows 用 `st_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT` 识别 junction，Python 3.10 没有 `Path.is_junction`）、`tree_summary`（文件数与字节数）与 `assert_no_links`（目录树内任何符号链接/联接点都拒绝，避免 `rmtree` 穿过链接删到外部）。通过后用 `shutil.rmtree` 删除，失败抛 `ValueError` 说明已保留剩余文件；随后清理 `self.files` 与 `self.projects` 缓存。
+- 回执：因为剧目录已不存在，回执写应用数据目录 `project-deletions.json`（`schemaVersion`、`deletions[]`，每项含 `deletedAt/name/projectId/path/episodes/workflowVersions/summary`）；回执写入失败只返回 `warning`，不改变删除结果。
+- `WorkflowRunner.delete_project(project_id, confirm)`：在 `self.lock` 与 `library.lock` 下先做占用预检——按 `projectId` 或 `projectRoot` 归属本剧，且状态属于 `ACTIVE | {scheduled_for_publish}`、在 `clients/workers` 中、或 `_holds_publication_channel` 为真时抛 `FileExistsError`（API 映射 409），整部不删。删除成功后 `_purge_project_tasks` 移除本剧已结束任务的 `ai-tasks/<taskId>/`（task.json、日志、事件、发布凭据副本），并清掉 `cancelled/clients/workers/requests` 中的内存残留，返回 `tasksRemoved`；其他剧目任务不受影响。
+- API：新增 `DELETE /api/drama/projects/{project_id}?confirm=<剧名>`，成功返回 `{deleted, projectId, path, episodes, summary, tasksRemoved?, warning?}`；与既有 `DELETE /projects/{id}/episodes/{episode}`、`POST /projects/{id}/episodes/delete` 分开，不改选片、发布、工作流或剪辑协议。
+- 前端：`ProjectCard` 新增可选 `onDelete`，只有项目库页传入时才渲染红色“删除整剧”，保持“可点击主体 + 独立按钮行”结构避免按钮嵌套；新增 `ProjectDeleteModal`，弹层说明删除范围、目录、不可恢复与剪辑工程素材失效，`projectDeleteReady` 要求输入完整剧名后才启用删除按钮，成功后由 `App` 从列表移除该项目并在必要时回退到项目库视图，同时刷新任务列表。`drama.css` 增加图标右对齐与弹层正文样式。
+- 边界与取舍：删除是显式破坏性操作，不入回收站；不修改 `drama-library.json` 之外的应用配置，不触碰工作区其他剧目、`01_公共资产` 之外的共享目录或磁盘上其他路径。已创建的独立剪辑工程保留，但其素材路径失效。任务记录随剧删除是有意为之：这些记录只描述已不存在的剧，留着会形成悬空引用；需要留档请先备份剧目录与应用数据。
+- 验证：新增 `backend/tests/test_drama_delete_project.py` 7 项，覆盖剧名确认、只删目标剧并保留同工作区另一部、回执内容、待核对发布阻断、单剧工作区根目录阻断、活动任务 409（`FileExistsError`）、已结束任务记录随剧清理、API 的 400/403/200 与删除后工作区列表。后端全量 `python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q` 390 项通过（跳过 6 项）；`pnpm --dir frontend build` 97 项测试、TypeScript 与生产构建通过；`ProjectCard.test.tsx` 增加删除按钮渲染用例，新增 `ProjectDeleteModal.test.tsx` 2 项确认门槛用例。未删除真实剧目录，也未在桌面窗口目视验收弹层。
+- 回滚：移除 `DELETE /api/drama/projects/{project_id}` 路由、`runner.delete_project`/`_purge_project_tasks`/`_task_belongs_to`、`Library.delete_project` 与两个 helper、`ProjectDeleteModal`、`ProjectCard` 的 `onDelete` 按钮及 `App` 的状态即可；已删除的剧目录无法通过代码回滚恢复。
+
+## 2026-11-18（同日补充）纯图文剧本与抖音图文发布
+
+- 需求与范围：此前管理器只管理视频分集，图文内容只能手工整理后到抖音网页发布。本次在不改变视频制作、选片、剪辑、定时发布和 AI 任务协议的前提下，新增“图文作品”纵向链路：识别纯图文剧本、生成可编辑的图文草稿、按顺序选择本地图片、复用管理器专用 Chrome 的抖音“发布图文”通道，并在点击前保留现场、点击后到作品管理核验。图文不创建 `ai-tasks` 任务，也不复用视频工作流的 `finalVideo/publishing` 结构。
+- 剧本识别与解析：新增 `backend/app/drama/photo_script.py`。`parse_script(text)` 先去掉 BOM/frontmatter，再按 `作品类型/内容形式/剧本类型/形式：图文`、前 2000 字的“图文剧本/图文作品”、或“至少两个页标题且至少一个 `文案：`”判定 `kind='photo'`；普通视频剧本返回 `kind='video'`，仍可手动做图文。页边界优先 `第N页/图N/PN`（可带 `#`），其次在完全没有页标题和 `---` 时用 `##/###` 小节，最后才按空行分段；第一个页标题之前的标题/类型/标签区会被丢弃。每页输出 `heading/caption/visual/prompt/text`，标签行用 `标签：`/`话题：`；`suggested_description()` 只拼接页面文案，不调用模型。解析是只读的，不改写剧本。
+- 草稿与资产：新增 `backend/app/drama/photo_post.py`。草稿固定为 `02_分集制作/<集号>/06_后期工程/图文作品/<集号>_图文作品.json`，字段包括 `schemaVersion/project/episode/scriptId/scriptPath/scriptType/title/description/tags/collection/declaration/account/images/revision/status/publication/preparation`；每张图片记录 `path/caption/sha256/size/width/height`。图片候选来自 `Library.episode()` 已扫描的 `04_生成素材/图片` 与 `03_交付成片/<集号>`，不额外建立媒体索引，避免产生失效的 `/files/<id>/media` 链接。
+- 校验与乐观锁：`save_post()` 要求 `revision` 与磁盘一致（否则 409），标题 ≤20 字、描述 ≤1000 字、话题 ≤10 个且每个 ≤20 字、图片 1–35 张、单张 ≤50 MB、仅 png/jpg/jpeg/webp、路径必须在本剧目录内、不得重复；保存时重新计算 SHA-256 并递增 `revision`。图草稿允许暂时无图/无文案，但 `prepare_post()` 会用 `_readiness()` 统一列出缺失项并拒绝；已有发布点击记录、`publication.status in {published,reviewing,unverified}` 时禁止保存。准备后修改任何内容会改变 `revision` 或 `draftSha256`，`confirm_post()`/`photo_channel.publish()` 会拒绝旧准备，必须重新准备。
+- 管理器 Chrome 图文通道：新增 `backend/app/drama/photo_channel.py`，复用 `browser_channel` 的 `status/launch/_new_tab/_connect/_target/_close_tab`、专用 profile 与 CDP。准备流程：打开 `content/upload` → 点击“发布图文”标签 → 等待图片 `input[type=file]` → 用 `DOM.setFileInputFiles` 一次写入有序图片列表 → 等标题/描述表单出现且无“上传中” → 填写标题（原生 setter + input/change/blur）与描述/话题（优先 Slate `data-slate-editor`，回退 textarea）→ 复用视频通道的合集/自主声明选择器 → 截图 → 写 `<集号>_图文发布准备_<id>.json` 并停在 `awaiting_publish_confirm`。准备记录保存 `revision/draftSha256/images/title/description/tags/account/targetId/evidence`，不点击发布。
+- 单次点击与核验：`photo_channel.publish()` 先核对记录状态、点击计数、`revision`、`draftSha256`、图片 SHA-256、回执是否已存在，再读页面表单确认标题/描述/图片仍在；随后先写 `clickAttemptedAt/publishClickCount=1` 再调用视频通道的 `_click_publish()`。点击后的 `_wait_submission()` 单独实现：只把“发布成功/提交成功/审核中/跳转作品管理”视为提交，不把图文编辑器自身的 URL 变化误判为成功；出现安全验证/发布失败/核验超时抛 `browser_channel.UnverifiedPublish`（`clicked=True`），准备记录置 `unverified`，回执不伪造。真实回执写 `<集号>_图文发布记录_<id>.json`，并通过 `browser_channel._verify_publication()` 在作品管理按标题前缀读取 `已发布/审核中/未通过`，附带截图证据。
+- 发布编排与并发：`PhotoPostMixin` 加入 `WorkflowRunner` 基类。`prepare_post()`/`confirm_post()`/`abandon_post()` 都在 `self.browser_lock` 内执行，和视频管理器发布共用同一个 Chrome 槽位；`prepare_post()` 还会调用 `_assert_episode_available()`，同集有活动 AI 任务时拒绝。`prepare_post(auto_publish=True)` 在准备成功后同线程继续 `confirm_post()`，利用 `browser_lock` 的 `RLock` 保持槽位；默认仍为 `autoPublish=False`，由用户点“确认发布（仅一次）”。`confirm_post()` 成功后把草稿 `status` 置为 `published`/`reviewing`、`publication` 写入回执路径/点击时间/核验结果，并递增 `revision`；`abandon_post()` 只关闭未点击的发布页并把草稿恢复为 `draft`。
+- API：新增 `GET/PUT /api/drama/projects/{project_id}/episodes/{episode}/photo-post`，`GET` 支持 `scriptId` 查询；`POST .../photo-post/prepare`（`revision`、`account`、`autoPublish`）、`POST .../photo-post/confirm`（`revision`）、`POST .../photo-post/abandon`（`expectedUpdatedAt`）。`GET /api/drama/ai/settings` 增加只读 `photoPostSupported: true`，前端据此判断能力；旧客户端与旧任务不受影响，无数据库迁移。
+- 前端：新增 `frontend/src/drama/PhotoPost.tsx` 并挂到分集页签“图文作品”（位于“图片与封面”和“成片”之间）。页面展示剧本识别结果、页数、标题/描述/话题/合集/自主声明/账号字段、每页缩略图 + 配图选择 + 文案 + 上移/下移/删除，支持“添加一页”“一键加入全部图片”“按剧本页重置”；`editorFrom()` 优先恢复已保存草稿，没有草稿时用解析页文案预填。未识别为图文时显示手动编辑提示；准备完成后显示“发布页已准备完成，尚未提交”和“确认发布（仅一次）”；点击后未核验时显示红色“结果待核对”并锁定保存/准备/编辑。所有颜色使用 `--studio-*` 变量，沿用浅色/暗色主题。
+- 验证：新增 `backend/tests/test_drama_photo_post.py` 8 项，覆盖图文识别与页面/图片上下文、保存顺序与 SHA-256、revision 冲突、重复/越界/缺失图片、35 张与标题上限、缺标题阻断、准备→确认的单次发布、准备后改稿拒绝、通道在点击前拒绝变化草稿、放弃准备；`backend.tests.test_drama_photo_post + test_drama_library + test_drama_manager_publication` 57 项通过。`pnpm --dir frontend build` 通过：102 项测试（含新增 `PhotoPost.test.tsx` 5 项）、TypeScript 与生产构建。未连接真实抖音图文发布现场；`photo_channel` 的 DOM 选择器按当前创作者中心“发布图文”页面编写，首次真实使用需核对标签页、图片输入框、标题/描述编辑器和作品管理标题命中；未消耗生图或模型额度。
+- 回滚：先放弃未点击的图文准备，停止点击后的核对，再移除 `photo_script.py`/`photo_post.py`/`photo_channel.py`、`PhotoPostMixin` 基类、五条 `/photo-post` 路由、`photoPostSupported` 字段、`PhotoPost.tsx`/测试与分集页签及 `drama.css` 的 `.dm-photo-*` 样式；已保存的 `图文作品` 草稿、`07_质检/抖音发布` 回执和项目图片保留，不会被回滚删除。
+
+## 2026-11-18（同日再补充）图文作品本机图片上传
+
+- 需求：此前“图文作品”只能从 `Library.episode()` 已扫描的 `04_生成素材/图片` 与 `03_交付成片/<集号>` 里选图，用户把新图放进项目目录后还要等重新扫描。现在页面内可直接上传本机图片，上传后立即进入候选并自动填入空页，不新建媒体索引，也不改变图文的草稿与发布协议。
+- 后端：`photo_post.upload_image(root, episode, filename, content_type, data)` 先用 Pillow 的 `verify()` + `load()` 解码，按真实格式映射为 `.png/.jpg/.webp`；GIF、BMP、损坏文件、空文件和超过 `MAX_IMAGE_BYTES`（50 MB）的请求直接抛 `ValueError`。文件名只保留 stem，替换 `<>:"/\\|?*` 和控制字符，截断到 60 字；目录固定为 `03_交付成片/<集号>/图文`，用 `safe_path` 防越界、拒绝符号链接目录，`open('xb')` 保证不覆盖，重名追加 `_<序号>`。写入失败会删除半成品。
+- 编排与 API：`PhotoPostMixin.upload_photo_image()` 在 `library.lock` 内写盘，随后调用 `Library.episode()` 刷新索引并重建 `photo_post.context()`，把新图合并 `sha256/size` 后返回 `{image, context}`。新增 `POST /projects/{project_id}/episodes/{episode}/photo-post/images`，`UploadFile` 最多读 `MAX_IMAGE_BYTES + 1` 字节，成功 201；`ValueError/OSError` 仍由既有 `call()` 映射 400。上传不写草稿、不改 revision、不触发准备/发布。
+- 前端：`PhotoPost.tsx` 增加隐藏的 `input[type=file][multiple]`、工具栏“上传图片”、每页上传图标、空缩略图点击上传与整行拖放。`uploadImages()` 先按 MIME/扩展名和 50 MB 做客户端预检，再逐张调用 `api.uploadFile()`；每成功一张就把它并入 `context.images`，并填入起始页或其后第一个空页，没有空页则追加。上传期间 `busy='upload'` 禁用其他动作；已发布/待核对时入口禁用。`api.ts` 新增 `uploadFile<T>()`，直接提交 `FormData`，不手写 `Content-Type`，沿用 `ApiError` 的 400/409 错误文本。
+- 兼容与边界：仍只支持 png/jpg/jpeg/webp；上传的图进入 `03_交付成片/<集号>/图文/` 后会出现在所有本集图片候选里，但不删除、不改名用户在磁盘上的原文件。图片数量上限仍在保存/准备时按 35 张校验；上传本身不把文案烧录进图片，也不改变 SHA-256 校验逻辑。
+- 验证：`backend/tests/test_drama_photo_post.py` 由 8 项增至 12 项，新增“上传后落盘并刷新候选”“路径穿越文件名清理且不覆盖”“空文件/损坏文件/GIF/超限拒绝”三项，以及一项真实 multipart 上传接口用例；专项 12 项通过。`pnpm --dir frontend build` 通过：102 项测试、TypeScript 与生产构建；`PhotoPost.test.tsx` 增加“上传图片”“点击上传 / 拖入图片”渲染断言。未连接真实抖音图文页面，未在桌面窗口目视验收拖拽；首次使用请刷新开发页或重启后端以加载新路由。
+- 回滚：移除 `upload_image`、`upload_photo_image`、`POST .../photo-post/images`、`PhotoPost.tsx` 的上传/拖拽入口与 `api.uploadFile`，并撤回对应 CSS/测试即可；已上传图片保留在 `03_交付成片/<集号>/图文/`，不随代码回滚删除。
+
+## 2026-11-18（同日再补充）图文文件夹打开与候选刷新
+
+- 需求：上传按钮解决了“从系统选图”，但用户仍可能想直接把图片复制进本集图文目录，或把生成的图片批量拖进去。页面需要能打开这个目录，并在不丢失当前编辑的情况下重新识别新文件。
+- 后端目录：新增 `image_folder(root, episode)`（固定 `03_交付成片/<集号>/图文`）与 `ensure_image_folder()`；后者拒绝符号链接目录并 `mkdir(parents=True, exist_ok=True)`。`upload_image()` 复用它，`photo_post.context()` 新增 `imageFolderPath` 绝对路径，`imageFolder` 相对路径保留。
+- 打开接口：`POST /projects/{project_id}/episodes/{episode}/photo-post/folder` 调用 `PhotoPostMixin.photo_post_folder()`，在 `library.lock` 内建目录并返回 `{path, relative}`；不写草稿、不改 revision、不触发发布。打开动作仍由桌面壳完成，前端 import `openPath`（Tauri `open_path`），普通浏览器返回 false，按钮不渲染。
+- 刷新：新增 `refreshImages()`，调用既有 `GET .../photo-post`，只把返回的 `images/channel/preparation/publishReady/reasons` 合并进当前 context，不调用 `apply()`，因此不会用草稿覆盖标题、描述、话题、文案和行顺序。新文件进入 `context.images` 后即可在配图下拉框选择，也可点“一键加入全部图片”批量填页。
+- 一键加入全部图片：`addAllImageRows(rows, images, limit)` 先保留已有配图，按 `context.images` 的顺序填满空页，再把所有未使用的候选图片追加成新页；候选来自 `Library.episode()` 对 `04_生成素材/图片` 与 `03_交付成片/<集号>` 的递归扫描，因此所有子文件夹都会被包含。函数不改标题/描述/话题，空页原有文案保留，已选图片不重复；结果按 `limits.images`（35）截断。`fillAllImages()` 点击时先重新请求 `GET .../photo-post` 获取最新磁盘文件，再调用该 helper 并提示图片数/文件夹数；缺图或超限时给出警告，不再逐页手选。
+- 识别边界：`Library.episode()` 每次都会遍历 `03_交付成片/<集号>`，手动复制进去的 png/jpg/jpeg/webp 会在刷新时进入候选；非图片、超过 50 MB、路径越界或符号链接文件不会通过既有保存校验。上传和手动放入共用同一目录与同一套保存 SHA-256 校验。
+- 验证：`backend/tests/test_drama_photo_post.py` 增至 13 项，新增“`photo_post_folder` 建目录 + 手动放入图片被 context 识别”用例，并在 multipart API 用例中调用 `POST .../photo-post/folder` 验证 200；专项 13 项通过。`pnpm --dir frontend build` 通过：104 项测试、TypeScript、生产构建；`PhotoPost.test.tsx` 增加“打开图文文件夹”“刷新图片”“一键加入全部图片”渲染断言，以及“跨文件夹一次加入并保留页文案”“去重并按 35 截断”两项纯函数用例。未在桌面窗口目视验收系统文件管理器弹出，未连接真实抖音页面。
+- 回滚：移除 `imageFolderPath` 字段、`image_folder`/`ensure_image_folder`/`photo_post_folder`、`POST .../photo-post/folder`、前端两个按钮与 `refreshImages()` 即可；已存在目录和图片保留。若要同时撤回一键加入，再移除 `addAllImageRows`/`fillAllImages` 与“一键加入全部图片”按钮。
+
+## 2026-11-18（同日再补充）图文默认文案、声明与账号候选
+
+- 需求：没有剧本或草稿字段为空时，标题、描述、话题、合集会让“准备发布页”无法继续，用户被迫手填；自主声明是自由输入，容易与抖音弹层的单选项文字不一致；账号候选只来自本集工作流，其他集或定时发布用过的账号看不到。
+- 后端默认值：新增 `_default_title(root, episode, parsed)`、`_default_description()`、`_default_tags()`、`_default_collection()`。标题优先 `parsed.title`，否则“剧名 + 集号”（超过 20 字退回剧名）；描述优先各页文案，否则“剧名 + 集号 + 图文作品”；话题优先剧本标签，否则剧名；合集优先草稿已填值，否则剧名。`context()` 用这些值生成 `suggested`，并新增 `suggested.collection`。`save_post()` 在解析当前剧本后对空标题/空描述补默认值，空声明补 `内容由AI生成`；长度校验仍执行，超长不会被静默截断。
+- 前端回退：`editorFrom()` 在 `draft` 和 `suggested` 都为空时，用 `projectName + episode` 生成标题，用同样信息加“图文作品”生成描述，话题/合集回退到剧名，声明回退到 `内容由AI生成`。因此页面一打开就能直接准备发布，用户仍可改。
+- 自主声明：`PHOTO_DECLARATIONS` 固定为 `内容由AI生成`、`虚构演绎，仅供娱乐`、`个人观点，仅供参考`、`取材网络`，用 Ant Design `Select` 单选，默认第一项；`browser_channel._select_declaration()` 仍按单选项文字精确匹配，若站点文案变化会在点击发布前失败并保留现场。
+- 账号候选：`PhotoPost.tsx` 挂载时像 `Finals.tsx` 一样请求 `GET /projects/{project_id}/publish-options`，把返回的 `knownAccounts` 与本集 `context.knownAccounts`、当前草稿账号合并成 `AutoComplete` 选项；该接口的来源是视频任务 `publishQueue/schedule.snapshot` 和各集工作流 `publishing.account`。没有历史账号时仍允许直接输入；账号只是记录与核对字段，不改变 Chrome 登录身份。
+- 兼容与边界：不新增数据库字段、不改变发布协议。旧草稿的空声明在下次保存时补成 `内容由AI生成`；已有非空声明保持不变。默认文案不调用模型、不编造剧情，只是项目/剧本事实。声明文字未在真实抖音页面复核，首次发布需确认单选项文字。
+- 验证：`backend/tests/test_drama_photo_post.py` 增至 14 项，新增“无剧本时 context 与 save 自动补默认值”用例；原“缺标题阻断”用例改为“空标题自动补剧本标题并完成准备/单次发布”。`pnpm --dir frontend build` 通过：105 项测试、TypeScript、生产构建；`PhotoPost.test.tsx` 增加无剧本默认值和“内容由AI生成”渲染断言。
+- 回滚：移除四个 `_default_*` helper、`suggested.collection`、`save_post` 的默认值分支和 `editorFrom` 回退；把声明 `Select` 恢复为 `Input` 并移除 `PHOTO_DECLARATIONS`；移除账号 `publish-options` 请求即可。已保存草稿和发布回执保留。
+
+## 2026-11-18（同日再补充）图文发布通道选择器修复
+
+- 真实故障一：`content/upload` 当前默认停在“发布视频”，页面同时有“发布图文”标签。旧 `_wait_photo_upload_page()` 在切换前只接受 `上传图文/图片格式/最多支持上传35张图片/添加图片`，因此在视频页直接等待 45 秒并报“没有找到抖音图文上传入口”。旧 `_switch_to_photo_tab()` 又把视频卡片里的通用文案“点击上传”当作切换成功，可能过早选择视频文件框。现在 `_wait_photo_upload_page()` 接受“发布视频 + 发布图文”标签栏或图片输入框；`_photo_editor_ready()` 只以图片输入框/图文提示作为图文就绪信号；`_switch_to_photo_tab()` 点击精确文本的标签后轮询图片编辑器，`_set_images()` 不再用二次等待掩盖切换失败。
+- 真实故障二：视频页合集选择器是 `[class*=select-collection]`；图文页是“添加合集”区域内的两个 Semi Select，其中类型选择器带 `select-mix-type-*`，实际合集值选择器没有这个类。新增 `_collection_select_js()` 同时定位两种结构；`_select_collection(..., required=False)` 供图文准备使用。账号没有草稿合集时保持“不选择合集”，准备记录写 `collectionWarning`，不再阻塞。视频发布仍使用 `required=True`，缺合集仍报错。
+- 验证与证据：新增 `backend/tests/test_drama_photo_channel.py` 5 项用例，覆盖视频页就绪但不误判图文、标签点击后等待图片框、已打开图文页不点击、切换失败、缺失合集可跳过；图文专项 19 项通过，后端全量 409 项通过（跳过 6 项）。真实账号执行 `prepare`：13 张图片写入，标题/描述/话题/声明正确，状态 `awaiting_publish_confirm`，截图 `02_分集制作/S01E01/07_质检/抖音发布/S01E01_图文发布准备_20261118_234419_a89dff8f.png`，未点击发布。
+- 回滚：恢复 `_wait_photo_upload_page`/`_switch_to_photo_tab` 旧实现与 `_select_collection` 的视频专用 DOM 查询即可；先放弃未点击准备，保留的记录、截图和草稿不随代码回滚删除。
+
+## 2026-11-19：有成片即可预约（外部成片按需登记工作流）
+
+- 原因：`publish_options` 只按 `06_后期工程/工作流/<集号>_工作流_v*.json` 枚举可预约版本，外部导入的成片（`03_交付成片/<集号>/`）没有工作流记录，预约抽屉只显示“尚无可发布工作流，请先完成本集制作”，必须先回成片页“标记已审”才能排期。实际上预约快照与到点发布只要求真实成片、账号、非重复发布和文案，不要求先跑一遍 AI 制作。
+- 实现：`scheduling.publish_options` 在本集没有任何工作流版本时，读取 `Library.episode()` 中真实存在且未清理的成片（kind=final）作为候选，返回 `needsRegistration=true` 与 `needsAccount=true`，`reason` 说明预约时自动登记；该读取接口保持只读，不创建文件。`create_publish_schedules` 对没有工作流文件的版本调用 `final_review.register_imported_final()` 写入最小工作流（`source.type=external_import`、`status=ready_for_review`、登记成片相对路径与 SHA-256），随后沿用既有 `register_publishing_account` 与本批整体校验。缺账号时不写任何文件，直接按原 AccountRequired 文案拒绝。
+- 边界：版本一律从成片文件名 `v###` 取，文件名无版本时用 `final_review.imported_version()` 分配下一个空号；登记前再次核对派生版本与所选版本一致，避免并发写错版本。已有工作流的集数仍走原逻辑（已发布、待核对、质检阻断、成片缺失、已有任务继续拒绝），同一版本不会出现两套记录。成片仍须位于本集制作目录或 `03_交付成片/<集号>/`；哈希、账号、封面缺失判定、到点前自动补封面、Chrome 发布与回执核验全部沿用原逻辑。
+- API/前端：`GET /projects/{id}/publish-options` 的 versions 新增可选 `needsRegistration`；`PublicationSchedules.tsx` 选中该项时显示“外部成片 · 填账号后自动登记工作流”与提示标签，“不可预约”默认文案改为“本集还没有可用的成片文件，请先导出或导入成片后再预约。”，不再表述成必须先完成本集制作。POST 请求体格式不变。
+- 文件：`backend/app/drama/scheduling.py`、`backend/tests/test_drama_scheduling.py`、`frontend/src/drama/{PublicationSchedules.tsx,PublicationSchedules.test.tsx,api.ts}` 及三份主文档。
+- 验证：`python -X utf8 -B -m unittest backend.tests.test_drama_scheduling backend.tests.test_drama_final_review backend.tests.test_drama_manager_publication -q` 78 项通过（新增“有成片无工作流可预约”用例：读取选项不落盘、缺账号不落盘、登记后可建预约且快照 SHA-256 与成片一致）；`pnpm --dir frontend build` 通过：106 项测试、TypeScript 检查与生产构建。
+- 回滚：仅撤回本节的 `needsRegistration` 候选与 `_register_final_for_schedule`，已登记的工作流记录、任务与成片保留（格式与成片页“标记已审”产生的一致）。
+
+## 2026-11-19：视频号发布通道（复用 SAU，与抖音状态机隔离）
+
+- 需求：抖音已发布的版本（如宜昌Online S00E01 v046，`publication.status='published'`）在成片页所有发布按钮被平台隔离守卫禁用，无法再次发布到微信视频号；而本机 `social-auto-upload`（SAU）工具的视频号通道已可用（登录 cookie 存于 `cookies/tencent_uploader/<账号>.json`，`submit_publish` 的草稿判定已修为以 `post/post_draft` 接口响应为准）。需要一个不碰抖音状态机的独立视频号发布通道。
+- 后端：新增 `backend/app/drama/tencent_publish.py`（`TencentPublishMixin`，并入 `WorkflowRunner` 基类）。守卫只读本工作流新增的 `channels.tencent` 字段，完全不读 `publication`/`status`/`publishedRetention` 等抖音字段，因此抖音已发布、待核对或已替代的版本均可发视频号；仅拦截：未审看或成片哈希不符（`humanReview` + `review_matches(hash_files=True)`）、本版已有视频号 `publishing`/`published` 记录、本集有活动任务（`_assert_episode_available`）、SAU 不可用。发布流程：同步写入 `channels.tencent.status='publishing'` → 后台线程调用 SAU venv Python 执行 `sau_cli.py tencent upload-video --account <账号> --file <成片> --title/--desc/--tags [--draft]`（cwd=SAU 根，15 分钟超时）→ 按退出码写回 `published`/`draft_saved`/`failed` 与回执。回执写入 `02_分集制作/<集号>/07_质检/视频号发布/<集号>_视频号发布记录_<版本>_<时间>_<uuid>.json` 及同名日志（含完整 stdout/stderr、命令、objectId 语义上 SAU 侧幂等不会重复创建）。SAU 根解析顺序：工作流 `integrations.publisherRoot` → 管理器设置新增键 `tencentPublisherRoot`（`settings()`/`save_settings()` 白名单同步增加）。
+- API：`GET /projects/{id}/episodes/{episode}/finals/{file_id}/tencent-status?account=&check=`（SAU 就绪状态、cookie 校验可选项、当前记录、登录进程状态）；`POST .../tencent-login`（以 SAU `--headed` 弹出可见浏览器窗口扫码登录，进程句柄记录在模块内并暴露 loginRunning）；`POST .../publish-tencent`（`{sha256, account, draft, headed}`，返回刷新后的本集 detail）。三条端点均不创建 Codex 任务、不占用管理器 Chrome 槽位（SAU 使用自己的 patchright 浏览器）。
+- 前端：`Finals.tsx` 新增「视频号发布」按钮与「视频号发布」账号/存草稿行。关键隔离：按钮禁用只取决于审看状态与 `channels.tencent` 自身状态（`publishing`/`published` 禁止重复），不受抖音 `reviewReason`（如“本版已有发布…”）影响；抖音已发布版本照常可用。通道提示 Alert：SAU 未就绪、登录失效（带“打开视频号登录”按钮）、扫码等待中、发布进行中、草稿已保存、发布失败（含 lastError）。`publishing` 期间每 4 秒轮询 tencent-status，结束后拉取最新 detail 并提示结果。`api.ts` 的 `Workflow` 新增 `channels.tencent`，导出 `TencentPublishState`/`TencentChannelStatus` 类型。
+- 已知边界：封面自动随发布下发——SAU `--thumbnail-landscape/--thumbnail-portrait` 读取本版 `covers` 中整数精确匹配 4:3/3:4 的已登记封面，缺失或比例不符时跳过该张不报错；地理位置/合集/自主声明为抖音概念，不参与视频号命令；重发已 `published` 的视频号版本仍被拒绝（与抖音防重复一致，重发请用新后期版本）；SAU cookie 失效时的报错直接透传 SAU 消息。已发表的视频号作品平台不支持回改封面，换封面需删除旧作品后用新版本重发。
+- 文件：`backend/app/drama/{tencent_publish.py,api.py,runner.py,library.py}`、`backend/tests/test_drama_tencent_publish.py`、`frontend/src/drama/{Finals.tsx,Finals.test.tsx,api.ts}` 及三份主文档。
+- 验证：`python -X utf8 -B -m unittest backend.tests.test_drama_tencent_publish -v` 11 项通过（核心用例：抖音已发布的工作流可发视频号且抖音字段逐字段未变；重复发布拦截且不调用 SAU；未审看拒绝；草稿模式 `draft_saved`；SAU 失败记 `failed` 且可重试；SAU 缺失拒绝；`tencentPublisherRoot` 设置兑底；cookie 校验解析；已登记封面随命令下发、缺失/比例错误跳过；API 三条路由含登录进程状态）。`pnpm --dir frontend build` 通过：107 项测试、TypeScript 与生产构建（Finals.test.tsx 新增“抖音已发布版本视频号按钮可用、已发视频号后禁用”用例）。后端全量 419 项通过（跳过 6 项）。
+- 同日补充（封面生成与下发）：宜昌Online S00E01 v046 按全局约定用 openai-api-image 技能（gpt-image-2.5-flare high，参考本集成片 @2s 帧 + v035 封面样式）生成竖版/横版底图，PIL 精确裁剪到 1023x1364（3:4）与 1364x1023（4:3），经 `inspect_covers.py` 校验后登记进本版 `covers`（含 path/sha256/ratio/provider/model/source/script/prompt/reference/generatedAt）。`tencent_publish.py` 新增 `_collect_tencent_thumbnails`：发布时从 `covers` 读取比例精确匹配的封面传给 SAU；测试 9→11 项，全量复跑 421 项通过（跳过 6 项）。已发表作品不支持回改封面，新封面自下次发布生效。
+- 同日补充（默认可见浏览器）：用户反馈看不到发布过程；视频号通道改为默认 `--headed`（SAU patchright Chromium 可见窗口，与抖音管理器发布的体验一致），前端新增「显示浏览器窗口」开关（默认开启，关闭则传 `--headless`），API payload 增加可选 `headed` 字段；登录流程本就是有头模式不变。
+
+## 2026-11-20：SAU 路径自动发现（新登记剧本不再逐集配置）
+
+- 真实故障：宜昌Online S01E11（新剧本，工作流由“标记已审”登记）点「视频号发布」报“未找到 social-auto-upload 工具”——`integrations.publisherRoot` 只有 AI 制作流程会写入，登记/导入的工作流没有；管理器设置 `tencentPublisherRoot` 也未配置。
+- 修复一（自动发现）：`resolve_sau_root(root, state, settings)` 新增第三级回退——从剧目根目录向上最多 5 级查找 `tools/social-auto-upload/sau_cli.py`，同一资料库下的所有剧集开箱即用；解析顺序变为工作流 integrations → 管理器设置 → 向上搜索。三个调用点（status/login/publish）统一传入 projectRoot。
+- 修复二（设置持久化）：`AiSettings` API 模型补上 `tencentPublisherRoot` 字段（此前 runner 层支持但 PUT /ai/settings 会剥离该键，导致设置存不进去）；PUT round-trip 已加测试。
+- 账号默认：视频号账号全局默认 `wechat_channels`（前端预填 + 服务端默认）；抖音账号沿用 `publish-options` 的 `knownAccounts` 跨集自动带出，无需逐集配置。
+- 同日补充（封面通用语义）：「本地封面（缺失时 AI 生成）」成为平台无关约定——视频号通道 `_resolve_tencent_thumbnails` 先用已登记封面，本地封面模式下缺失时调 `cover_image.generate_pair`（管理器 AI 封面模块，OpenAI API 约定，提示词取发布简介 ≥20 字）生成横竖版、`_crop_exact` 精确裁剪到 4:3/3:4、经 `cover_generation.register_covers` 登记后随命令下发；生成不可用或失败不阻塞发布，原因写入 `channels.tencent.coverWarning` 与回执并在前端提示。`publish-tencent` payload 增加 `coverSource`（与发布封面下拉共用取值）。新增 4 项测试；全量 426 项通过（跳过 6 项）。
+- 已知边界：向上搜索限 5 级且要求 `tools/social-auto-upload/sau_cli.py` 存在；多 SAU 安装时优先级为 integrations > 设置 > 向上搜索。视频号 cookie 寿命短（实测约 2-3 小时～一夜），过期时成片页红色提示 + 「打开视频号登录」扫码即可。
+- 文件：`backend/app/drama/{tencent_publish.py,api.py}`、`backend/tests/test_drama_tencent_publish.py`（13 项）、三份主文档。
+- 回滚：撤回 `resolve_sau_root` 的向上搜索分支与 `AiSettings.tencentPublisherRoot` 字段即可；已写入各工作流的 `integrations.publisherRoot` 保留。
+- 回滚：从 `WorkflowRunner` 基类移除 `TencentPublishMixin`、删除三个端点与 `Finals.tsx` 的按钮/提示/轮询、撤回 `channels` 字段透传即可；已写入的 `channels.tencent` 记录、回执与日志保留（不影响抖音状态机），SAU cookie 与登录文件保留。
+
+## 2026-11-19：成片页手动确认已发布（任务已结束时补登记）
+
+- 需求：管理器发布任务读到“审核中”即以 `completed`、发布队列 `done` 结束，工作流保持 `status=reviewing`。平台随后通过审核时，`Automation.tsx` 的 `canMarkPublished` 因 `publishQueue.state === 'done'` 不再显示入口，成片页也没有入口，真实结果无法回写，本集长期停在待核对。用户确认要在成片页补一个入口，复用原 `mark-published` 后端校验。
+- 后端：`library.py` 的集数详情在每条工作流摘要中新增只读 `publication: {status, method, publishClickedAt, confirmedAt, url, note}`（不含核验截图与证据对象），供成片页判断是否仍待核对。复用既有 `POST /api/drama/ai/tasks/{task_id}/mark-published`（`manual_publication.py`）：不要求队列未 `done`，仍校验任务属发布阶段、版本一致、`expectedUpdatedAt`、任务非活动、无会话清理、工作流未被替代、矩阵账号一致与工作流哈希未变；写入 `02_分集制作/<集号>/07_质检/抖音发布/<集号>_人工确认发布_<版本>_<uuid>.json`，置 `publication.status`/`status` 为 `published`，保留原 AI 回执、核验证据和队列历史。
+- 前端：`Finals.tsx` 新增 `tasks`/`onPublicationConfirmed` 入参，按 `projectId + episode + version + target=publish` 取最新发布任务；仅当 `publication.status ∈ {submitted, needs_check, reviewing}`、任务非活动、未人工确认且未进入会话清理时渲染“标记已发布”。弹窗仅链接与备注（均可空），打开时重新 `loadTasks()` 取最新 `updatedAt`；成功回调触发 `App.tsx` 的 `refreshKey` 与 `reloadTasks()`，卡片随后展示人工确认时间与作品链接。`api.ts` 的 `Workflow` 新增 `publication` 可选字段。
+- 边界：不新增端点、不新增写库路径；审核未通过时提前标记由弹窗文案提醒，后端仍只记录“用户确认为已发布”的事实；运行中任务、已确认、已替代、账号不一致仍被拒绝；成片页的审看、AI 发布、管理器发布与视频号守卫均不改变。任务页原 `canMarkPublished` 语义保持（队列 `done` 不显示），两个入口互不替代。
+- 文件：`backend/app/drama/library.py`、`backend/tests/test_drama_manual_publication.py`、`frontend/src/drama/{Finals.tsx,Finals.test.tsx,App.tsx,api.ts}` 及三份主文档。
+- 验证：`python -X utf8 -B -m unittest backend.tests.test_drama_manual_publication -v` 10 项通过（新增：任务已 `completed`、队列 `done`、工作流 `reviewing` 时仍可人工确认，且摘要先报告 `reviewing` 后变为 `published`）；后端全量 423 项通过（跳过 6 项）。`pnpm --dir frontend build` 通过：108 项测试、TypeScript 与生产构建（Finals.test.tsx 新增“提交后任务已结束仍提供标记已发布、确认后隐藏、运行中不提供”用例）。
+- 回滚：撤回 `Finals.tsx` 的按钮/弹窗与 `Workflow.publication` 字段、`App.tsx` 传参即可；已写入的人工确认回执与工作流 `published` 状态保留。
+
+## 2026-11-20：视频号缺标题时发布前自动生成文案
+
+- 需求：视频号发布要求 `publishing.title` 非空，缺标题时 `publish_final_to_tencent` 直接抛“发布配置缺少标题”并停在成片页。用户要求标题在发布时自动生成，而不是先手工补文案。
+- 后端：新增 `backend/app/drama/publish_copy.py`，`ensure_publishing_copy(root, episode, version, state)` 只读本地记录推导文案后按需回写。标题优先级：已有标题 → 同集其他版本标题（含 `episodeTitle`）→ `合集名` / 项目 `README.md` 首个 H1 / 项目目录名 + “第N集｜本集钩子”。钩子取 `episodeTitle` 或剧本首个标题（先提取《…》并去掉 SxxExx、“剧本与构图执行稿 vNNN”等后缀）；标题上限 30 字，与剧名重复时自动去重。简介优先级：已有简介 → 同集其他版本简介 → 剧本“事故与推进”一句 + “《剧名》第N集，本集完整剧情请看视频。”。不生成话题、AI 声明、封面或发布状态。
+- 写入边界：`_persist` 在 `JSON_LOCK` 内重读工作流，校验 `project/episode/version` 一致且 `publishing` 为字典，仅为空字段写入；同时追加 `publishing.autoCopy={source:'local_records', fields, generatedAt}`，已有文案绝不覆盖，审看、发布、封面、保留记录和哈希单据不动。`publication.preparation_fingerprint` 把 `autoCopy` 与 `title/description/tags` 一起从指纹中排除，避免定时发布补封面校验被文案来源标记影响。
+- 通道：`TencentPublishMixin.publish_final_to_tencent` 在写 `channels.tencent='publishing'` 前调用 `ensure_publishing_copy`，用返回的标题/简介启动 SAU；`channels.tencent` 与 `07_质检/视频号发布/*.json` 记录 `title`、`description`、`tags`、`copyAutoFilled`，便于核对平台实际收到的文案。自动生成不调用模型、不访问网络，因此不会拖慢发布。
+- 前端：`Finals.tsx` 在视频号设置下说明“缺文案自动生成、不覆盖已有文案”；发布启动后若 `copyAutoFilled` 非空，提示补齐的字段与实际标题。`api.ts` 的 `TencentPublishState` 增加 `title` 与 `copyAutoFilled`。
+- 文件：`backend/app/drama/{publish_copy.py,tencent_publish.py,publication.py}`、`backend/tests/{test_drama_publish_copy.py,test_drama_tencent_publish.py}`、`frontend/src/drama/{Finals.tsx,Finals.test.tsx,api.ts}` 及三份主文档。
+- 验证：`python -X utf8 -B -m unittest backend.tests.test_drama_publish_copy backend.tests.test_drama_tencent_publish -q` 23 项通过；后端全量 434 项通过（跳过 6 项）；`pnpm --dir frontend build` 通过（108 项测试、TypeScript 与生产构建）。真实数据干跑：`我的同事都开挂了 S01E11 v005` 生成“女同事轮流来我工位 第11集｜两个页签互相盖掉”，`宜昌Online S01E11 v001` 生成“宜昌Online 第11集｜空降伍家岗”，均 ≤30 字。
+- 回滚：撤回 `publish_copy.py` 与 `tencent_publish.py` 中的调用、`publication.preparation_fingerprint` 的 `autoCopy` 排除项、前端提示即可；已写入工作流的标题/简介、`publishing.autoCopy`、`channels.tencent` 回执与日志保留。
+
+## 2026-11-21：分集列表抖音发布徽标
+
+- 需求：管理器发布核验通过后分集列表只显示工作流状态（如“审核中”），用户要求列表直接标记“抖音已发布”。
+- 实现：`library.project_detail()` 扫描本集全部版本工作流的 `publication.status`：任一 `published` → `douyinPublication='published'`；否则命中 `reviewing/submitted/needs_check` → `'reviewing'`；均无 → `''`。只读推导，不写入工作流，无数据迁移；后续新增的无发布版本不会抹掉已有标记（抖音上的作品仍在）。
+- 前端：`EpisodeList.tsx` 新增 `douyinBadge()`，用 Ant Design Tag 显示「已发布」（success）/「已发布·审核中」（warning），悬停提示核验来源；`api.ts` 的 `Episode` 增加可选 `douyinPublication`；`drama.css` 增加 `.dm-episode-pub` 尺寸，双主题沿用 Ant Design token。
+- 文件：`backend/app/drama/library.py`、`backend/tests/test_drama_library.py`、`frontend/src/drama/{EpisodeList.tsx,EpisodeList.test.tsx,api.ts,drama.css}`。
+- 验证：`python -X utf8 -B -m unittest backend.tests.test_drama_library -q` 26 项通过；后端全量 436 项通过（跳过 6 项）；`pnpm --dir frontend build` 通过（109 项测试、TypeScript 与生产构建）。真实数据核验：Vibe知识大赏 16 集（含 S01E38/S01E39/S01E44）返回 `reviewing` 徽标。
+- 回滚：撤回 `douyinPublication` 计算与列表徽标渲染即可；工作流 `publication` 记录与发布回执不受影响。
+
+## 2026-11-23：抖音 AI 智能推荐封面主动触发生成
+
+- 现场与根因：管理器发布走“AI智能推荐”封面时，有时会卡住很久，用户手动点编辑器内的「AI生成封面」按钮后速度明显加快。根因：抖音创作者中心的 AI 推荐封面不会在打开编辑器后自动开始生成，需要点「AI生成封面」按钮才触发；`browser_channel._select_first_ai_cover` 此前只被动轮询等待列表就绪，最坏等满 `AI_COVER_TIMEOUT=240` 秒才超时，体感即“卡住半天”。用户手动点按钮即时触发生成，因此更快。
+- 修复：`_select_first_ai_cover` 在轮询发现列表未就绪时，主动在当前可见的封面编辑器弹窗内点击一次「AI生成封面」按钮（限定 `.dy-creator-content-modal-wrap` 内、非 disabled、文本精确匹配），只点一次，随后继续轮询等待就绪；按钮不存在或已禁用（如已在生成中）时维持原被动等待，行为不变。就绪判定、第一张选择、「完成」解禁门禁、封面回退与队列语义全部未动。
+- 文件与验证：`backend/app/drama/browser_channel.py`、`backend/tests/test_drama_browser_channel.py`（新增 `CoverTriggerCase` 3 项：列表未就绪时点一次按钮、等待期间不重复点击、按钮不可用时维持被动等待）。新增 3 项通过；后端全量 439 项，1 项失败为既有环境依赖（`test_drama_cover_generation` 的 `test_skill_provider_has_its_own_default_model_and_encrypted_key` 需本机存在 `openai-api-image` 技能脚本，与本次改动无关）；前端 109 项测试、TypeScript 与生产构建通过。
+- 回滚：还原 `_select_first_ai_cover` 的主动点击分支（删除 `triggered` 逻辑与按钮脚本）即恢复被动等待行为；封面回退、准备记录、证据截图与发布回执均不受影响。
+
+## 2026-11-24 分集封面增加成片取帧和自定义提示词
+
+- 原来的分集封面上下文在缺少剧本时退出，导致外部导入的成片无法从图片页制作封面。现在 `GET .../cover-context` 同时返回可选成片、版本、关联状态和 `scriptError`。`POST .../cover` 可传 `source=script|video|manual`。成片模式传本集扫描得到的 `videoId` 与 `frameTime`，后端校验目录、版本和文件。旧的按剧本请求可继续使用。
+- `cover_generation.py` 用本地 FFmpeg 提取所选帧。`cover_image.py` 沿用双版并行渲染，直连模式由 `llm_client.py` 用 multipart 请求 `POST /images/edits`，技能模式使用 `--reference`。按剧本和自定义提示词使用文本生图。输出以整数尺寸裁切至精确的 4:3 和 3:4，按原版本目录另存。[OpenAI Images API](https://developers.openai.com/api/reference/resources/images/methods/edit)
+- 成片模式在两张图片成功后复查文件 SHA-256 和工作流状态，沿用 `final_review.register_imported_final` 为导入成片登记 `ready_for_review`，然后更新 `covers` 和 `coverGeneration`，记录视频、时间和哈希。已进入发布或替代流程的版本受原检查保护。自定义提示词和剧本模式可保存独立封面文件，可编辑的工作流会同步登记。生图期间 `runner` 暂占用本集并计入后端活动状态，完成或失败后释放，其他集可并行。
+- 前端 `Images.tsx` 使用 `EpisodeCoverModal.tsx`，沿用 Ant Design 和全局主题。`api.ts` 与 `backend/app/drama/api.py` 扩展分集封面字段。`manager_publication.py` 转交后端生成逻辑，沿用原分集 API 路径和现有配置。
+- 验证命令为 `python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q`（445 项，跳过 6 项）和 `pnpm --dir frontend build`（109 项前端测试、TypeScript 和生产构建通过）。封面回归覆盖无剧本无工作流、导入成片真实取帧、精确比例、模型请求、同集互斥和失败重试。Vite 桌面浅色和暗色检查使用独立资料库和本地模拟生图服务。
+- 回滚时撤回本节涉及的分集封面代码和测试，再重建前端及对应后端。保留已生成图片和成片关联记录。
+
+## 2026-11-24 抖音发布前核对话题热度
+
+- 原因是已登记的发布标签缺少发帖时的抖音数据。`douyin_topics.py` 复用 `publish_copy.script_text` 读取采用剧本，从内容关键字、画面手法、系列定位和已填写文案派生短词。匹配基于本集证据，过滤泛引流词。
+- `browser_channel.prepare` 在抖音创作者中心上传成片后试搜最多 12 个候选。通过可见话题结果的名称与数值定位同名项，支持数值及万、亿单位。作品描述保留正文，话题去重后最多 5 个，共用 1000 字限制。优先从候选菜单选取并读回。菜单选取不成功时直接填写已核对名称，查不到可用数值时沿用原标签。再次确认前检查话题及数量。
+- 通过原管理器发布准备记录返回可选的 `topicSelection` 字段，记录来源、核对时间、搜索词、实际采用项和填写方式。发布后随回执保存。工作流的原文案、预约交付哈希、账号及单次提交保护沿用原协议。AI 执行器的真实发布回合有同样的话题核对指令。
+- 变更涉及 `douyin_topics.py`、`publish_copy.py`、`browser_channel.py`、`manager_publication.py`、`runner.py`、任务页与 API 类型，以及相关后端和前端测试。`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q` 运行 449 项，跳过 6 项，其余通过。`pnpm --dir frontend build` 的 110 项前端测试、TypeScript 检查和生产构建通过。话题搜索和选择通过独立 Chrome 本地夹具验证。任务展示通过独立 Vite 桌面双主题验证。真实抖音页面已核对 `vibecode` 搜索结果，正式提交待实际发布时验证。
+- 回滚可撤回上述变更并重建。历史任务缺少 `topicSelection` 时按原发布记录读取，已写入的证据可保留。
+
+## 2026-11-25 抖音管理器发布账号与 Chrome 配置绑定
+
+- 原因是成片与预约虽然记录发布账号，管理器专用 Chrome 原先共用一份登录。手动发布、定时发布与改用管理器发布均沿用本任务登记的账号，定时任务继续核对预约快照。页面可预先打开对应账号的 Chrome 登录。
+- `browser_channel.py` 为账号选择持久化 Chrome 配置，并从创作者中心页面同源读取当前用户身份。旧 `publish-chrome` 目录留在原位，身份确认后可以绑定给匹配的账号。其他账号各用 `publish-chrome-accounts/` 下的独立目录和 CDP 连接。首次精确匹配任务的抖音号、昵称或用户标识后，在 `publish-chrome-accounts.json` 固定平台用户标识。后续登录改了昵称也可凭平台用户标识核对。Cookie 由各自的 Chrome 配置保存。
+- 上传前与提交前均核对实际登录身份。身份不匹配或无法读取时，任务停在 `blocked / browser_account`，释放未提交的队列占用。原发布授权仍适用，修复登录后由用户重新准备。旧版准备记录缺少身份校验，尚未提交时需重新准备。已提交的回执与人工核验路径保留。
+- `GET /ai/browser-channel` 增加可选 `account`，`POST /ai/browser-channel/launch` 接收可选 `{account}`。无账号的调用仍打开原有配置，兼容图文入口。相关文件包括 `browser_channel.py`、`manager_publication.py`、`runner.py`、`api.py` 和前端成片、预约、任务与 API 类型。无数据库迁移。
+- 验证命令为 `python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q` 和 `pnpm --dir frontend build`。使用独立 data-dir 验证账号路由、旧配置复用、提交前拦截以及桌面操作。
+- 回滚前停止本次发布任务，等连接收尾后撤回本节代码并重建。保留原 Chrome、独立账号目录、账号绑定文件、任务与发布回执。旧版会继续用原 Chrome 配置。
+
+## 2026-11-25 同一成片的管理器发布按账号防重
+
+- 原因是成片页与发布工作线程沿用工作流单一发布记录，原账号发布完成后，按钮会锁住整个成片版本。手动「管理器发布」现在接受独立任务账号，重新核对同一已审成片的路径、版本和 SHA-256，以及本账号是否已有提交。已被替代的成片仍然受保护。
+- `manager_publications.py` 维护可选的 `managerPublications`。追加账号任务持久化 `managerTargetAccount`，提交尝试、发布状态、核验和回执按账号写入。原工作流账号及主发布字段保留，副账号沿用成片和文案，使用自己的 Chrome 和账号身份。来自原账号的合集不自动写入副账号表单。发布前通过已核对的平台身份阻止用别名重发同一个账号。
+- `browser_channel.py` 在点击前登记发布意图。崩溃、核验不明或发现旧账号回执时保留本任务核验路径。队列按本任务账号读取真实回执，人工确认也写回对应账号。前端展示账号级状态并允许手动选账号。
+- 改动涉及 `manager_publications.py`、浏览器发布、管理器任务、队列恢复、人工登记和成片页。新增字段兼容旧工作流和已有账号。后端全量 `python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q` 运行 472 项，跳过 6 项，其余通过。`pnpm --dir frontend build` 的 114 项前端测试、TypeScript 检查和生产构建通过。桌面浅色、暗色验证使用独立成片和模拟账号。
+- 回滚前停止账号级任务并等连接收尾，保留工作流、账号级记录、回执和各 Chrome 登录目录，再撤回本节代码并重建。
+
+## 2026-11-25 管理器账号扫码登记
+
+- 原因是成片页此前需要先手填账号名，用户无法直接管理已登录账号。新的「管理器账号」入口可打开独立 Chrome 登录，并从创作者中心的同源身份响应读出账号和昵称。完成登记后，成片页直接下拉选择，管理器 Chrome 预约在需要账号时也可选择。
+- `browser_accounts.py` 负责账号列表和登记进度，复用 `browser_channel.py` 的 Chrome 配置与平台身份核验。已核对的旧账号可纳入列表。账号配置与发布回执保留，上传和提交前仍各核对一次平台身份。
+- 本机 `GET /ai/browser-accounts` 返回账号列表和待登记会话。通过 `POST /ai/browser-accounts/enroll` 打开登记窗口，`POST /ai/browser-accounts/enroll/{id}/check` 核对并登记已登录账号，`DELETE /ai/browser-accounts/enroll/{id}` 取消登记，`POST /ai/browser-accounts/import-legacy` 识别原有发布 Chrome 的登录。前端沿用 Ant Design 和现有主题。
+- 创作者接口只返回稳定账号标识时，`browser_channel.py` 读取创作者中心本身使用的同源账号资料接口。仅在平台用户标识一致时补齐昵称和抖音号。旧账号点击「打开 Chrome」核对后刷新显示，任务账号、Chrome 配置和回执仍使用原绑定。[创作者中心](https://creator.douyin.com/creator-micro/home)
+- 后端使用 `python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q` 运行 483 项，跳过 6 项，其余通过。`pnpm --dir frontend build` 的 121 项前端测试、TypeScript 检查和生产构建通过。桌面开发页使用隔离数据验证扫码结果登记，以及旧账号核对后昵称同步到列表和成片下拉框。
+- 回滚时取消正在等待的登记并等发布任务收尾，再撤回本节代码并重建。保留 Chrome 配置、账号绑定、工作流与发布回执。
+
+## 2026-11-25 抖音话题截断修复
+
+- 原来的创作者编辑框清除与选区更新在同一脚本中执行，清除结果也未读回。话题确认主要检查末尾新加入的短语，可能漏掉前面搜索过程留下的截断词。`browser_channel.py` 将选择文字与键盘删除分开，确认文本为空后才搜索，候选点击前核对编辑框里的完整搜索词。
+- 原生选择后读回整段作品描述。文本写入发现差异时清空后重填一次。封面准备完成后再次核对并修复变动，保存核对后的页面快照。最终点击前在账号核对之后读回正文和话题，发现缺字、残留或多余文本时停止提交。`runner.py` 对 AI 执行器也增加相同要求。
+- 原有发布准备记录使用已保存的正文和标签即可核对，无须迁移。改动涉及浏览器通道、AI 发布提示和相关测试。`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q` 运行 488 项，跳过 6 项，其余通过。`pnpm --dir frontend build` 的 121 项前端测试、TypeScript 检查和生产构建通过。独立 Chrome 本地夹具验证了清除仅删除最后一字、搜索结果先于完整输入、填写末字截断及残留文本阻止确认。
+- 回滚时撤回本节的编辑框操作、描述校验和发布提示更新，保留现有发布记录及证据。
+
+## 2026-11-25 发布合集默认沿用项目库名称
+
+- 原因：管理器发布只读取工作流 `publishing.collection.name`，为空时完全不选集；管理器分账号发布还会强制清空合集。项目库剧目名已经稳定，用户希望未显式配置合集时默认使用它。
+- `browser_channel._collection_name` 先取工作流合集名，为空时回退 `projectRoot` 的目录名。`prepare` 以 `required=False` 调用 `_select_collection`，账号下没有同名合集时保持不选合并写入 `collectionWarning`，不中断上传、填写和封面准备。分账号发布不再清空合集，发布回执按本账号实际选中的合集写入 `{name}`。
+- 前端 `BrowserPreparation` 增加可选 `collectionWarning`，任务页展示已选合集或未选原因。API 路径、任务字段、工作流格式、数据库与 Chrome 登录目录均不变；旧准备记录无需迁移。
+- 文件：`backend/app/drama/browser_channel.py`、`backend/tests/test_drama_browser_channel.py`、`frontend/src/drama/{api.ts,Automation.tsx}`。验证：`python -X utf8 -B -m unittest backend.tests.test_drama_browser_channel backend.tests.test_drama_manager_publication backend.tests.test_drama_cover_fallback backend.tests.test_drama_photo_channel -q`（80 项通过）；`pnpm --dir frontend build`（121 项测试、TypeScript 与生产构建通过）。
+- 回滚：撤回 `_collection_name` 回退、`required=False`、分账号合集与回执改动即可恢复原行为；保留已生成的准备记录、回执和已发布作品。
+
+## 2026-11-25 发布受阻存草稿与重新准备续用
+
+- 原因：准备失败时页面虽然保留，但重新准备会先 `abandon` 关闭旧标签并新开上传页，整条链路重传成片；抖音草稿和「继续编辑」完全没用上，Chrome 重启后现场也会丢。
+- `browser_channel.py` 新增 `_save_draft`：失败且页面仍有发布表单时，关闭残留封面弹层、按按钮文字「暂存离开/存草稿/存为草稿/保存草稿」点击一次，读到保存成功提示或跳转草稿管理才算 `saved`，否则记 `unverified`；页面出现安全验证时完全不点。实测抖音当前发布页的草稿按钮文案为「暂存离开」，该账号的创作者中心没有独立草稿箱入口。`prepare` 的异常分支把 `draft`（含 `videoSha256`、`targetId`、标题、简介、标签）写入准备记录，并把记录挂到异常的 `preparation` 属性上，供任务线程即时展示。
+- `prepare(..., previous=)` 的续用顺序：同账号配置下仍在的旧标签页（`saved_tab`）→ 上传页「继续编辑」提示（`continue_editing`）→ 作品管理草稿箱按标题查找并打开（`draft_box`）。实测该账号的草稿入口是上传页的「你还有上次未发布的视频，是否继续编辑？」横幅，作品管理没有草稿箱页签；点「继续编辑」后草稿编辑页的标题、简介和横竖封面都会恢复，话题文本前会多一个 `*` 标记，比对时已归一。草稿箱只按可见文字（草稿箱 → 标题前 12 字 → 编辑）操作，打开后必须读回标题与正文/话题与保存的草稿完全一致才继续，否则关闭并回退全新上传。`_wait_upload_page` 现在返回 `form`/`upload`；上传页若自行恢复了草稿，只有内容匹配本版才继续，避免把本版文案填进别人的草稿。
+- `manager_publication._manager_prepare_work` 重新准备时不再先 `abandon` 旧准备，而是把 `previous` 传给 `prepare`；旧标签由 `prepare` 在确认需要全新上传后关闭。失败消息按草稿状态追加「已存入抖音草稿」或「未读到保存确认」。前端 `BrowserPreparation` 增加可选 `draft` 与 `resumedFrom`，任务卡展示保存/续用状态。
+- 兼容性：API、Chrome 配置、工作流、数据库均不变；旧准备记录没有 `draft` 时按原流程处理。成片 SHA-256 变化时禁止续用，避免发布旧成片。未新增点击发布的路径，单次发布点击、确认门、账号核对与回执校验保持不变。
+- 文件：`backend/app/drama/browser_channel.py`、`backend/app/drama/manager_publication.py`、`backend/tests/test_drama_publication_draft.py`、`backend/tests/test_drama_manager_publication.py`、`backend/tests/test_drama_scheduling.py`、`frontend/src/drama/{api.ts,Automation.tsx,Automation.test.tsx}`。
+- 验证：`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q`（507 项通过，跳过 6 项）；`pnpm --dir frontend build`（123 项前端测试、TypeScript 与生产构建通过）。草稿箱定位为按可见文字的最佳努力路径，失败会安全回退全新上传；建议在真实账号上实测一次存草稿与续用。
+- 回滚：撤回上述 `prepare` 存草稿/续用分支、任务消息和前端展示即可恢复原行为；保留已生成的准备记录、抖音草稿和发布回执。
+
+## 2026-11-26 CodeBuddy 只读模型目录
+
+- 原因：CodeBuddy 走 ACP，设置页和单集任务此前只做 `initialize` 握手，模型目录为空，用户只能凭记忆手填模型 ID。CodeBuddy CLI 的支持模型由其动态 `--help` 输出维护，可以在不建立会话的前提下读取。
+- `model_catalog.codebuddy_models` 校验程序路径后，用现有 `process_argv` 执行一次 `<codebuddy> --help`（整体限时 25 秒，Windows npm `.cmd` 仍经 cmd 启动）。从输出匹配 `Currently supported: (...)`，按逗号切分，去除空白、去重，过滤超过 255 字符或含控制字符的 ID，返回模型列表和来源说明。
+- `load_models` 先查 `CATALOG_LOADERS`，再回退 ACP 握手；`CATALOG_LOADERS` 增加 `codebuddy`。Qoder 和自定义 ACP 仍只握手，不创建会话或推理。目录查询不读取、不写入 CodeBuddy 配置与登录状态，不建立 ACP 会话，不发送提示。
+- 前端 `AiModelFields`、API `/api/drama/ai/models` 路径与字段不变；有候选时沿用现有搜索、刷新和手填。帮助没有列表或超时时，保留原有「暂时无法读取模型目录」警告和手填路径。任务的模型快照、续跑、授权、发布队列与数据库均不变。
+- 文件：`backend/app/drama/model_catalog.py`、`backend/tests/test_drama_models.py`、`README.md`、本文档及功能说明。
+- 验证：真实本机 CodeBuddy CLI 读取到 17 个模型；`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q` 运行 517 项，跳过 6 项，其余通过；`pnpm --dir frontend build` 的 123 项前端测试、TypeScript 检查与生产构建通过。
+- 回滚：从 `CATALOG_LOADERS` 移除 `codebuddy` 并删除 `codebuddy_models` 即恢复仅握手；已保存的模型、任务和会话均保留。
+
+## 2026-11-26 项目容量快照与成片批量删除
+
+- 原因与边界：项目库需要逐剧展示硬盘占用，成片页需要一次清理多个试版；两者都不得削弱既有单条删除保护。容量统计只读，批量删除只处理本集真实成片，不把原片、缺失文件或目录外路径纳入批量协议。
+- 容量实现：`Library.workspace_storage()` 先在工作区锁内取得项目 ID 和根路径快照，再逐剧调用 `tree_summary()`；遍历期间不持有 Library 锁，完成后重新核对项目根路径和工作区未变化。`os.walk(..., followlinks=False)` 跳过符号链接及 Windows junction/reparse point，只累计普通文件的 `st_size` 和文件数，单文件读取失败不伪造容量。`list_projects()` 不同步做全量容量扫描。扫描结果按项目返回，单个项目失败写入 `failures`，不阻塞其他剧目。
+- 删除复用：原 `delete_video()` 的路径、文件类型、链接、发布状态、替代状态、剪辑输入、剪辑工程及 SHA-256 守卫拆为 `_prepare_video_deletion()`，提交与回执逻辑拆为 `_commit_video_deletion()`。单条删除仍走同一对方法，保持原 API 和清理语义；连续批量删除采用当前选片快照，避免先前已删条目被旧快照写回。
+- 批量事务边界：`Library.delete_finals()` 去重并限制 1–100 项，校验“删除N个成片”确认串，确认所有目标均为本集可用成片，并对每一项完成预检后才进入提交循环。预检异常整批抛出且不删除文件；提交阶段 `OSError`／`ValueError` 记为单项失败，成功项照常清理。`WorkflowRunner.delete_finals()` 与单条删除共用 episode 占用检查，运行、排队、等待发布和定时任务继续返回冲突。`POST` 响应保留新鲜 `Detail`、`deletions` 和 `failures`。
+- 接口：`GET /api/drama/workspace/storage` 返回 `{workspace, projects:[{projectId,files,bytes,scannedAt}], failures, scannedAt}`；`POST /api/drama/projects/{project_id}/episodes/{episode}/videos/delete` 接收 `{fileIds,confirm}`，沿用 `/api/drama` 的本机 Origin 校验。原 `DELETE .../videos/{file_id}`、整集删除、审看、发布和视频号协议不变，无数据库或素材格式迁移。
+- 前端：`App.tsx` 用递增请求序号防止旧工作区容量响应覆盖新工作区，在初始加载、刷新、切换、新建、封面生成和删除后触发异步统计；`ProjectCard.tsx` 展示容量及加载／失败状态。`Finals.tsx` 维护去重选择、全选半选、计数、确认串和失败项，`reconcileFinalSelection()` 在详情刷新后移除消失文件；批量确认使用 Ant Design Modal 和 danger 操作，弹层列出文件与总字节数。主题样式只使用 `--studio-*` 语义变量。
+- 文件：`backend/app/drama/{library,runner,api}.py`、`backend/tests/{test_drama_library,test_drama_delete_video}.py`、`frontend/src/drama/{api,App,ProjectCard,Finals,drama.css}`、`ProjectCard.test.tsx`、`Finals.test.tsx`，以及本文档、功能说明和 README。
+- 验证：`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q` 运行 525 项，跳过 6 项，其余通过；`pnpm --dir frontend build` 的 130 项前端测试、TypeScript 检查与生产构建通过。专用 5198／7968 端口和独立 `tmp/storage-batch-delete-ui-*` data-dir 使用合成 mp4 完成真实桌面页浅暗主题验收：容量 11.1 KB 显示并在删除后刷新为 7.1 KB；全选 3 个成片时已发布 v001 触发整批预检失败，三个文件全部保留；取消不删；仅选择 v002／v003 并输入正确确认串后成功删除，v001、原片和 v001 工作流保留，v002 工作流及采用账本清理，回执累计 2 条。
+- 兼容与回滚：旧客户端忽略新增响应字段；容量是逻辑文件大小而非 NTFS／APFS 分配块。撤回新增路由、runner／library 批量入口、前端批量控件和容量展示并重建即可恢复旧行为，单条删除继续可用。已经删除的本地成片不能由代码回滚恢复，只能从删除前备份找回；回执、其他集数、用户素材、任务和发布证据不得在回滚时清理。正式安装版需重新构建才包含本功能。
+
+## 2026-11-26 跨分集成片批量删除协议
+
+- 原因与边界：原批量选择属于单个 `Detail`，切换 URL 中的分集后组件重挂载会丢失选择。项目级协议只接受本剧目内真实成片，目标身份为 `(episode,fileId)`，不把项目路径、文件系统路径或原片交给客户端提交。
+- 接口：新增 `POST /api/drama/projects/{project_id}/finals/delete`，Pydantic 模型限制 1–100 个 `{episode,fileId}`，确认串为去重后的“删除N个成片”。响应为 `{projectId,deletions,failures}`，成功项附集号及完整删除回执，失败项附集号、文件名和原因。原 `POST .../episodes/{episode}/videos/delete` 与 `DELETE .../videos/{file_id}` 保持不变，沿用 `/api/drama` 本机 Origin 校验。
+- 事务边界：`WorkflowRunner.delete_project_finals()` 先取得项目根路径，对涉及的全部唯一分集调用 `_assert_episode_available()`，任何运行、排队、等待发布或定时任务冲突都在 Library 提交前拒绝。`Library.delete_project_finals()` 随后归一化、去重并逐集缓存 `root/ep/detail/finals`，对所有目标完成 `_prepare_video_deletion()` 后才进入 `_commit_video_deletion()` 循环；预检异常整批抛出且不删文件，提交期文件无法删除记为单项失败，其余成功项继续。守卫同时读取抖音 `publication`／`managerPublications` 和视频号独立 `channels.tencent`，两平台的 `published`／`publishing` 均拒绝删除。工作流目录或 JSON 不可读时严格遍历与解析失败会直接中止预检，不跳过发布保护；文件 unlink 成功后的关联记录或回执写入失败通过 `cleanupError`／`receiptError` 返回为已删警告，不再误报未删除，选片 `selectionItem` 只在写入成功后置真。
+- 前端状态：`App.tsx` 持有 `selectedFinalTargets: FinalSelectionTarget[]`，切换项目时清空，切换分集时保留。`Finals.tsx` 只把当前分集 ID 映射为受控复选框；详情刷新仅通过 `reconcileSelectedFinalTargets()` 清理当前分集消失目标。`FinalBatchDelete.tsx` 在分集标题下渲染项目级批量栏和确认 Modal，因此切换分集或页签仍可见。删除回执通过 `reconcileDeletedFinalTargets()` 立即移除成功目标，失败目标保留；任一选中分集忙碌时禁用按钮，后端仍做最终占用校验。`cleanupError`／`receiptError` 在单条和批量删除界面显示警告，批量栏仍清除已删文件选择。
+- 文件：`backend/app/drama/{library,runner,api}.py`、`backend/tests/test_drama_delete_video.py`、`frontend/src/drama/{api,App,Finals,FinalBatchDelete,drama.css}`、`Finals.test.tsx`、`FinalBatchDelete.test.tsx`，以及本文档、功能说明和 README。
+- 验证：新增 11 项后端用例覆盖跨集删除与去重、后集受保护时整批不删、原片／未知 ID／确认串／数量限制、任一集任务占用拒绝、API Origin、视频号已发布／发布中保护、回执写入失败仍按已删返回、选片写入失败不误报已清理，以及工作流目录／JSON 不可读时整批拒绝；聚焦删除测试 25 项通过。`python -X utf8 -B -m unittest discover -s backend/tests -p "test_*.py" -q` 全量 536 项通过（跳过 6 项）；`pnpm --dir frontend build` 的 134 项前端测试、TypeScript 与生产构建通过。5199／7978 端口和独立 `tmp/cross-final-delete-ui-*` data-dir 使用合成 mp4 完成真实桌面页验收：跨集选择从 1 集增至 2 集，抖音已发布 v002 和视频号已发布 v003 分别使整批预检失败且全部文件保留；取消保护项后两项跨集删除成功，仅保护文件和工作流保留，两集各有回执，项目卡片刷新为 3.2 KB。首次验收发现已删的他集目标滞留在批量栏，已改为按成功回执立即清理并补部分失败回归测试，复测批量栏在删除后直接消失。
+- 兼容与回滚：旧单集与单条 API、选片 revision、任务互斥、发布证据和清理回执不变，无数据库迁移。撤回跨集模型／路由、runner／library 方法、项目级选择和 `FinalBatchDelete` 并重建即可恢复旧界面。已删除文件不能由代码回滚恢复，只能从删除前备份找回；回滚不得清理其他集数、用户素材、回执、任务或发布证据。正式安装版需重新构建才包含本功能。
+
+## 2026-11-27 成片删除强制放开发布状态
+
+- 原因与边界：11-26 的批量删除把 `reviewing`／`published` 等发布状态作为硬拦截，导致用户明确勾选的已审核成片仍无法删除。新规则以用户勾选和确认弹层为准，单条、单集批量和跨集批量共用同一预检／提交实现。
+- 守卫变化：`_prepare_video_deletion()` 不再读取或拒绝抖音 `publication`／`managerPublications`、视频号 `channels.tencent`、`publishedRetention`／`finalRetention` 等发布状态；命中本版 `finalVideo` 的工作流仍加入 `finalWorkflows`，提交时随成片删除。任务占用、路径／链接、SHA-256、剪辑输入、剪辑工程引用和工作流严格遍历／JSON 解析保持不变。
+- 前端与回执：`Finals.tsx` 单条操作改称“强制删除”，`FinalBatchDelete.tsx` 明确警告已审核／已发布／待核对／已替代版本也会清理。批量响应、成功项清选择、失败项保留、`cleanupError`／`receiptError` 与逐集回执协议不变；平台作品和质检／发布证据不受本地删除影响。
+- Windows 占用处理：`Finals.tsx` 的 `releaseFinalPreviews()` 在单条或批量提交前暂停并移除当前预览的 media source，请求失败且节点仍连接时恢复预览；`FinalBatchDelete.tsx` 在部分失败时保留弹层并展示 `{episode,name,message}`。`App.tsx` 将切项目／切分集重置与同集刷新拆开，批量弹层 key 包含 projectId 和 episodeId，因此部分成功后的详情刷新不会卸载失败弹层。`_commit_video_deletion()` 仅对 `winerror=32` 每 50 ms 重试，最长 1.5 秒，持续占用时返回关闭播放器／浏览器标签页的可操作提示，不识别或结束占用进程。
+- 文件与验证：改 `backend/app/drama/library.py`、`backend/tests/test_drama_delete_video.py`、`frontend/src/drama/{App,Finals,FinalBatchDelete}.tsx` 与对应测试、本文档、功能说明、README。聚焦删除测试 28 项通过，覆盖抖音各发布状态、视频号 `published`／`publishing`、管理器发布记录、保留记录、WinError 32 重试与持续占用；后端全量 539 项通过（跳过 6 项），前端 137 项测试、TypeScript 与生产构建通过。隔离 data-dir 的真实桌面页验证已发布与审核中成片跨集强删、两个工作流与采用账本同步清理、两集回执完整、WinError 32 部分失败时弹层保留、释放占用后重试成功、选择栏消失及项目容量刷新；整集删除的原有发布保护不变。
+- 兼容与回滚：API 路径和请求／响应结构不变，无数据库迁移。恢复发布状态守卫和原确认文案并重建即可回滚；已强制删除的本地文件不能由代码恢复，只能从删除前备份找回。
+
+## 2026-11-28 项目库重命名与抖音合集大小写匹配
+
+- 原因与边界：项目库名就是剧目目录名，抖音发布在工作流未登记合集时按目录名回退匹配合集，此前比较是精确等值，"Vibe知识大赏"（项目）与"vibe知识大赏"（抖音合集）大小写不同就无法自动选中。需要支持在管理器内重命名剧目，并让合集匹配容忍大小写差异；不得移动、覆盖用户素材，不得在改名时留下不可续跑的旧任务。
+- 抖音合集匹配：`browser_channel._select_collection()` 的下拉精确/前缀匹配、选中读回和 `_ensure_form()` 的合集一致性核对全部改为大小写折叠比较；抖音下拉选项文本、发布页实际值仍按原文读回并写进回执。标题、简介、自主声明等其他核对保持精确。
+- `Library.rename_project(project_id, new_name)`：剧名校验与新建剧目同一规则（1–80 字、无路径分隔符与特殊字符、不以点/空格结尾）；只允许 `01_剧集项目/<剧名>` 层，单剧模式、符号链接/联接点目录直接拒绝；同名冲突在 Windows 大小写不敏感文件系统上用 `os.path.normcase` 判同——仅大小写差异视为同目录允许改名（`Vibe知识大赏` → `vibe知识大赏`），真实同名目录拒绝；`os.rename` 对 `winerror=32` 占用重试 1.5 秒，仍占用提示关闭播放器/预览窗口。改名后清空 `projects/files` 缓存。
+- 记录同步：`_sync_records_after_rename()` 遍历剧目树内 JSON（跳过隐藏目录、`node_modules`、`__pycache__`、`99_临时文件`），把顶层 `project == 旧名` 的记录改为新名，覆盖工作流（`library.episode` 归属校验、`publication.py`/`publish_copy.py`/`publication_recovery.py`/`browser_channel.py` 均按此核对）、选片、`00_项目管理/本地工作流配置.json`（冷却策略）、`07_质检/抖音发布` 发布回执（发布恢复核对）与图文草稿；工作流 `publishing.collection.name` 等于旧名时一并改写。文件名（如封面图）不改。`00_项目管理/剧目重命名记录.json` 记录每次 `renamedAt/from/to/records`，写入失败只返回 `warning`。
+- 任务记录：`WorkflowRunner.rename_project()` 先按删除整剧同款占用预检（封面生成中、`ACTIVE | {scheduled_for_publish}`、`clients/workers`、`_holds_publication_channel` 任一命中即 409），改名成功后改写 `ai-tasks/<id>/task.json` 的 `projectId/projectName/projectRoot`（新 ID 为新路径 `identity()`），旧任务保持可续跑、可清理；`projectId` 缺失时不写空值。
+- 接口：新增 `POST /api/drama/projects/{project_id}/rename`（复用 `ProjectPayload`），成功返回 `{oldName,name,path,projectId,recordsUpdated,tasksUpdated,warning?}`；`ValueError→400`、`FileExistsError→409` 映射沿用 `api.call`。项目 ID 变化是预期行为（ID 为路径哈希），旧打开链接需从项目库重新进入。
+- 前端：`ProjectCard` 新增"重命名剧目"图标按钮，剧目概览页新增同名入口；新增 `ProjectRenameModal`（`projectRenameReady` 要求改名且不含非法字符）与 `ProjectRename` 类型；成功后刷新工作区列表，若重命名的是当前打开剧目则跳转到新项目 ID，同时刷新任务列表。
+- 文件：`backend/app/drama/{library,runner,api,browser_channel}.py`、`backend/tests/test_drama_rename_project.py`（新增 10 项）、`frontend/src/drama/{api.ts,App.tsx,ProjectCard.tsx,ProjectRenameModal.tsx,ProjectRenameModal.test.tsx}`，以及本文档、功能说明和 README。无数据库迁移，不改选片 revision、发布授权、剪辑协议、用户技能或全局 Codex 配置。
+- 验证：新增用例覆盖目录改名与记录同步、归属校验保持通过、发布回执同步、仅大小写改名、非法/同名/单剧拒绝、任务占用拒绝、任务记录改写与旧任务按新归属可续跑清理、API 200/400/422；后端全量 549 项通过（跳过 6 项），前端 139 项测试、TypeScript 与生产构建通过。
+- 兼容与回滚：旧客户端忽略新增字段；历史回执的 `project` 字段会被同步为新名以保持发布恢复/归属核对可用，原始改名历史由重命名回执保留。撤回 rename 路由、`rename_project`/`_sync_records_after_rename`、任务改写、重命名弹窗并重建即可回滚；合集匹配回滚即恢复精确比较。已改名的目录不会自动恢复，可用重命名功能改回。正式安装版需重新构建才包含本功能。
+
+## 2026-11-28 成片页快速打开成片文件夹
+
+- 需求与边界：成片页增加"打开成片文件夹"，一键在文件管理器中定位本集成片；只读打开，不改素材。沿用封面文件夹的 `reveal_path` 桌面命令（Windows `explorer /select`、macOS `open -R`），仅在桌面壳可用。
+- 定位规则：`finalsFolderEntries(detail)` 从本集 Detail 的 `kind=final` 且本地存在的成片里收集去重后的所在文件夹（`absolutePath` 为后端返回的文件绝对路径，按正反斜杠统一裁出父目录），`preferredFinalsFolder()` 优先选含 `03_交付成片` 的交付目录，否则取列表第一个；无本地成片时不渲染按钮。打开动作对所选文件夹内的首个成片执行 `revealPath`（资源管理器打开该文件夹并选中文件），失败提示目录不在本地。
+- 文件：`frontend/src/drama/Finals.tsx`（`finalsFolderEntries`/`preferredFinalsFolder` 工具函数与全选行按钮）、`frontend/src/drama/drama.css`（`.dm-final-open-folder` 右对齐）、`frontend/src/drama/Finals.test.tsx`（新增 3 项）、本文档与功能说明、README。不改后端 API 与桌面命令协议。
+- 验证：`pnpm --dir frontend build` 的 142 项测试、TypeScript 与生产构建通过；开发页冒烟确认成片卡片正常渲染、纯浏览器运行时不显示该按钮（与桌面限定一致）。回滚撤回按钮、工具函数与样式并重建即可。
+
+## 2026-11-28 发布记录可作废（平台作品删除后释放账号重发）
+
+- 需求：管理器/AI 通道发布的成片被用户在抖音端手动删除后，原「审核中/待核对/发布中」记录永久占用账号（`assert_can_publish` 与成片页 `managerPublicationBlocksAccount` 双重拦截），同账号无法重发本版；需要显式作废入口。
+- 后端：新增 `POST /api/drama/ai/tasks/{task_id}/discard-publication`（`manual_publication.py::discard_publication`，复用 `MarkPublishedPayload` 的 `version`/`expectedUpdatedAt`/`note`）。守卫沿用 mark-published：目标为 publish、已入发布阶段、版本一致、任务不在 `workers/clients` 且非活动状态、原工作区、工作流路径归属。仅允许 `publishing|submitted|needs_check|reviewing` 状态的记录；分账号记录经 `manager_publications.save_result` 置 `cancelled`（保留原回执字段），并把工作流级 `publishing|reviewing` 状态降级为 `ready_to_publish`；主记录置 `cancelled` 且 `status` 置 `ready_to_publish`。写 `02_分集制作/<集号>/07_质检/抖音发布/<集号>_发布记录作废_<版本>[_<账号键>]_<uuid>.json`（`originalStatus`/`discardedAt`/`note`），队列置 `done` 并 `_reconcile_publication_holders`。`manager_publications._is_submission` 对 `cancelled` 直接返回 False（含 `clickAttemptedAt` 残留的记录），因此不再占用账号、不再参与 `has_scoped_publication` 的整集删除保护；`PENDING_PUBLICATION` 不变。
+- 前端：`Finals.tsx` 主记录在「标记已发布」旁、分账号记录在「管理器发布记录」列表内各渲染带 Popconfirm 的红色「作废记录」（仅记录关联任务已结束时显示）；`managerPublicationNonBlockingStatuses`（原 retryable 集合）加入 `cancelled`，标签「已作废」。作废成功后刷新详情与任务，账号选择与「管理器发布」立即解禁。
+- 兼容与回滚：已发布记录不可作废；`mark-published`、预约、会话清理协议不变；无数据迁移，历史记录未作废前行为不变。验证：后端全量 553 项通过（新增 4 项：主记录作废/分账号含点击证据作废/已发布与运行中拒绝/路由冒烟）、前端 143 项（新增 1 项渲染与占用断言）与生产构建通过。回滚撤回路由与按钮即可；已作废记录与回执保留，如需恢复占用把记录状态改回原值并删除作废回执。

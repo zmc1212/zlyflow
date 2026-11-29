@@ -32,9 +32,7 @@ import {
   type StandaloneProject
 } from "./api"
 import SettingsModal from "./SettingsModal"
-
-const errorText = (error: unknown) =>
-  error instanceof Error ? error.message : "操作失败，请重试"
+import { errorText } from "../drama/api"
 
 function durationText(seconds: number) {
   const total = Math.max(0, Math.round(seconds || 0)),

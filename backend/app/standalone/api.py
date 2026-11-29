@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from . import APP_TITLE, APP_VERSION, LOCAL_USER
 from .bootstrap import resolve_web_dir
 from .engine import StandaloneEngine
+from ..api_errors import call_core
 from ..director_assistant.repository import AssistantConflict
 from ..llm_client import LlmError
 from ..media_studio.routers.smart_edit_router import register_smart_edit_routes
@@ -68,14 +69,7 @@ class LlmTestPayload(BaseModel):
 
 
 def _call(function: Callable, *args: Any, **kwargs: Any):
-    try:
-        return function(*args, **kwargs)
-    except HTTPException:
-        raise
-    except AssistantConflict as error:
-        raise HTTPException(409, str(error)) from error
-    except (ValueError, LlmError, OSError) as error:
-        raise HTTPException(400, str(error)) from error
+    return call_core(function, args, kwargs, conflicts=(AssistantConflict,), bad_requests=(ValueError, LlmError, OSError))
 
 
 def local_user() -> dict:
@@ -146,7 +140,6 @@ def create_app(*, data_dir: Path | str | None = None, web_dir: Path | str | None
     app.state.last_activity = time.monotonic()
     app.state.director_assistant = SimpleNamespace(
         editing=engine.editing,
-        understanding=engine.understanding,
         transcription=engine.transcription,
     )
 
@@ -178,6 +171,8 @@ def create_app(*, data_dir: Path | str | None = None, web_dir: Path | str | None
             "ffprobe": environment["ffprobe"],
             "data_dir": environment["data_dir"],
             "pid": os.getpid(),
+            "parent_pid": os.getppid(),
+            "active_work": bool(engine.has_active_work()),
             "editing_features": ["title_track", "caption_wrap_v2", "text_layout_preflight"],
         }
 
@@ -253,6 +248,6 @@ def create_app(*, data_dir: Path | str | None = None, web_dir: Path | str | None
     else:
         @app.get("/", include_in_schema=False)
         def development_root():
-            return {"app": APP_TITLE, "message": "前端开发服务器请访问 http://127.0.0.1:5174"}
+            return {"app": APP_TITLE, "message": "前端开发服务器请访问 http://127.0.0.1:5178"}
 
     return app

@@ -5156,10 +5156,11 @@ checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
 
 [[package]]
 name = "zly-drama-manager"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "clap",
  "fs2",
+ "libc",
  "open",
  "rfd",
  "serde",

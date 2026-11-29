@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react"
 import { Alert, Button, Spin } from "antd"
 import { ArrowLeft } from "lucide-react"
 import { useNavigate, useParams, useSearchParams } from "react-router-dom"
-import SmartEditPane from "../director2/smart-edit/SmartEditPane"
+import SmartEditPane from "./smart-edit/SmartEditPane"
 import SettingsModal from "./SettingsModal"
 import {
   readEnvironment,
@@ -18,9 +18,7 @@ import {
   pickMediaFolder,
   revealPath
 } from "./desktop"
-
-const errorText = (error: unknown) =>
-  error instanceof Error ? error.message : "操作失败，请重试"
+import { errorText } from "../drama/api"
 
 export default function EditorPage() {
   const { projectId = "" } = useParams()
@@ -110,8 +108,6 @@ export default function EditorPage() {
         <SmartEditPane
           csrfToken=""
           projectId={project.id}
-          episodeId={null}
-          standalone
           projectName={project.name}
           onBack={back}
           onOpenSettings={() => setSettingsOpen(true)}

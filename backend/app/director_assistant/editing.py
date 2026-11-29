@@ -8,7 +8,6 @@ import uuid
 
 from .repository import AssistantConflict, AssistantNotFound, dumps
 from ..media_studio.services import smart_edit_service
-from ..media_studio.services.project_detail_service import ProjectDetailService
 from ..media_studio.services.smart_edit_document import empty_document, validate_document
 
 OPERATION_TITLES = {
@@ -629,8 +628,8 @@ class EditingActions:
     def target(conn, project: str, sequence: str):
         if not conn.execute("SELECT id FROM ai_projects WHERE id=?", (project,)).fetchone():
             raise AssistantNotFound("关联工程不存在")
-        if sequence != "main" and not conn.execute("SELECT id FROM ai_project_episodes WHERE id=? AND project_id=?", (sequence, project)).fetchone():
-            raise AssistantNotFound("该分集不属于当前工程")
+        if sequence != "main":
+            raise ValueError("本机剪辑只支持 main 时间线")
 
     @staticmethod
     def snapshot(conn, owner: str, project: str, sequence: str, *, lock=False) -> dict:
@@ -654,33 +653,6 @@ class EditingActions:
             if self.transcription:
                 result["analysis"]["transcript"] = self.transcription.summary(owner, project, sequence)
             return result
-        sources = smart_edit_service.project_sources(project, sequence)
-        beats = sorted(ProjectDetailService.get_episode_detail(project, sequence).get("beats") or [],
-                       key=lambda beat: int(beat.get("sequence") or 0))
-        videos = _video_by_beat(sources)
-        candidates, dialogue_seconds = [], 0.0
-        for beat in beats:
-            beat_id = str(beat.get("id") or "")
-            if beat_id not in videos:
-                continue
-            score, reasons = _beat_score_detail(beat)
-            lines = _beat_dialogue(beat)
-            dialogue_seconds += sum(_line_seconds(line) for line in lines)
-            candidates.append({"beat_id": beat_id, "sequence": int(beat.get("sequence") or 0),
-                               "heading": str(beat.get("heading") or beat.get("title") or ""),
-                               "duration": round(_beat_duration(beat), 2),
-                               "dialogue_seconds": round(sum(_line_seconds(line) for line in lines), 2),
-                               "score": score, "reasons": reasons})
-        result["analysis"] = {"kind": "episode", "beat_count": len(beats), "video_count": len(videos),
-                              "dialogue_beat_count": sum(1 for item in candidates if item["dialogue_seconds"]),
-                              "dialogue_seconds": round(dialogue_seconds, 2),
-                              "highlight_candidates": sorted(candidates, key=lambda item: item["score"], reverse=True)[:8]}
-        if self.understanding:
-            result["analysis"]["understanding"] = self.understanding.summary(owner, project, sequence)
-        if self.transcription:
-            result["analysis"]["transcript"] = self.transcription.summary(owner, project, sequence)
-        return result
-
     def preview(self, owner: str, project: str, sequence: str, *, revision=None, session_id=None,
                 operation="video_arrange", run_id=None, asset_ids=None, strategy=None) -> dict:
         if operation not in OPERATION_TITLES:
@@ -697,9 +669,7 @@ class EditingActions:
         if revision is not None and revision != snapshot["revision"]:
             raise AssistantConflict("剪辑已变化，请保存后重新预览")
         sources = smart_edit_service.project_sources(project, sequence)
-        beats = [] if sequence == "main" or operation in {"video_arrange", "audio_subtitle"} else sorted(
-            ProjectDetailService.get_episode_detail(project, sequence).get("beats") or [],
-            key=lambda beat: int(beat.get("sequence") or 0))
+        beats = []
         evidence, evidence_meta = ({}, {"status": "missing", "used_count": 0, "shot_used_count": 0})
         if operation in CUT_OPERATIONS and self.understanding:
             evidence, evidence_meta = self.understanding.evidence(owner, project, sequence)
