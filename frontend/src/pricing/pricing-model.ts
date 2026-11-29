@@ -4,8 +4,11 @@ export type PricingResolution = {
   label: string
   credits_per_second: number
   native_price_per_second?: number | null
-  credits_5s: number
-  credits_10s: number
+  credits_5s: number | null
+  credits_10s: number | null
+  duration_min?: number | null
+  duration_max?: number | null
+  duration_choices?: number[] | null
 }
 
 export type PricingModel = {
@@ -26,6 +29,7 @@ export type PricingProvider = {
   available: boolean
   unavailable_reason?: string | null
   workflow_ids: string[]
+  max_reference_images?: number
   modes: string[]
   models: PricingModel[]
   input_image_free_quota: number
@@ -122,17 +126,52 @@ export function quotePricing(
 
 /**
  * 上游时长约束：GRS MiniMax-H3 1-15 秒（1080p 最长 10 秒）；
- * GRS Agnes 2.5 固定 4-12 秒；GRS Wan 3.0 2-30 秒；MiniMax 官方 4-15 秒（H3-Max 起步 5 秒）。
+ * GRS Agnes 2.5 固定 4-12 秒；万相 3.0 2-30 秒；MiniMax 官方 4-15 秒（H3-Max 起步 5 秒）。
  */
-export function durationBounds(providerKey: string, modelKey: string, resolutionValue: string) {
+export function durationBounds(
+  providerKey: string,
+  modelKey: string,
+  resolutionValue: string,
+  resolution?: Pick<PricingResolution, "duration_min" | "duration_max" | "duration_choices">,
+) {
+  const choices = normalizeDurationChoices(resolution?.duration_choices)
+  if (choices.length > 0) {
+    return { min: choices[0], max: choices[choices.length - 1] }
+  }
+  const minimum = toDurationValue(resolution?.duration_min)
+  const maximum = toDurationValue(resolution?.duration_max)
+  if (minimum !== null || maximum !== null) {
+    const min = minimum ?? maximum ?? 1
+    const max = maximum ?? minimum ?? min
+    return { min: Math.min(min, max), max: Math.max(min, max) }
+  }
   if (providerKey === "grs") {
     return { min: 1, max: resolutionValue === "1080p" ? 10 : 15 }
   }
   if (providerKey === "grs-agnes") {
     return { min: 4, max: 12 }
   }
-  if (providerKey === "grs-wan") {
+  if (["grs-wan", "dashscope-wan", "dashscope-wan-prime"].includes(providerKey)) {
     return { min: 2, max: 30 }
   }
   return { min: modelKey === "MiniMax-H3-Max" ? 5 : 4, max: 15 }
+}
+
+/** 返回上游明确给出的离散时长。没有离散约束时返回 null，调用方继续使用连续 bounds。 */
+export function durationChoices(
+  resolution?: Pick<PricingResolution, "duration_choices">,
+): number[] | null {
+  const choices = normalizeDurationChoices(resolution?.duration_choices)
+  return choices.length > 0 ? choices : null
+}
+
+function normalizeDurationChoices(value: number[] | null | undefined): number[] {
+  if (!Array.isArray(value)) return []
+  return [...new Set(value.map((item) => Number(item)).filter((item) => Number.isFinite(item) && item > 0))].sort((a, b) => a - b)
+}
+
+function toDurationValue(value: number | null | undefined): number | null {
+  if (value === null || value === undefined) return null
+  const numeric = Number(value)
+  return Number.isFinite(numeric) && numeric > 0 ? numeric : null
 }

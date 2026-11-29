@@ -8,6 +8,8 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
@@ -32,6 +34,13 @@ from .job_lease import (
 )
 from .project_detail_service import ProjectDetailService
 from .qiniu_service import QiniuService
+from ...cloud_video.base import (
+    CloudVideoConnectionError,
+    CloudVideoTemporaryError,
+    CloudVideoRemoteTimeout,
+    CloudVideoUncertainSubmitError,
+    with_cloud_video_billing_caution,
+)
 from .timeline_rendering import (
     TimelineRenderCapabilities,
     duration_seconds,
@@ -49,12 +58,15 @@ from ...minimax_h3_refine_workflow import (
     continuation_workflow,
     numeric_aspect_ratio,
 )
+from ...provider_limits import ProviderLimitBusy, get_provider_limits
 from ...storage import JobStore
 from ...workflow_registry import (
     H3_STANDARD_OPTION_SCHEMA,
     H3_REFINE_OPTION_NAMES,
+    clamp_cloud_video_options,
     cloud_model_for,
     coerce_bool_option,
+    dashscope_profile_for_workflow,
     h3_dimensions,
     is_avatar_workflow,
     is_cloud_video_workflow,
@@ -65,6 +77,8 @@ from ...workflow_registry import (
 
 
 _EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3-video")
+_CLOUD_EXECUTORS: dict[str, ThreadPoolExecutor] = {}
+_CLOUD_EXECUTORS_LOCK = threading.Lock()
 _ACTIVE_VIDEO_STATUSES = (
     "queued",
     "preparing",
@@ -926,7 +940,26 @@ class EpisodeVideoService:
     def _submit_job(cls, job_id: str) -> None:
         """入队即续租：本进程成为该行的认领者，心跳线程随之开始续租。"""
         start_heartbeat("video_generation", _HEARTBEATED_VIDEO_STATUSES)
-        _EXECUTOR.submit(cls._run_job, job_id)
+        executor = _EXECUTOR
+        limits = get_provider_limits()
+        if limits is not None and limits.has_enabled_policy("video"):
+            row = query_one("SELECT payload_json FROM ai_project_jobs WHERE id = %s", (job_id,)) or {}
+            try:
+                payload = json.loads(row.get("payload_json") or "{}")
+            except ValueError:
+                payload = {}
+            workflow_id = (payload.get("workflow_id") or "") if isinstance(payload, dict) else ""
+            if is_cloud_video_workflow(workflow_id):
+                definition = workflow_for(workflow_id)
+                provider = definition.cloud_provider or ""
+                model = cloud_model_for(workflow_id, payload.get("cloud_base_options") or {}) or ""
+                if limits.enabled(provider, "video", model):
+                    with _CLOUD_EXECUTORS_LOCK:
+                        executor = _CLOUD_EXECUTORS.get(provider)
+                        if executor is None:
+                            executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"cloud-video-{provider}")
+                            _CLOUD_EXECUTORS[provider] = executor
+        executor.submit(cls._run_job, job_id)
 
     @classmethod
     def _enqueue_upscale_job(
@@ -1224,6 +1257,11 @@ class EpisodeVideoService:
                 "整集直出请改用本地 H3 工作流。",
             )
         definition = workflow_for(workflow_id)
+        dashscope_profile = dashscope_profile_for_workflow(workflow_id)
+        if dashscope_profile:
+            available, reason = CloudVideoService.instance().workflow_availability("dashscope", workflow_id)
+            if not available:
+                raise ValueError(reason or "百炼视频工作流不可用。")
         cls._assert_can_enqueue(
             project_id,
             episode_id,
@@ -1257,6 +1295,8 @@ class EpisodeVideoService:
                 references = references[:reference_limit]
             requested_seconds = float(shot.get("duration_sec") or 5)
             duration = max(min_seconds, min(cls.CLOUD_SHOT_MAX_SECONDS, int(round(requested_seconds))))
+            if dashscope_profile:
+                duration = int(clamp_cloud_video_options(workflow_id, {"duration": requested_seconds})["duration"])
             prepared.append({
                 **shot,
                 "reference_urls": references,
@@ -1270,6 +1310,10 @@ class EpisodeVideoService:
             and value not in (None, "")
         }
         cloud_base_options.setdefault("model", model)
+        if dashscope_profile:
+            cloud_base_options = normalize_options(
+                workflow_id, clamp_cloud_video_options(workflow_id, cloud_base_options),
+            )
         total_seconds = sum(int(shot["cloud_duration"]) for shot in prepared)
 
         jid = f"job-{uuid.uuid4().hex[:12]}"
@@ -1309,6 +1353,8 @@ class EpisodeVideoService:
                 "credits": int(billed.get("total") or 0),
                 "wallet_enterprise_id": billed.get("wallet_enterprise_id"),
                 "price_key": billed.get("price_key"),
+                "billing_channel": billed.get("billing_channel"),
+                "billing_enterprise_id": billed.get("billing_enterprise_id"),
             },
             "project_id": project_id,
             "episode_id": episode_id,
@@ -1381,6 +1427,24 @@ class EpisodeVideoService:
         return merged
 
     @classmethod
+    def _resolve_byok_api_key(cls, job_id: str, billing: dict[str, Any], channel: str) -> str | None:
+        """BYOK 快照口径解析企业 Key；快照为 byok 但 Key 失效时直接失败，不回退平台 Key。"""
+        if str((billing or {}).get("billing_channel") or "") != "byok":
+            return None
+        from .enterprise_byok import default_service
+
+        service = default_service()
+        if service is None:
+            raise ValueError(f"任务 {job_id} 为企业自有 Key 任务，但 BYOK 服务未初始化。")
+        try:
+            config = service.require_active_for_enterprise(
+                (billing or {}).get("billing_enterprise_id"), channel,
+            )
+        except ValueError as error:
+            raise ValueError(str(error)) from error
+        return str(config.get("api_key") or "")
+
+    @classmethod
     def _run_cloud_job(cls, job_id: str, payload: dict[str, Any]) -> None:
         """云端逐镜执行：生成提示词 → 逐镜提交厂商 → 轮询 → 落七牛 → 回写镜头 take。"""
         workflow_id = str(payload.get("workflow_id") or "")
@@ -1390,7 +1454,8 @@ class EpisodeVideoService:
         service: CloudVideoService | None = None
         try:
             service = CloudVideoService.instance()
-            available, reason = service.availability(provider_key)
+            byok_api_key = cls._resolve_byok_api_key(job_id, billing, "video")
+            available, reason = service.availability(provider_key, api_key=byok_api_key)
             if not available:
                 raise ValueError(reason or "云端视频服务不可用，请先在管理设置中启用并配置密钥")
             if service.resource_storage is None:
@@ -1430,6 +1495,12 @@ class EpisodeVideoService:
                         # 恢复任务时该镜已下载落库，只需保留结果继续回写。
                         cls._set_state(job_id, payload, "running", 20 + int(index * 65 / total))
                         continue
+                    shot_options = {
+                        **base_options,
+                        "duration": int(shot.get("cloud_duration") or cls.CLOUD_SHOT_MIN_SECONDS),
+                    }
+                    model = cloud_model_for(workflow_id, shot_options) or definition.cloud_model or ""
+                    client_ref = f"{job_id}:{shot.get('beat_id') or index}"
                     if remote_task_id:
                         payload["preparation"] = {
                             "stage": "cloud_poll",
@@ -1438,6 +1509,12 @@ class EpisodeVideoService:
                         }
                         cls._set_state(job_id, payload, "running", 20 + int((index - 1) * 65 / total))
                     else:
+                        if dashscope_profile_for_workflow(workflow_id):
+                            available, reason = service.workflow_availability(
+                                provider_key, workflow_id, api_key=byok_api_key,
+                            )
+                            if not available:
+                                raise ValueError(reason or "百炼视频工作流不可用。")
                         cls._set_state(job_id, payload, "uploading", 20 + int((index - 1) * 65 / total))
                         payload["preparation"] = {
                             "stage": "cloud_submit",
@@ -1445,18 +1522,45 @@ class EpisodeVideoService:
                             "message": f"正在提交第 {shot.get('sequence')} 镜到云端（{index}/{total}）",
                         }
                         reference_paths = cls._download_cloud_references(shot, root, index)
-                        shot_options = {
-                            **base_options,
-                            "duration": int(shot.get("cloud_duration") or cls.CLOUD_SHOT_MIN_SECONDS),
-                        }
-                        remote_task_id = service.submit_generation(
-                            provider_key,
-                            model=cloud_model_for(workflow_id, shot_options) or definition.cloud_model or "",
-                            prompt=str(shot.get("prompt") or ""),
-                            references=reference_paths,
-                            options=shot_options,
-                            client_ref=f"{job_id}:{shot.get('beat_id') or index}",
-                        )
+                        while True:
+                            try:
+                                remote_task_id = service.submit_generation(
+                                    provider_key,
+                                    model=model,
+                                    prompt=str(shot.get("prompt") or ""),
+                                    references=reference_paths,
+                                    options=shot_options,
+                                    client_ref=client_ref,
+                                    api_key=byok_api_key,
+                                )
+                                break
+                            except ProviderLimitBusy as busy:
+                                delay = max(0.25, busy.retry_after)
+                            except CloudVideoTemporaryError as error:
+                                if isinstance(error, CloudVideoConnectionError):
+                                    raise
+                                if error.status_code != 429:
+                                    raise CloudVideoUncertainSubmitError(
+                                        with_cloud_video_billing_caution(str(error)),
+                                    ) from error
+                                delay = max(1.0, error.retry_after or 5.0)
+                            seconds = max(1, math.ceil(delay))
+                            payload["preparation"] = {
+                                "stage": "provider_wait",
+                                "beat_id": shot.get("beat_id"),
+                                "message": f"等待供应商额度，{seconds} 秒后继续第 {shot.get('sequence')} 镜",
+                            }
+                            cls._set_state(job_id, payload, "queued", 20 + int((index - 1) * 65 / total))
+                            limits = get_provider_limits()
+                            wait_started = time.monotonic()
+                            if limits is not None:
+                                limits.set_waiting(provider_key, "video", model, client_ref, True)
+                            try:
+                                time.sleep(delay)
+                            finally:
+                                if limits is not None:
+                                    limits.set_waiting(provider_key, "video", model, client_ref, False)
+                                    limits.note_queue_wait(provider_key, "video", model, time.monotonic() - wait_started)
                         shot["remote_task_id"] = remote_task_id
                         payload["preparation"] = {
                             "stage": "cloud_poll",
@@ -1470,7 +1574,12 @@ class EpisodeVideoService:
                         cls._set_state(job_id, payload, "running", 20 + int((_index - 0.5) * 65 / total))
 
                     snapshot = service.wait_for_task(
-                        provider_key, remote_task_id, on_progress=on_progress,
+                        provider_key,
+                        remote_task_id,
+                        model=model,
+                        client_ref=client_ref,
+                        on_progress=on_progress,
+                        api_key=byok_api_key,
                     )
                     # 只使用前端已认识的任务状态（preparing/uploading/running/completed），
                     # 落盘与回写期间仍保持 running，避免任务中心出现未翻译的英文状态。
@@ -1510,9 +1619,27 @@ class EpisodeVideoService:
                 """,
                 (first_url, json.dumps(payload, ensure_ascii=False), timestamp, timestamp, job_id),
             )
+        except CloudVideoRemoteTimeout as error:
+            error_text = with_cloud_video_billing_caution(str(error))
+            payload["preparation"] = {"stage": "cloud_poll", "message": error_text}
+            timestamp = now_str()
+            execute_sql(
+                """UPDATE ai_project_jobs SET status = 'queued', progress = 0,
+                error_message = %s, payload_json = %s, updated_at = %s WHERE id = %s""",
+                (error_text[:4000], json.dumps(payload, ensure_ascii=False), timestamp, job_id),
+            )
+            # The durable task tracker prevents a duplicate submit; the next
+            # run resumes polling the same remote ID.
+            cls._submit_job(job_id)
+            return
         except Exception as error:
-            cls._refund_cloud_job(billing, job_id)
-            payload["preparation"] = {"stage": "failed", "message": str(error)[:500]}
+            uncertain_submit = isinstance(error, CloudVideoUncertainSubmitError)
+            if not uncertain_submit:
+                cls._refund_cloud_job(billing, job_id)
+            error_text = str(error)[:500]
+            if uncertain_submit:
+                error_text = with_cloud_video_billing_caution(error_text)
+            payload["preparation"] = {"stage": "failed", "message": error_text}
             payload["render_plan"] = payload.get("render_plan") or {}
             payload["render_plan"]["status"] = "failed"
             timestamp = now_str()
@@ -1521,7 +1648,7 @@ class EpisodeVideoService:
                 UPDATE ai_project_jobs SET status = 'failed', progress = 0, error_message = %s,
                   payload_json = %s, updated_at = %s WHERE id = %s
                 """,
-                (str(error)[:4000], json.dumps(payload, ensure_ascii=False), timestamp, job_id),
+                (error_text[:4000], json.dumps(payload, ensure_ascii=False), timestamp, job_id),
             )
             raise
 

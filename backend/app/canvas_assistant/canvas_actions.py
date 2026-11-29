@@ -18,8 +18,9 @@ _TARGET_INPUTS: dict[str, set[str]] = {
     "text": {"text", "video", "audio"},
     "audio": {"text", "audio"},
     "generator": {"text", "image", "video", "audio"},
-    "image": {"generator"},
-    "video": {"generator"},
+    "image": {"generator", "styling"},
+    "video": {"generator", "styling"},
+    "styling": set(),
 }
 
 WorkflowLookup = Callable[[str], Any | None]
@@ -220,6 +221,12 @@ class CanvasActions:
                     raise ValueError(f"update_text 的「{op.ref}」不是画布上的节点，请先 canvas_read 获取真实节点 ID")
                 if target["kind"] != "text":
                     raise ValueError(f"「{op.ref}」不是文字节点，无法更新文字内容")
+            elif op_type == "create_styling":
+                # 造型工作台节点：参考图由用户在工作台内挑选，助手只负责创建节点。
+                payload["label"] = str(payload.get("label") or "造型工作台")[:160]
+                payload["position"] = payload.get("position") or "new"
+                known[op.ref] = {"kind": "styling", "media_kind": None, "workflow_id": None}
+                created_refs.add(op.ref)
             elif op_type == "delete_node":
                 # 只能删除画布已有节点：提案内新建又删除是矛盾操作；同一提案内不能重复删除。
                 if op.ref in created_refs:

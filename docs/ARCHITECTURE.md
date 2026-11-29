@@ -1,5 +1,64 @@
 # ZLY AI Video Studio 架构快照
 
+## 2026-11-29 企业级 BYOK（自带 API Key）：LLM 与云端视频可切换企业自有 Key 且不扣积分
+
+- 变更原因：平台 LLM 与云端视频此前全部使用平台配置的供应商 Key，上游成本与额度由平台承担；企业客户需要用自有 Key 承担上游成本。新增按（企业, 渠道）配置的企业 BYOK：开关开启且 Key 齐备时，该企业成员的 LLM 调用与云端视频任务改走企业 Key 且**不扣积分**；其余情况行为与旧版完全一致（默认关闭）。
+- 数据模型：新表 `enterprise_byok_settings`（PK `(enterprise_id, channel)`，channel ∈ `llm`/`video`；`enabled`、`base_url`、`model`、`api_key_encrypted`、`last_test_*`；`sql/036_enterprise_byok.sql` + SQLite 建表块同步）。`jobs` 表新增快照列 `billing_channel`（`byok`=企业自有 Key，空=平台 Key）与 `billing_enterprise_id`，由 `_insert_round` 在每轮提交时写入（末次写入），`generation_context` 一并带出供执行链使用。企业 Key 用平台同一 `CredentialManager`（Fernet 主密钥）加密，仅掩码回显。
+- 新模块：`backend/app/enterprise_byok.py`（`EnterpriseByokService`：保存/解析/判定/掩码 + 全局装配点 `install_default_service`/`default_service`，与 `install_provider_limits` 同一惯用法；`main.py` lifespan 装配 `app.state.enterprise_byok`）；`backend/app/caller_context.py`（contextvar 调用方身份，`current_user` 依赖单点注入，`asyncio.to_thread`/后台 Task 自动传播，worker/DirectorOps 后台线程按需显式设置）。
+- LLM 渠道：`LlmProviderService` 新增 `_byok_llm_config()` / `_resolved_call_context()`，`availability()`、`_chat_client()`、`optimize_prompt`、`split_script` 全部收敛到企业配置覆盖（企业 `base_url`/`model` 可选，缺省沿用平台值）；`public_config()` 临时清空调用方身份，管理页永远展示平台口径。`CreditService.consume_call` / `require_call_balance` 对 `llm` scope 在 BYOK 生效时直接跳过（VLM 看图不在本期范围，仍走平台计费）。音乐模块的 LLM 调用不在本期范围。
+- 云端视频渠道：`CloudVideoService.availability` / `workflow_availability` / `submit_generation` / `resume_snapshot` / `wait_for_task` 均新增 `api_key` 覆盖参数（沿用管理页测试连接的既有覆盖机制）；`worker.execute_cloud_video` 与恢复路径按 `generation_context` 的快照列调用 `require_active_for_enterprise` 解析企业 Key 并全链透传，**Key 失效/被清空时任务直接失败并写明原因，不静默回退平台 Key**；dashscope 的「缺积分价格不可提交」校验对 BYOK 任务豁免。扣费跳过覆盖全部提交入口：`main.py` 的 `submit_generation`/`create_job_round`/`retry_failed_generation_items`、`director_jobs.create_queued_job`（含批量台/工坊）、`credit_service.bill_job`（media_studio 整集直出，`episode_video_service` 快照透传并按需解析 Key）；`/api/credits/estimate` 对 BYOK 企业返回 0 积分与「企业自有 Key 生成，不消耗积分」说明。
+- API（管理后台，`admin_user` 系依赖，全部写审计）：`GET /api/admin/enterprises/{id}/byok`（掩码）、`PUT /api/admin/enterprises/{id}/byok`（整包更新，`api_key` 缺省=保留、空串=清除）、`POST /api/admin/enterprises/{id}/byok/{channel}/test`（连通测试：LLM 走 `llm_provider.test`，视频按平台已启用厂商逐个用企业 Key 直连 `client.test_connection`，结果回写 `last_test_*`）。**不提供企业 Key 明文复制出口**（`provider_secret.reveal_secret` 不扩展到企业 Key）。
+- 前端：企业管理 Drawer 新增第五个 Tab「自有 Key」（`EnterpriseAdminSettings.tsx`，与模型权限页同交互模式：草稿脏检查/放弃修改/保存；`Alert` 说明、启用 Switch、Key 密码框掩码回显、LLM 端点/模型输入、测试连接按钮与结果回显）。创作页任务轮次操作区对 `billing_channel === 'byok'` 显示「企业自有 Key」标签（`App.tsx`，`Job` 类型新增 `billing_channel`/`billing_enterprise_id`）。类型与常量在 `frontend/src/credits/credits.ts`。
+- 受影响文件：`sql/036_enterprise_byok.sql`、`backend/app/storage.py`、`backend/app/enterprise_byok.py`（新）、`backend/app/caller_context.py`（新）、`backend/app/llm_provider.py`、`backend/app/credit_service.py`、`backend/app/cloud_video_service.py`、`backend/app/worker.py`、`backend/app/director_jobs.py`、`backend/app/media_studio/services/episode_video_service.py`、`backend/app/main.py`、`backend/app/models.py`、`backend/tests/test_enterprise_byok.py`（新，21 用例）、`backend/tests/app_state_guard.py`、`backend/tests/test_cloud_video.py`/`test_job_lease.py`（桩补 `api_key` 可选参数）、`frontend/src/credits/credits.ts`、`frontend/src/admin/EnterpriseAdminSettings.tsx`、`frontend/src/App.tsx`。
+- 兼容性：新表默认空、开关默认关、快照列可空 → 未配置企业零行为变化；供应商表结构与平台计费链不动；`consume_call` 的 BYOK 跳过只对 LLM scope 生效。执行链按提交时快照（`billing_enterprise_id`）解析，成员后续换企业不影响已受理任务。
+- 验证：`python -m pytest backend/tests/test_enterprise_byok.py -q`（21 用例：CRUD/掩码/判定矩阵/端点权限/预估免扣/bill_job/consume_call/worker 解析）；`python -m pytest backend/tests -q` 全量；`pnpm build`（含 vitest 与 tsc）通过；5173 桌面端自查企业管理 Drawer 新 Tab 与任务标签。
+- 回滚：还原上述文件增量即可；`enterprise_byok_settings` 表与 `billing_*` 列留在库中不影响旧代码（列由 `decode` 透传，旧 `JobResponse` 不消费即不可见）。
+
+## 2026-11-29 任务来源标记（origin）：画布任务不再混入生成菜单
+
+- 变更原因：无限画布与导演台资产画布的任务此前直接写共享 `jobs` 表且无来源字段，`GET /api/jobs` 全量返回，导致画布任务出现在创作页任务列表（rail + 全部任务抽屉），用户产生「数据混乱」感。参照即梦「画布是项目制空间、生成记录留在画布内」的范式，引入任务来源维度：共享任务池保留（轮询/删除校验/快照复现不变），列表按来源分层。
+- 数据模型：`jobs` 表新增 `origin VARCHAR(32) NOT NULL DEFAULT 'studio'`。合法值集合 `JOB_ORIGINS`（`backend/app/storage.py`）：`studio`（生成页，缺省）、`canvas`（无限画布与导演台资产画布）、预留 `director_canvas`/`tools`/`mcp`。老库经 `ALTER TABLE ADD COLUMN`（MySQL 分支 `_ensure_column` + SQLite 分支 `additions`，`sql/001_init_mysql.sql` 同步）自动回填 `studio`，无需数据迁移脚本；`store.create(origin=...)` 经 `normalize_job_origin` 兜底非法值。
+- API：`POST /api/jobs` 新增可选表单字段 `origin`（未知值 422）；`submit_generation` 透传落库。`GET /api/jobs` 新增可选 query 参数 `origin`（如 `origin=canvas` 只看画布任务；不传返回全部来源）。`JobResponse` 新增 `origin` 字段回显。重试（`retry_terminal`）、轮次、二采复用同一任务行，origin 自动保留；超分、MCP、导演链路未传 origin，行为与之前一致（studio，仍在生成菜单可见）。
+- 前端：画布统一提交口 `frontend/src/canvas/canvas-generation.ts` 的 `buildCanvasJobForm` 固定写入 `origin=canvas`（独立画布、导演台资产画布、造型工作台、画布助手共用此路径，各自无需改动）。创作页 `App.tsx` 的任务列表 `jobs` 过滤 `origin !== "canvas"`（默认视图），`TaskRailHistory` 的「全部任务」抽屉新增「创作任务 / 全部来源」Segmented（`originFilter` state），切到「全部来源」可回查画布任务；生成首页「最近创作」画廊与「资产」工作区继续使用全量 `allJobs`，不受影响。`Job` 类型新增可选 `origin`。
+- 受影响文件：`sql/001_init_mysql.sql`、`backend/app/storage.py`、`backend/app/models.py`、`backend/app/main.py`、`backend/app/api_documentation.py`、`backend/tests/test_ai_studio.py`（新增 `test_job_origin_defaults_to_studio_and_filters_list`）、`backend/tests/test_media_studio_schema.py`（mock 基线补 `jobs.origin`）、`backend/app/styling_assets.py`（顺带补齐 11-27 遗留的路由路径参数中文说明，修复 `test_openapi_has_chinese_operation_and_field_documentation` 既有关注）、`frontend/src/canvas/canvas-generation.ts` + 测试、`frontend/src/App.tsx`。
+- 兼容性：字段与参数均为新增可选；旧前端不传 `origin` 落库为 `studio`，行为与旧版一致；`GET /api/jobs` 不带 `origin` 返回全部来源，MCP `studio_list_jobs` 等既有消费方不变。任务详情、运行参数快照、删除校验（含画布引用 409 保护）不变。
+- 验证：`python -m pytest backend/tests/test_ai_studio.py::JobEndpointTests::test_job_origin_defaults_to_studio_and_filters_list -q` 通过（默认值/回显/origin 过滤/未知值 422）；`python -m pytest backend/tests -q` 全量、`pnpm --dir frontend test`（1,165 项）、`tsc -b`、`pnpm --dir frontend build` 通过；5173 桌面端自查生成菜单默认无画布任务、抽屉切「全部来源」可见并回查。
+- 回滚：还原上述文件增量即可；`origin` 列留在库中不影响旧代码读取（`decode` 按列透传，`JobResponse` 多一个字段）。新写入的画布任务回滚后 `origin` 停止更新但不破坏任何链路。
+
+## 2026-11-27 无限画布造型工作台
+
+- 服装原站接入位于 `styling/PoseWearOutfitPicker.tsx` 与 `posewear-catalog.ts`。PoseWear 页面响应声明 `X-Frame-Options: DENY` 和 `frame-ancestors 'none'`，图库由外部标签页打开。导入接受单件服装链接，读取原站详情页声明的图片和标题，再经现有 `/api/canvas/media` 保存。同一弹窗复用服装槽位的本地上传，可选原站下载的 PNG。写实与动画服装的编目 ID 分开记录，现有草稿格式可承载导入后的引用。回滚时移除服装入口与这两个模块即可，已保存的图片作为普通服装参考保留。
+- 目标是让引用同一个人物和服装的多种姿势可以集中选材、预览和出图。独立无限画布以宿主专属的 `styling` 节点打开工作台。节点卡片提供选材摘要和任务状态，工作台和图库按需加载。相关文件为 `frontend/src/canvas/CanvasEditor.tsx`、`canvas-model.ts` 与 `styling/`。通用生成节点通过 `CanvasGeneratorComposer.tsx` 的图片参考菜单打开同一个选择器。
+- 画布 schema v2 接收可选的 `data.styling`，记录槽位、机位、图种、创作设置与已提交任务 ID。加载时归一化这一结构，既有项目照常打开。图库目录及选中状态与画布草稿分开，导入的公开图经 `/api/canvas/media` 落到当前账号的站内媒体目录。
+- `reference-catalog-data.json` 保存 Shisei 的 CC0 常规目录快照，包含 452 件服装、107 个姿势（373 张深度图）、64 个场景、50 套光影、32 个道具、41 件家具，以及少量 CC0 虚构人像和发型参考。运行 `node frontend/scripts/sync-styling-catalog.mjs` 更新 Shisei 条目。姿势名称使用自编文案和 Shisei 自有描述，已保存的条目和视图 ID 可继续打开。图库按分类分页，并根据线稿或深度图模式筛选对应机位。素材出处见 [Shisei 图片授权](https://github.com/wquguru/shisei/blob/main/LICENSE-images) 与 [PoseWear 素材来源](https://github.com/atuizz/posewear#素材来源与许可)。
+- `styling-model.ts` 按人物、服装、姿势和补充素材编排参考图。同一姿势同机位的线稿与深度图分在一组。分开生成时每组重排 `<Picture n>`，画板和发送提示词显示对应组。`styling-generation.ts` 在提交前按 `/api/modes` 的参考位校验，复用 `/api/jobs` 和画布任务查询。每组获受理即保存任务 ID，同一图片每次批量提交只读一次。结果通过现有回填函数生成带连线的普通图片节点。
+- 验证命令为 `pnpm --dir frontend build` 和 `python -X utf8 -m pytest backend/tests/test_canvas_store.py backend/tests/test_core.py -q`。5173 桌面验证使用隔离任务响应和真实图库图片，覆盖选图、同机位合组、分开出与拼一张、拼图导出、结果回填、草稿刷新和浅暗主题。
+- 回滚时仅撤回造型模块、画布入口及对应文档和测试。旧客户端保留陌生类型的原始数据，恢复新版本后可以继续编辑已保存方案。已加入画布的普通图片和已提交的工作台任务可照常访问。
+- 本地素材库基线（2026-11-27 晚补）：`backend/app/styling_assets.py` 直接以 `downloads/posewear-*` 各库的 `catalog.csv` 生成紧凑目录，不复制、不改写原始下载目录，也不经过画布媒体存储。目录按 `id` 把姿势线稿与深度图合并为同一目的两个 `representation`，只保留大图存在的行；当前 12 个库合计 5,415 条 / 8,820 个变体（服装 3,224、人物 1,499、姿势 288、发型 122、表情 95、场景 64、光影 50、家具 41、道具 32），JSON 约 6.4 MB。`STYLING_LIBRARIES` 是「目录名 → 角色 + 键 + 原站深链」的唯一映射，`_category()` 按库给出分类口径（王朝库取朝代、人像取性别与景别、姿势取线稿/深度与分类）。
+- 新增两个登录态端点：`GET /api/styling/catalog` 返回 `{source, count, entries, root, available}`，条目含 `id/role/library/category/title/no/keywords/promptZh/promptEn/variants[]`，变体含 `id/image/thumbnail/angle/angleEn/poseGroup/representation`；`root` 是当前生效的素材目录、`available` 标记是否找到任一图库的 `catalog.csv`（目录缺失时前端据此显示配置指引）。响应带 `ETag` 与 `Cache-Control: private, no-cache`，带 `If-None-Match` 重放命中时返回 304 空体（目录 JSON 缓存在进程内，命中校验只做一次 SHA-256）；素材变化会改变响应体，ETag 随之失效，浏览器重载即拿到新目录。`GET /api/styling/assets/{library}/{relative:path}` 用 `FileResponse` 直读本地文件，按后缀下发 `image/webp|png|jpeg` 与 `Cache-Control: private, max-age=604800`。路径经 `Path.resolve()` + `relative_to()` 限制在库目录内，未知库、越界路径、非白名单后缀统一 404。目录根由 `ZLY_AI_VIDEO_STUDIO_STYLING_ASSETS_DIR` 覆盖（`config.py` 的 `styling_assets_dir`，缺省 `workspace_dir/downloads`），目录按各 CSV 的 `(st_mtime_ns, st_size)` 签名缓存，文件变化即重建，无需重启。
+- 前端 `StylingReferencePicker` 增加 `source="posewear"`：服装槽位与「补充素材」各自的源菜单都能打开它，按角色 / 线稿-深度 / 分类 / 关键词用 `filterCatalogEntries()` 过滤，加载中显示 `Spin`、失败显示 `Alert`；`loadPoseWearCatalog()` 在页面内缓存目录并透传 `available/root`。目录为空时按 `available` 区分：目录缺失显示「未找到 PoseWear 素材目录」并列出 `root` 与 `ZLY_AI_VIDEO_STUDIO_STYLING_ASSETS_DIR` 配置指引，目录存在但无素材则提示确认各库 `catalog.csv`（`catalogEmptyGuidance()` 生成文案）。2026-11-28 按 posewear.pages.dev 选择弹窗重排界面：标题、搜索框与「完成」主按钮合并进弹窗头部（「完成 · 添加 N 张」随勾选计数），角色 Segmented 与姿势「线稿 / 深度图」收进同一条工具行，素材分类改为平铺的带计数筛选条（`全部 N` + 各分类 N，点击切换/再点取消，替代原 Select 下拉）；卡片名称移到图下、点卡片直接勾选（多选模式切换勾选、单选模式仅切换详情预览），勾选卡带主色描边与右上角对勾角标；底部 footer 移除，右侧详情面板保留大图、分类、机位 Select、提示词预览、来源链接与「加入待选」（给同一素材补加其他机位）。选中后 `catalogReferencePrompts()` 把基础描述、机位、线稿/深度说明拼成中英文提示词写入引用的 `collection/promptZh/promptEn`，`styling-model.ts` 的 `referenceDescription()` 再以「参考描述：…」/`Description: …` 追加到对应 `<Picture n>` 行，因此选中资产即改变发送提示词；通用角位（正面 / front view 等）不重复注入。
+- 兼容性：两个端点与字段均为新增；`/api/styling/catalog` 新增的 `root/available` 字段与 `ETag` 响应头为纯增量，不带 `If-None-Match` 的旧客户端仍收到 200 全量 JSON。旧草稿缺 `collection/promptZh/promptEn` 时在 `readStylingDraft` 按空值归一化（提示词截断 4000 字符）。原来的「粘贴 PoseWear 链接 / 本地上传」链路与 `/api/canvas/media` 并存，导入的图仍是普通站内媒体。不新增表、不改画布 schema 版本。
+- 验证：`E:/python/python.exe -m unittest backend.tests.test_styling_assets -v`（5 项通过，覆盖目录合并、提示词、越界与未知库 404、路由 `content-type`、`root/available` 字段与 ETag 304/过期回源 200、目录缺失标记）；`npx vitest run src/canvas/styling/reference-catalog.test.ts src/canvas/styling/styling-model.test.ts`（13 项通过，覆盖目录解析与 `loadPoseWearCatalog` 的 `available/root` 透传、请求复用、401 提示与空态文案）；`npx tsc -b` 通过；`pnpm --dir frontend build` 通过；前端全量 `npx vitest run` 161 文件 / 1,149 项通过。7865 实测 `/api/styling/catalog` 200 / 5,415 条 / `available=true`，带 `If-None-Match` 重放 304 / 0 字节、过期 ETag 回源 200；`/api/styling/assets/posewear-costume/i/spring/SPR-0001.webp` 200 `image/webp`、越界路径 404、未登录 401。5173 桌面端真实点击自查完成：新建「造型工作台」→ 服装槽「PoseWear 图库」选衣（3,224 件、135 页分页）→ 参考行出现「PoseWear」标记；姿势经「更多方式 → 从 PoseWear 图库选择」切换「线稿 / 深度图」（288 个姿势 · 1,439 张），同机位多选线稿+深度图合入同一姿势组，画板显示 3 张、提示词 `<Picture 2/3>` 分别带「姿势线稿 / 深度图」描述；「补充素材 → PoseWear 图库」九类切换后添加场景；「发送提示词」中英文均出现「参考描述 / Description」行；浅色与暗色主题截图自查通过，草稿跨弹窗与画布刷新保留。目录可用时前端不显示空态指引。另完成真实生图链路：人物（短发·正脸）+服装+姿势线稿+深度图+场景 5 张参考提交 GPT Image 2.5（9:16 / 1K，约 6 积分），生成成功且结果与各参考一致，画布节点卡片显示「已完成 · 5 张素材」。2026-11-28 选择器重排后复测：分类筛选条点击过滤（秋季 474 → 474 项）、卡片点选/取消切换角标与「完成 · 添加 N 张」计数、确认添加与移除、姿势机位 Select + 「加入待选」补加同素材第二机位（完成 · 添加 2 张）、浅暗主题截图自查（`test-results/styling-t11~t13-*.png`）均通过。
+- 回滚：删除 `backend/app/styling_assets.py`、`backend/tests/test_styling_assets.py`，撤回 `main.py` 的 `register_styling_asset_routes` 调用与 `config.py` 的 `styling_assets_dir`/env，还原 `frontend/src/canvas/styling/{reference-catalog.ts,StylingReferencePicker.tsx,StylingWorkbench.tsx,styling-model.ts,styling.css}` 与测试文件（`styling-model.test.ts`、`reference-catalog.test.ts`）的增量。下载目录、已选资产和已提交任务不受影响，旧草稿按空值降级，仅丢失提示词里的「参考描述」行。
+
+- 造型工作台组合出图与行内替换（2026-11-28 晚）：针对「替换参考要先点省略号、添加总变新增」与「多人多服出图结果不可预期」两处反馈。`styling-model.ts` 的 `planStylingTasks` 改为人物 × 服装按笛卡尔组合拆任务——每组图只用一位人物与一套服装（2 人 × 2 服 = 4 组），姿势组与「分开出/拼一张」在组合内继续生效，单人物/单服装时行为不变；组合任务标签用「人物 × 服装 · 姿势」格式。`StylingWorkbench` 参考行把「…」菜单换成行内「替换」（来源菜单，PoseWear 来源带原条目预选）与「×」一键移除两个按钮；生成面板在人物或服装多于一个时显示组合说明提示（含当前任务组数）。验证：styling 测试 30 项（新增组合拆分用例）、全量 vitest 1,152 项、`tsc -b`、`pnpm build` 通过；5173 实测替换预选、一键移除+撤销恢复、加第二套服装后提示与「生成全部 2 组」出现（`test-results/styling-t21~t24-*.png`）。回滚：还原 `styling-model.ts`、`StylingWorkbench.tsx`、`styling.css` 对应增量。
+
+- 画布智能助手接入造型工作台（2026-11-28）：助手此前不认识 styling 节点（前后端均无引用）。新增 `create_styling` 提案操作：`protocol.py` 扩充 OP 枚举、`OpsProposal.unique_refs`、系统提示词（节点类型说明 + ops 用法：参考图必须由用户打开工作台挑选，助手不能代选、不支持 submit、创建后提示用户打开工作台）与 `canvas_read` filter 类型枚举；`canvas_actions.py` 的 `_TARGET_INPUTS` 允许 styling → image/video（与画布 `isValidConnection` 一致）、styling 不接受入边，`validate_ops` 增加 create_styling 分支（默认 label「造型工作台」）。前端 `assistant-bridge.ts` 执行 create_styling（`createStylingNode` + 应用后经 `openStylingWorkbench` 回调打开工作台）、连线规则同步；`proposal-card.tsx` 加图标/摘要；`CanvasEditor` 桥接传入 `setStylingNodeId`。验证：后端 `test_canvas_assistant` 36 项、前端 assistant 25 项、全量 vitest 1,151 项、`tsc -b`、`pnpm build` 通过；5173 实测对话「帮我新建一个造型工作台节点」→ canvas_read → 提案卡（1 个造型工作台）→ 应用到画布 → 新节点出现且工作台自动打开（`test-results/styling-t20-assistant-proposal-dark.png`）。回滚：还原上述文件增量即可，无数据迁移。
+
+- 部署打包（2026-11-27 深夜补）：`.dockerignore` 新增 `downloads/`、`test-results/`、`tmp/`、`.tmp/`。`Dockerfile` 从未 COPY `downloads/`，素材不会进镜像层；排除它把构建上下文从约 8.1 GB 缩到 MB 级，CI 构建不再整目录上传。`compose.yaml` 为应用服务新增只读挂载 `${ZLY_AI_VIDEO_STUDIO_STYLING_ASSETS_DIR:-./downloads}:/app/downloads:ro`——容器内 `WORKSPACE_DIR=/app`，后端默认 `styling_assets_dir` 正好落在挂载点，无需新增容器 env；宿主机素材在别处时在 `.env` 设 `ZLY_AI_VIDEO_STUDIO_STYLING_ASSETS_DIR` 覆盖挂载源（`.env.example` 已登记）。验证：`docker compose config` 渲染出 `downloads → /app/downloads (read_only: true)`。回滚：从 `.dockerignore`、`compose.yaml`、`.env.example` 删除上述行即可，无数据迁移。
+
+- 造型工作台「+」连接点修复（2026-11-28）：此前 `StylingCanvasNode` 的 source 端口写死 `isConnectable={false}`，且连接模型不认识 styling 起点——用户既点不动也无法拖拽「拉取下个节点」。修复：`CanvasMenuPort` 从 `CanvasNodes.tsx` 迁到 `node-primitives.tsx`（共享原语）并在造型节点启用；`canvas-connections.ts` 的 `canvasConnectTargets()` 对 `type === "styling"` 返回 `{ kind: "image" }`（造型产出即图片节点，与结果回填的 styling→image 一致；生成节点无法把造型节点整体当参考位，不提供生成目标）；`CanvasEditor` 的 `isValidConnection` 放行 `styling → image/video`。效果：点「+」弹「添加节点 → 图片」菜单，确认后创建图片节点并连线；拖拽连线到空白处同样可弹菜单（自动化验证了点击路径与草稿持久化，拖拽路径受 cua 指针事件限制未复现，但两个前置条件均已修复并有证据）。验证：`npx tsc -b`、前端全量 vitest 1,149 项、`pnpm build` 通过；5173 实测点击「+」→ 菜单 → 图片节点创建 → 连线渲染 → 刷新后草稿保留（`test-results/styling-t14-plus-connect-menu-dark.png`）。回滚：还原上述三处增量即可，无数据迁移。
+
+
+## 2026-11-26 云端任务、计费与桌面创作修复
+
+- 云端视频前台轮询满 45 分钟后，`provider_video_reconcile.py` 每分钟调度后台查询。`worker.py` 复用已保存的远端任务 ID，成功走成片归档，确认失败时复用 `JobStore.update_generation()` 的退款事务。结果写入校验中断状态与远端 ID，防止覆盖用户的取消或重试。连续 24 小时未确认的任务转为人工核对，仍可显式重试。归档可使用七牛云或本地暂存，兼容已有的待恢复任务。
+- `canvas_assistant/` 在新对话轮次入队前按选中的模型校验账单、企业额度和策略，复用既有请求标识。`storage.py` 恢复企业成员用量查询，并为新增退款保留能唯一确认的原消费价格条目。报表也可追溯相同钱包内的历史退款。
+- `frontend/src/editing/` 按项目帧率、音轨片段的裁切和变速映射转写起止时间，重复添加时更新自动字幕，保留手工字幕。既有剪辑工程可继续打开。百炼目录保留管理员原有启用选择，授权明确撤销时禁止新任务使用这条动态工作流，并可在管理页关闭。
+- `dsh-plugins/zly-studio/` 将面板地址、MCP 授权和令牌续期绑定到同一服务；切换后重新连接。`deploy.yml` 构建阶段推送提交标签，前端测试和生产健康检查通过后才提升镜像仓库的 `latest`。
+- 兼容性与验证：沿用现有任务、积分和剪辑数据，无数据库迁移。运行 `python -X utf8 -m pytest backend/tests -q`、`pnpm --dir frontend build`、`node --test dsh-plugins/zly-studio/test/index.test.mjs`，并在 5173 桌面端检查目录和剪辑器。
+- 回滚：按模块回退本节涉及的增量，保留既有任务、积分流水、剪辑和模型启用记录。DSH 回退后需重新检查面板与 MCP 的实际服务地址。镜像版本继续通过手动发布流程选择。
+
 ## 2026-11-25：会话 Cookie 可选跨站（供 DSH 插件面板内嵌工作台）
 
 - 变更原因：要把工作台作为 DeepSeek Harness 插件（`dsh-plugins/zly-studio/`）的侧边栏面板打开，内嵌页面与 DSH 页面不同站；会话 Cookie 原为 `SameSite=Lax`，跨站 iframe 中被浏览器丢弃，表现为「面板里登录不上」。Chrome 152 实测：`Lax` 不发送、`SameSite=None; Secure` 正常携带。
@@ -9,6 +68,42 @@
 - 兼容性：默认关闭，会话有效期、端点、表结构、前端零改动；只改 `Set-Cookie` 的 SameSite 属性。
 - 验证：`backend/.venv/bin/python -X utf8 -B -m unittest backend.tests.test_session_cookie -v`（3 项通过）；Chrome 152 无头跨站 iframe 对照实验（`127.0.0.1` 顶层页 → `localhost` iframe）：`SameSite=None; Secure` 收到 `sid-present`，`SameSite=Lax` 收到 `sid-missing`。
 - 回滚：还原 `config.py` 字段与 `main.py` 的 `samesite` 计算，删除测试与文档条目即可；无数据迁移。
+
+## 2026-11-24 供应商限流与并发
+
+- 变更原因是多位用户共享供应商账号，云端视频提交、远端处理、任务查询和 LLM 生成各有独立的配额。超管在「管理设置 → 限流与并发」按供应商总量和实际模型 ID 配置。模型规则与供应商规则同时生效。规则缺省停用，保存时即时加载，已有请求和在途任务继续执行。
+- `provider_limits.py` 在单进程内协调请求计数和在途名额。`CloudVideoService` 为创作页、画布和导演台逐镜共用。视频在实际发送 HTTP 请求前消耗提交额度。明确拒单的 429 按响应等待时间重排，沿用原提交和预扣记录。远端任务与下载归档分别控制并发。限流启用后，后台也会查询本地取消或超时后仍有远端 ID 的任务，确认终态后释放配额。响应不明确的请求保留核对记录。
+- `llm_client.py` 在实际推理请求入口应用 RPM、并发和文本 TPM，复用既有用量解析，流式连接关闭时释放名额。VLM 共用适用的 RPM 和并发配额。
+- 启动应用时加载 `sql/034_provider_limits.sql` 和 `sql/035_provider_video_capacity.sql`，SQLite 测试使用同用途表。速率计数是进程内窗口，远端占用单独持久化。超管接口为 `GET/PATCH /api/admin/providers/limits`，编辑需要 CSRF 并记录审计。影响范围还包括两条云端视频任务入口、导演台角色生成入口、限流管理页和回归测试。
+- 百炼试运行从实际账号、地域和模型限额出发。建议先用 2 个视频在途、约 15 秒轮询，根据上游 429、P95 排队时间和成功率调参。一个后端进程覆盖工作台发出的请求，采用多实例部署前需接入共享配额协调。[百炼限流规则](https://help.aliyun.com/zh/model-studio/rate-limit) · [查询模型限额](https://help.aliyun.com/zh/model-studio/list-quotas)
+- 验证命令为 `python -X utf8 -m pytest backend/tests -q` 和 `pnpm --dir frontend build`。桌面在 5173 检查管理页浅暗主题、规则保存及运行指标。需回退时停用相关规则。回滚代码时保留限流配置和视频追踪表，先确认仍在远端处理的任务及提交待核对记录。
+
+## 2026-11-24 百炼视频模型目录
+
+- 管理端使用当前保存的百炼连接分页同步 `GET /api/v1/models?capabilities=VG` 和推理授权，保存每个业务空间的模型目录与同步历史。前端可搜索模型、查看官方价格和授权状态、启停已匹配能力模板的模型。同步只刷新目录，管理员启用时登记积分规则。[官方目录](https://help.aliyun.com/zh/model-studio/list-models)
+- `cloud_video/dashscope_profiles.py` 声明模型能力；`workflow_registry.py` 按启用的模型生成固定 ID、参考图槽位、参数层级、导演台路由和价格页数据。静态万相 3.0 标准版、Prime 和历史任务 ID 继续有效。同步发现的未知模板可在管理端查看。
+- 首批模板覆盖 HappyHorse 1.1 文生、首帧、参考图，万相 2.7 文生、首帧、首尾帧、参考图和官方快照，以及 PixVerse C1、V6 Max、V5.6 首帧。沿用异步任务、失败退款与成片归档。PixVerse 上传使用现有七牛云配置，临时对象一天后删除，签名链接一小时有效。
+- 扣费规则从验证过的北京每秒价格条目初始化，PixVerse 分辨率与有声/无声分别计费，V5.6 的 1080p 支持 5 秒、8 秒。后续同步保留现有平台积分配置；管理端可按实际需要调整。工作流停用后阻止新提交，已提交的远端任务可继续轮询。[PixVerse 首帧 API](https://help.aliyun.com/zh/model-studio/pixverse-image-to-video-api-reference) · [百炼价格](https://help.aliyun.com/zh/model-studio/model-pricing)
+- 涉及 `backend/app/{dashscope_video_catalog.py,cloud_video/,cloud_video_service.py,workflow_registry.py,credit_service.py,main.py,worker.py,qiniu_storage.py}`、导演台工作流消费方和前端供应商目录、创作表单及价格页。更新代码后重启后端以加载目录表。验证命令为 `python -X utf8 -m pytest backend/tests -q`、`pnpm --dir frontend build`；页面使用 5173 桌面端。
+- 5173 实测同步 84 个模型，确认三款 PixVerse 首帧模型在深浅主题下均可启用。SQLite 回归覆盖同步、启停、工作流参数和有声/无声试算。前端构建及 1117 项前端测试通过。实际付费出片待百炼模型授权确认后验证。
+- 回滚时在百炼目录停用新增模型，或撤回本次提交并重启后端。目录表及计费、任务历史可以保留。
+
+## 2026-11-23 百炼万相 3.0 Prime 图生视频
+
+- `cloud-dashscope-wan-prime-i2v`、`cloud-dashscope-wan-prime-fl2v`、`cloud-dashscope-wan-prime-r2v` 分别接收一张首帧、首尾两张图和 1–10 张参考图。三个入口都提交 `wan3.0-video-prime`，共用现有 `dashscope` 异步接口、轮询与归档流程。独立首尾帧入口将两张图分别映射为 `first_frame` 与 `last_frame`，多参考图按上传顺序映射为 `reference_image`。
+- 独立的 `dashscope-wan-prime` 定价目录按分辨率取 45、90、180 积分每秒。价格种子使用现有规则表，标准版和历史模式 ID 保持兼容。[官方 API](https://help.aliyun.com/zh/model-studio/wan3-video-generation-api-reference) · [官方价格](https://help.aliyun.com/zh/model-studio/model-pricing)
+- 涉及 `backend/app/{cloud_video/dashscope.py,models.py,workflow_registry.py,storage.py}`、价格页时长约束和相应测试。通过 `/api/modes`、`/api/pricing` 与 5 秒 720p 试算核对真实工作台配置。
+- 验证使用 `python -X utf8 -B -m pytest backend/tests/test_cloud_video.py backend/tests/test_credit.py -q` 和 `pnpm --dir frontend build`。回滚时先结束该档在途任务，再撤回本节的工作流、价格展示和适配器变更。无数据库结构迁移。
+
+## 2026-11-23 阿里云百炼万相 3.0 官方直连
+
+- 百炼在同一地域和业务空间内共享 API Key。新增 `dashscope` 云端视频供应商，首期接入已配置 Key 所属的华北 2（北京）地域和 `wan3.0-video` 标准版，支持公共域名和北京业务空间专属域名。系统将已保存 LLM 的 `/compatible-mode/v1` 端点映射为同一主机的 `/api/v1`。同一地址优先取当前 LLM 凭据，再查已保存的凭据档案。首次启用时保存生效地址，之后从同一地址读取当前凭据。也可关闭复用并单独加密保存视频 Key。
+- `cloud_video/dashscope.py` 使用 Bearer 鉴权提交 `POST /api/v1/services/aigc/video-generation/video-synthesis`，通过 `GET /api/v1/tasks/{task_id}` 轮询。成片走既有下载、归档与失败退款流程。`POST /api/admin/providers/cloud-video/dashscope/test` 只向上游查询模型授权。页面同时显示鉴权结果和查到的模型权限。参见[接口文档](https://help.aliyun.com/zh/model-studio/wan3-video-generation-api-reference)与[模型授权查询](https://help.aliyun.com/zh/model-studio/list-model-permissions)。
+- 注册表新增 `cloud-dashscope-wan-t2v/i2v/fl2v/r2v`，分别接收 0、1、2 和 1–10 张图片。适配器将工作台的 `<Picture n>` 转为百炼的「图n」。主参数是画幅、2–30 秒时长和 480p/720p/1080p，更多设置提供声音和随机种子。
+- `/api/pricing` 新增 `dashscope-wan`，通用 `max_reference_images` 来自工作流注册表。默认按北京官方原价 ¥0.30/0.60/1.20 每秒折算为 30/60/120 积分每秒，参考图无附加费用。价格种子经应用启动插入，支持从既有数据库升级并由管理端调价。[官方价目](https://help.aliyun.com/zh/model-studio/model-pricing)
+- 受影响文件集中在 `backend/app/cloud_video/`、`cloud_video_service.py`、`workflow_registry.py`、`main.py`、`models.py`、`storage.py`、`api_documentation.py`、管理设置和价格页、相关测试及工作台文档。配置复用现有 `cloud_video_provider_settings` 和 `llm_endpoint_credentials`，新供应商默认停用。
+- 5173 桌面端验证管理卡片的浅暗主题、授权查询、创作页和导演台工作流，以及价格试算。现有 Key 鉴权成功，授权接口暂未返回万相 3.0 推理授权，实片验收待模型开通。前端 `pnpm --dir frontend build` 通过。百炼相关后端用例通过，`python -X utf8 -m pytest backend/tests -q` 的全量回归另有 13 个失败在改动前的代码复现，1 个企业模型过滤用例单独复跑通过。
+- 下架时关闭 `dashscope` 供应商。需要回滚代码时移除本次适配器、注册表、价格和界面增量，已落存储的成片可继续访问。
 
 ## 2026-11-23 七牛云配置损坏不再阻断应用启动
 
@@ -5787,3 +5882,13 @@ FastAPI 以当前路由、表单参数和 Pydantic 响应模型自动生成 Open
 - 兼容性：两个端点与 `/api/pricing` 字段均为新增；不调用 `apply` 时线上价格完全不变；价格表 schema、结算链路与历史流水不变；切换 `billing_mode=per_call` 时同步只更新报价与成本参考，不改变按次语义。
 - 验证命令：`python -X utf8 -m pytest backend/tests/test_credit.py -q`（57 项通过，含上游 USD 折算、内置价匹配、同步写入与免费模型跳过）；全量 `python -X utf8 -m pytest backend/tests -q`（2272 项通过、15 项失败、1 项跳过；失败均为既有/环境集：Wan 首尾帧校验文案、导演流取消事件、企业钱包与配额 9 项、游客目录、schema 基线、媒体理解证据集；另有 `test_login_block_remaining_seconds` 单独运行也复现 `901 > 900` 的登录窗口计时边界抖动，与本链路无关）；`pnpm --dir frontend test`（157 文件 / 1115 项通过）；`pnpm --dir frontend exec tsc -b`；`pnpm --dir frontend build` 通过。接口实测：`GET /api/admin/credits/provider-prices?scope=llm` 命中 `deepseek-v4.1-flash-1017 → deepseek-v4.1-flash`（输入 ¥2 / 缓存 ¥0.04 / 输出 ¥8，来源 builtin，2026-09-10 核验），`GET /api/pricing` 已下发新字段。
 - 回滚方式：还原 `backend/app/{main.py,models.py}`、删除 `backend/app/llm_price_catalog.py`、`backend/tests/test_credit.py` 新增用例、`frontend/src/admin/{CreditPricingSettings.tsx,provider-price.ts,provider-price.test.ts}`、`frontend/src/pricing/{PricingPage.tsx,pricing-model.ts}` 的新增段落即可。已通过 `apply` 写入的价格属数据库配置，需在管理端改回或还原价格表行；历史流水不回溯。
+
+## 2026-11-23 云端视频供应商 Key 支持一键复制
+
+- 变更原因：2026-11-05 的「管理设置 Key 一键复制」只接入 `llm/vlm/tts/grs/qiniu` 五个服务；「AI 供应商 → 云端视频」六家厂商（可灵 Kling / 即梦 Seedance / 海螺 Hailuo / 超算互联网 / GRS 视频 / MiniMax 官方）的 API Key 与可灵的 SecretKey 仍只能重新粘贴，换机器或迁移密钥时取不回明文。
+- 当前基线：`POST /api/admin/providers/secret` 的 `provider` 增加 `cloud_video`、`field` 增加 `api_secret`，请求体新增可选 `provider_key`（云端视频是多厂商单表，必须指明厂商）。`provider_secret.SECRET_FIELDS["cloud_video"] = ("api_key", "api_secret")`；该分支不走 `{provider}_provider`，而是调用 `CloudVideoService.instance().reveal_secret(provider_key, field)`（新增方法，按 `api_key_encrypted` / `api_secret_encrypted` 解密）。缺 `provider_key`、未知厂商、单密钥厂商请求 `api_secret` 均返回 422；审计 `target_id` 在带 `provider_key` 时记为 `cloud_video.<provider_key>.<field>`，`detail` 仍只有 `revealed` / `empty`；响应仍为 `{provider, field, value}` 且带 `Cache-Control: no-store`。
+- 前端：`FieldCopy.tsx` 新增可选 `providerKey`，仅传入时才随请求发送 `provider_key`；`CloudVideoProviderSettings` 的 API Key / SecretKey 输入框挂上 `suffix` 复制按钮（`provider="cloud_video"`）。行为与 LLM/TTS/GRS 一致：输入框有内容复制当前输入，留空时取回已保存明文。
+- 受影响文件：`backend/app/{provider_secret.py,cloud_video_service.py,models.py,main.py,api_documentation.py}`、`backend/tests/test_provider_secret_reveal.py`、`frontend/src/admin/{FieldCopy.tsx,CloudVideoProviderSettings.tsx}`。
+- 兼容性：不带 `provider_key` 的旧请求与 `llm/vlm/tts/grs/qiniu` 行为完全不变；配置接口仍只回显掩码，密钥继续只存 `*_encrypted`；不新增表、不改列。
+- 验证命令：`python -m unittest backend.tests.test_provider_secret_reveal`（10 项通过，覆盖 MiniMax 单密钥、可灵 AK/SK、缺/错 `provider_key` 与审计 target）；`pnpm --dir frontend exec tsc -b --force`；`pnpm --dir frontend build` 通过；5173 桌面端「管理设置 → AI 供应商 → 云端视频」自查：Key 输入框右端出现复制图标并与显示/隐藏小眼睛并排，点击后提示「复制已保存的…」，超算互联网卡实测写入剪贴板 126 位 `sk-` 开头明文，MiniMax 官方卡同样渲染「复制API Key」并走同一接口（单测覆盖该厂商）。未做移动端检查。
+- 回滚方式：还原上述 8 个文件即恢复只有五个 provider 的旧基线；已保存密钥与审计行不受影响。

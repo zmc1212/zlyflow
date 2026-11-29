@@ -3,16 +3,19 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from contextlib import asynccontextmanager
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
 
 from .comfy_service import ComfyCancelled, ComfyQueuePrompt, ComfyService, ComfyUnavailable
 from .cloud_video.base import (
     CloudVideoConnectionError,
     CloudVideoError,
+    CloudVideoRemoteTimeout,
     CloudVideoTemporaryError,
     CloudVideoUncertainSubmitError,
+    CloudTaskSnapshot,
     with_cloud_video_billing_caution,
 )
 from .cloud_video_service import CloudVideoService
@@ -32,9 +35,12 @@ from .grs_composite import (
 from .grs_provider import GrsProviderService
 from .models import JobMode, JobStatus
 from .resource_storage import ResourceStorage, resource_object_url
-from .storage import JobStore
+from .storage import CLOUD_VIDEO_RECOVERY_STAGE, JobStore
+from .provider_limits import ProviderLimitBusy
+from .provider_video_reconcile import watch_unobserved_video_tasks
 from .workflow_registry import (
     cloud_model_for,
+    dashscope_profile_for_workflow,
     grs_request_size,
     is_cloud_video_workflow,
     is_h3_workflow,
@@ -54,8 +60,9 @@ COMFY_FREE_EVERY_N_JOBS = 3
 
 # 云端视频任务的进度映射时间轴（厂商多数不回传进度，用已等待时长估算 12-90% 区间）
 CLOUD_VIDEO_PROGRESS_HORIZON_SECONDS = 300.0
-# 云端视频任务轮询上限：厂商异步任务一般 1-10 分钟内完成，超时后需人工核对远端状态
+# 云端视频任务前台轮询上限。超时后由后台继续查询同一个远端任务。
 CLOUD_VIDEO_TIMEOUT_SECONDS = 45 * 60.0
+CLOUD_VIDEO_RECOVERY_WINDOW = timedelta(hours=24)
 
 
 def cloud_video_progress(elapsed_seconds: float) -> int:
@@ -102,10 +109,19 @@ class JobWorker:
         self.image_tasks: set[asyncio.Task] = set()
         self.cloud_video_tasks: set[asyncio.Task] = set()
         self.queued_cloud_video_ids: set[str] = set()
+        self._retry_cloud_video_ids: set[str] = set()
+        self._recovering_cloud_video_ids: set[str] = set()
         self.background_tasks: set[asyncio.Task] = set()
         self.image_semaphore = asyncio.Semaphore(max(1, min(4, settings.grs_max_concurrency)))
         # 云端视频不占本地显卡，与 ComfyUI 串行队列并行，独立信号量限流
         self.cloud_video_semaphore = asyncio.Semaphore(max(1, settings.cloud_video_max_concurrency))
+        # 远端槽位由 provider_limits 管理后，下载/归档仍需独立保护本地内存与带宽。
+        self.cloud_video_archive_semaphore = asyncio.Semaphore(
+            max(1, settings.cloud_video_max_concurrency),
+        )
+        self.cloud_video_recovery_semaphore = asyncio.Semaphore(
+            max(1, settings.cloud_video_max_concurrency),
+        )
 
     async def start(self) -> None:
         recovered = await asyncio.to_thread(self.recover)
@@ -130,16 +146,64 @@ class JobWorker:
         # 云端视频任务恢复：已拿到远端任务 ID 的继续轮询，未提交的重新排队提交。
         cloud_items = await asyncio.to_thread(self.store.recoverable_generation_items, "cloud_video")
         for item in cloud_items:
+            remote_task_id = str(item.get("remote_task_id") or "").strip()
+            context: dict | None = None
+            if remote_task_id:
+                try:
+                    context = await asyncio.to_thread(self.store.generation_context, item["id"])
+                    mode = context["mode"]
+                    definition = workflow_for(mode)
+                    provider_key = definition.cloud_provider or ""
+                    model = cloud_model_for(mode, context.get("options") or {}) or definition.cloud_model or ""
+                    CloudVideoService.instance().restore_video_task(
+                        provider_key, model, remote_task_id, client_ref=item["id"],
+                    )
+                except Exception:
+                    logger.warning("恢复云端视频容量跟踪失败 %s", item.get("id"), exc_info=True)
             if item["status"] == JobStatus.RUNNING.value and not item.get("remote_task_id"):
-                await asyncio.to_thread(
-                    self.store.update_generation,
-                    item["id"],
-                    status=JobStatus.INTERRUPTED,
-                    stage="提交后中断，需显式重试",
-                    error="未持久化云端视频远端任务 ID；为避免重复扣费不会自动重提。",
-                )
-                continue
+                try:
+                    context = context or await asyncio.to_thread(self.store.generation_context, item["id"])
+                    mode = context["mode"]
+                    definition = workflow_for(mode)
+                    provider_key = definition.cloud_provider or ""
+                    model = cloud_model_for(mode, context.get("options") or {}) or definition.cloud_model or ""
+                    recovered_remote = CloudVideoService.instance().recover_video_submission(
+                        provider_key, model, client_ref=item["id"],
+                    )
+                except Exception:
+                    recovered_remote = None
+                if recovered_remote:
+                    await asyncio.to_thread(
+                        self.store.update_generation,
+                        item["id"],
+                        status=JobStatus.RUNNING,
+                        stage="已恢复已提交的云端视频任务",
+                        progress=12,
+                        remote_task_id=recovered_remote,
+                        remote_status="submitted",
+                    )
+                    remote_task_id = recovered_remote
+                else:
+                    await asyncio.to_thread(
+                        self.store.update_generation,
+                        item["id"],
+                        status=JobStatus.INTERRUPTED,
+                        stage="提交后中断，需显式重试",
+                        error="未持久化云端视频远端任务 ID；为避免重复扣费不会自动重提。",
+                    )
+                    continue
             self.enqueue_cloud_video_generation(item["id"])
+        try:
+            cloud_video = CloudVideoService.instance()
+        except CloudVideoError:
+            return
+        self._spawn_background_task(
+            watch_unobserved_video_tasks(
+                cloud_video, self.queued_cloud_video_ids,
+                lambda item_id: self.enqueue_cloud_video_generation(item_id, recover=True),
+            ),
+            name="provider-video-reconcile",
+        )
 
     async def stop(self) -> None:
         tasks = [task for task in (self.watch_task, self.task) if task]
@@ -152,16 +216,16 @@ class JobWorker:
             task.cancel()
         if image_tasks:
             await asyncio.wait(image_tasks, timeout=self.STOP_TIMEOUT_SECONDS)
-        cloud_tasks = list(self.cloud_video_tasks)
-        for task in cloud_tasks:
-            task.cancel()
-        if cloud_tasks:
-            await asyncio.wait(cloud_tasks, timeout=self.STOP_TIMEOUT_SECONDS)
         background_tasks = list(self.background_tasks)
         for task in background_tasks:
             task.cancel()
         if background_tasks:
             await asyncio.wait(background_tasks, timeout=self.STOP_TIMEOUT_SECONDS)
+        cloud_tasks = list(self.cloud_video_tasks)
+        for task in cloud_tasks:
+            task.cancel()
+        if cloud_tasks:
+            await asyncio.wait(cloud_tasks, timeout=self.STOP_TIMEOUT_SECONDS)
 
     async def enqueue(self, job_id: str) -> None:
         job = await asyncio.to_thread(self.store.get, job_id)
@@ -852,18 +916,28 @@ class JobWorker:
     # 不占 ComfyUI 串行队列与显卡，与本地视频任务并行，独立信号量限流。
     # ------------------------------------------------------------------
 
-    def enqueue_cloud_video_generation(self, generation_item_id: str) -> None:
+    def enqueue_cloud_video_generation(self, generation_item_id: str, *, recover: bool = False) -> None:
         if generation_item_id in self.queued_cloud_video_ids:
+            if not recover and generation_item_id in self._recovering_cloud_video_ids:
+                self._retry_cloud_video_ids.add(generation_item_id)
             return
         self.queued_cloud_video_ids.add(generation_item_id)
+        if recover:
+            self._recovering_cloud_video_ids.add(generation_item_id)
         task = asyncio.create_task(
-            self.execute_cloud_video(generation_item_id), name=f"cloud-video-{generation_item_id}",
+            self._recover_cloud_video_once(generation_item_id) if recover else self.execute_cloud_video(generation_item_id),
+            name=f"cloud-video-{generation_item_id}",
         )
         self.cloud_video_tasks.add(task)
 
         def _release(done: asyncio.Task) -> None:
             self.cloud_video_tasks.discard(done)
             self.queued_cloud_video_ids.discard(generation_item_id)
+            self._recovering_cloud_video_ids.discard(generation_item_id)
+            if generation_item_id in self._retry_cloud_video_ids:
+                self._retry_cloud_video_ids.remove(generation_item_id)
+                if not done.cancelled():
+                    self.enqueue_cloud_video_generation(generation_item_id)
 
         task.add_done_callback(_release)
 
@@ -887,6 +961,94 @@ class JobWorker:
             return None, None, resolved
         return None, None, []
 
+    @asynccontextmanager
+    async def _cloud_video_guard(self, service: CloudVideoService, provider_key: str, model: str):
+        """Use the historical process cap unless shared policy owns inflight."""
+        legacy_cap_needed = getattr(service, "video_legacy_cap_needed", None)
+        if not callable(legacy_cap_needed) or legacy_cap_needed(provider_key, model):
+            async with self.cloud_video_semaphore:
+                yield
+            return
+        yield
+
+    async def _defer_cloud_video_capacity(
+        self, generation_item_id: str, busy: ProviderLimitBusy, *, requeue: bool = False,
+        service: CloudVideoService | None = None, provider_key: str = "", model: str = "",
+    ) -> None:
+        delay = max(0.25, float(busy.retry_after or 1.0))
+        seconds = max(1, int(delay + 0.999))
+        manager = None
+        waiting_key = f"video:{generation_item_id}"
+        wait_started: float | None = None
+        if service is not None and provider_key:
+            capacity = getattr(service, "video_capacity", None)
+            manager = getattr(capacity, "limits", None)
+            if manager is not None:
+                try:
+                    manager.set_waiting(provider_key, "video", model, waiting_key, True)
+                    wait_started = time.monotonic()
+                except Exception:  # noqa: BLE001 — metrics must not block retry
+                    manager = None
+        try:
+            stage = f"等待供应商额度，{seconds} 秒后重试"
+            if requeue:
+                accepted = await asyncio.to_thread(
+                    self.store.requeue_cloud_video_after_rejection,
+                    generation_item_id, stage=stage, error=str(busy),
+                )
+                if not accepted:
+                    return
+            else:
+                await asyncio.to_thread(
+                    self.store.update_generation,
+                    generation_item_id,
+                    stage=stage,
+                    progress=0,
+                    error=str(busy),
+                )
+            await asyncio.sleep(delay)
+        finally:
+            if manager is not None and wait_started is not None:
+                try:
+                    manager.set_waiting(provider_key, "video", model, waiting_key, False)
+                    manager.note_queue_wait(
+                        provider_key, "video", model, max(0.0, time.monotonic() - wait_started),
+                    )
+                except Exception:  # noqa: BLE001 — metrics must not block retry
+                    pass
+        if not self._generation_cancelled(generation_item_id):
+            self._retry_cloud_video_ids.add(generation_item_id)
+
+    def _resolve_cloud_video_byok_key(self, generation_item_id: str, context: dict) -> str | None:
+        """BYOK 任务的企业 Key 解析：按提交时快照的 billing_enterprise_id 取配置。
+
+        快照为 byok 但 Key 已失效/被清空 → 任务直接失败并写明原因，
+        不静默回退平台 Key（避免企业任务烧平台额度）。快照非 byok 返回 None
+        表示走平台 Key 正常执行。
+        """
+        if str(context.get("billing_channel") or "") != "byok":
+            return None
+        from .enterprise_byok import default_service
+
+        service = default_service()
+        if service is None:
+            self.store.update_generation(
+                generation_item_id, status=JobStatus.FAILED, stage="云端视频执行器不可用",
+                error="企业自有 Key 服务未初始化，无法执行该任务。",
+            )
+            return None
+        try:
+            config = service.require_active_for_enterprise(
+                context.get("billing_enterprise_id"), "video",
+            )
+        except ValueError as error:
+            self.store.update_generation(
+                generation_item_id, status=JobStatus.FAILED, stage="企业自有 Key 不可用",
+                error=str(error),
+            )
+            return None
+        return str(config.get("api_key") or "")
+
     async def execute_cloud_video(self, generation_item_id: str) -> None:
         if self._generation_cancelled(generation_item_id):
             return
@@ -903,21 +1065,28 @@ class JobWorker:
                 error="服务器未初始化资源存储。",
             )
             return
-        async with self.cloud_video_semaphore:
+        context = self.store.generation_context(generation_item_id)
+        mode = context["mode"]
+        definition = workflow_for(mode)
+        provider_key = definition.cloud_provider or ""
+        model = cloud_model_for(mode, context.get("options") or {}) or definition.cloud_model or ""
+        byok_api_key = self._resolve_cloud_video_byok_key(generation_item_id, context)
+        if byok_api_key is None and str(context.get("billing_channel") or "") == "byok":
+            return
+        async with self._cloud_video_guard(service, provider_key, model):
             if self._generation_cancelled(generation_item_id):
                 return
-            context = self.store.generation_context(generation_item_id)
-            mode = context["mode"]
-            definition = workflow_for(mode)
-            provider_key = definition.cloud_provider or ""
-            available, reason = service.availability(provider_key)
+            remote_task_id = context.get("remote_task_id")
+            if dashscope_profile_for_workflow(mode) and not remote_task_id:
+                available, reason = service.workflow_availability(provider_key, mode, api_key=byok_api_key)
+            else:
+                available, reason = service.availability(provider_key, api_key=byok_api_key)
             if not available:
                 self.store.update_generation(
                     generation_item_id, status=JobStatus.FAILED, stage="云端视频服务不可用",
                     error=reason or "云端视频服务不可用",
                 )
                 return
-            remote_task_id = context.get("remote_task_id")
             try:
                 if not remote_task_id:
                     unclaimable = self._unclaimable_reference_error(context)
@@ -932,21 +1101,46 @@ class JobWorker:
                     if not self._generation_references_available_locally(context):
                         # 共享数据库部署：参考文件在创建任务的主机上，留给那台主机认领提交。
                         return
+                    options = dict(context.get("options") or {})
+                    first_frame, last_frame, reference_media = self._cloud_video_reference_media(definition, context)
+                    submit_lease = None
+                    acquire_submit = getattr(service, "acquire_video_submit", None)
+                    if callable(acquire_submit):
+                        try:
+                            submit_lease = await asyncio.to_thread(
+                                acquire_submit,
+                                provider_key,
+                                model,
+                                client_ref=generation_item_id,
+                            )
+                        except ProviderLimitBusy as busy:
+                            await self._defer_cloud_video_capacity(
+                                generation_item_id, busy, service=service,
+                                provider_key=provider_key, model=model,
+                            )
+                            return
                     if not await asyncio.to_thread(
                         self.store.claim_generation, generation_item_id,
                         stage="正在提交云端视频任务", progress=5,
                     ):
+                        abort_submit = getattr(service, "abort_video_submit", None)
+                        if submit_lease is not None and callable(abort_submit):
+                            await asyncio.to_thread(
+                                abort_submit,
+                                submit_lease,
+                                error="任务已被其他工作进程认领",
+                            )
                         return
-                    options = dict(context.get("options") or {})
-                    first_frame, last_frame, reference_media = self._cloud_video_reference_media(definition, context)
                     remote_task_id = await asyncio.to_thread(
                         service.submit_generation, provider_key,
-                        model=cloud_model_for(mode, options) or definition.cloud_model or "",
+                        model=model,
                         prompt=context["prompt"],
                         negative_prompt=str(context.get("negative_prompt") or "").strip() or None,
                         first_frame=first_frame, last_frame=last_frame,
                         references=reference_media,
                         options=options, client_ref=generation_item_id,
+                        submit_lease=submit_lease,
+                        api_key=byok_api_key,
                     )
                     if self._generation_cancelled(generation_item_id):
                         return
@@ -955,7 +1149,25 @@ class JobWorker:
                         status=JobStatus.RUNNING, stage="云端已接单，等待生成", progress=12,
                         remote_task_id=remote_task_id, remote_status="submitted",
                     )
-                await self._poll_cloud_video(service, provider_key, generation_item_id, remote_task_id)
+                await self._poll_cloud_video(
+                    service, provider_key, model, generation_item_id, remote_task_id,
+                    api_key=byok_api_key,
+                )
+            except ProviderLimitBusy as busy:
+                await self._defer_cloud_video_capacity(
+                    generation_item_id, busy, service=service,
+                    provider_key=provider_key, model=model, requeue=True,
+                )
+                return
+            except CloudVideoRemoteTimeout as error:
+                if self._generation_cancelled(generation_item_id):
+                    return
+                self.store.update_generation(
+                    generation_item_id,
+                    status=JobStatus.INTERRUPTED,
+                    stage=CLOUD_VIDEO_RECOVERY_STAGE,
+                    error=with_cloud_video_billing_caution(str(error)),
+                )
             except CloudVideoUncertainSubmitError as error:
                 if self._generation_cancelled(generation_item_id):
                     return
@@ -963,12 +1175,28 @@ class JobWorker:
                     generation_item_id, status=JobStatus.INTERRUPTED,
                     stage="云端提交结果不确定", error=with_cloud_video_billing_caution(str(error)),
                 )
-            except CloudVideoConnectionError as error:
+            except CloudVideoTemporaryError as error:
+                if isinstance(error, CloudVideoConnectionError):
+                    if self._generation_cancelled(generation_item_id):
+                        return
+                    self.store.update_generation(
+                        generation_item_id, status=JobStatus.FAILED,
+                        stage="无法连接云端视频服务", error=str(error),
+                    )
+                    return
+                if error.status_code == 429 and not remote_task_id:
+                    await self._defer_cloud_video_capacity(
+                        generation_item_id,
+                        ProviderLimitBusy(error.retry_after or 5.0, "供应商返回 HTTP 429"),
+                        requeue=True, service=service,
+                        provider_key=provider_key, model=model,
+                    )
+                    return
                 if self._generation_cancelled(generation_item_id):
                     return
                 self.store.update_generation(
-                    generation_item_id, status=JobStatus.FAILED,
-                    stage="无法连接云端视频服务", error=str(error),
+                    generation_item_id, status=JobStatus.INTERRUPTED,
+                    stage="云端提交结果不确定", error=with_cloud_video_billing_caution(str(error)),
                 )
             except CloudVideoError as error:
                 if self._generation_cancelled(generation_item_id) or self._generation_has_output(generation_item_id):
@@ -986,58 +1214,150 @@ class JobWorker:
                     stage="云端视频执行异常", error=str(error)[:500],
                 )
 
+    async def _recover_cloud_video_once(self, generation_item_id: str) -> None:
+        # Allow fresh submissions to proceed while detached tasks are queried.
+        async with self.cloud_video_recovery_semaphore:
+            try:
+                context = await asyncio.to_thread(self.store.generation_context, generation_item_id)
+                remote_task_id = context.get("remote_task_id")
+                if not remote_task_id or context["stage"] != CLOUD_VIDEO_RECOVERY_STAGE:
+                    return
+                recovery_guard = {"recovering_remote_task_id": remote_task_id}
+                finished_at = datetime.fromisoformat(context["finished_at"] or context["updated_at"])
+                if finished_at.tzinfo is None:
+                    finished_at = finished_at.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) - finished_at >= CLOUD_VIDEO_RECOVERY_WINDOW:
+                    await asyncio.to_thread(
+                        self.store.update_generation, generation_item_id,
+                        stage="超过自动查询期限，待人工核对", **recovery_guard,
+                    )
+                    return
+                if not await asyncio.to_thread(self.store.update_generation, generation_item_id, **recovery_guard):
+                    return
+                service = CloudVideoService.instance()
+                mode = context["mode"]
+                definition = workflow_for(mode)
+                provider_key = definition.cloud_provider or ""
+                model = cloud_model_for(mode, context.get("options") or {}) or definition.cloud_model or ""
+                byok_api_key = self._resolve_cloud_video_byok_key(generation_item_id, context)
+                if byok_api_key is None and str(context.get("billing_channel") or "") == "byok":
+                    return
+                snapshot = await asyncio.to_thread(
+                    service.resume_snapshot, provider_key, remote_task_id, model=model,
+                    client_ref=generation_item_id, api_key=byok_api_key,
+                )
+                if snapshot.status == "completed" and snapshot.video_urls:
+                    await self._archive_cloud_video(
+                        service, provider_key, generation_item_id, remote_task_id, snapshot, recovering=True,
+                    )
+                elif snapshot.status == "failed":
+                    await asyncio.to_thread(
+                        self.store.update_generation, generation_item_id, status=JobStatus.FAILED,
+                        stage="云端视频生成失败", error=self._cloud_video_failure(snapshot),
+                        remote_status=snapshot.remote_status or "failed", **recovery_guard,
+                    )
+            except (KeyError, ProviderLimitBusy):
+                return
+            except CloudVideoError as error:
+                logger.info("后台暂未确认云端视频任务 %s: %s", generation_item_id, type(error).__name__)
+            except Exception:
+                logger.exception("后台恢复云端视频任务失败 %s", generation_item_id)
+
+    @staticmethod
+    def _cloud_video_failure(snapshot: CloudTaskSnapshot) -> str:
+        return f"云端视频生成失败：{snapshot.message or snapshot.remote_status or '未知原因'}"
+
+    async def _archive_cloud_video(
+        self, service: CloudVideoService, provider_key: str, generation_item_id: str,
+        remote_task_id: str, snapshot: CloudTaskSnapshot, *, recovering: bool = False,
+    ) -> None:
+        recovery_guard = {"recovering_remote_task_id": remote_task_id} if recovering else {}
+        remote_status = snapshot.remote_status or "completed"
+        if self._generation_cancelled(generation_item_id):
+            return
+        if not recovering:
+            await asyncio.to_thread(
+                self.store.update_generation, generation_item_id,
+                stage="正在下载成片并上传云存储", progress=92, remote_status=remote_status,
+            )
+        filename = f"{provider_key}_{remote_task_id.replace(':', '-')}.mp4"
+        async with self.cloud_video_archive_semaphore:
+            output = await asyncio.to_thread(
+                service.download_and_store, snapshot.video_urls,
+                prefix=f"cloud_video/{provider_key}", filename=filename,
+            )
+        updated = await asyncio.to_thread(
+            self.store.update_generation, generation_item_id,
+            status=JobStatus.SUCCEEDED, stage="生成完成", progress=100,
+            outputs=[output], error="", remote_status=remote_status, **recovery_guard,
+        )
+        if recovering and not updated and service.resource_storage is not None:
+            try:
+                await asyncio.to_thread(service.resource_storage.delete, output["path"])
+            except Exception:
+                logger.warning("已取消或重试的云端视频暂存清理失败 %s", generation_item_id, exc_info=True)
+
     async def _poll_cloud_video(
-        self, service: CloudVideoService, provider_key: str, generation_item_id: str, remote_task_id: str,
+        self, service: CloudVideoService, provider_key: str, model: str,
+        generation_item_id: str, remote_task_id: str, *, api_key: str | None = None,
     ) -> None:
         started = time.monotonic()
-        delay = 6.0
+        deadline = started + CLOUD_VIDEO_TIMEOUT_SECONDS
+        interval_for = getattr(service, "video_poll_interval", None)
+        delay = interval_for(provider_key, model) if interval_for else 6.0
         while True:
             if self._generation_cancelled(generation_item_id):
                 return
+            if time.monotonic() >= deadline:
+                defer_task = getattr(service, "defer_video_task", None)
+                if callable(defer_task):
+                    await asyncio.to_thread(
+                        defer_task, provider_key, model, remote_task_id, error="云端视频任务轮询超时",
+                    )
+                raise CloudVideoRemoteTimeout(
+                    f"云端视频生成超过 {CLOUD_VIDEO_TIMEOUT_SECONDS // 60} 分钟，远端任务 ID {remote_task_id}",
+                    remote_task_id=remote_task_id,
+                )
             try:
-                snapshot = await asyncio.to_thread(service.resume_snapshot, provider_key, remote_task_id)
-                delay = 6.0
+                snapshot = await asyncio.to_thread(
+                    service.resume_snapshot,
+                    provider_key,
+                    remote_task_id,
+                    model=model,
+                    client_ref=generation_item_id,
+                    api_key=api_key,
+                )
+                delay = interval_for(provider_key, model) if interval_for else 6.0
+            except ProviderLimitBusy as busy:
+                delay = max(0.25, float(busy.retry_after or 1.0))
+                self.store.update_generation(
+                    generation_item_id,
+                    stage=f"等待供应商轮询额度，{int(delay + 0.999)} 秒后重试",
+                    remote_status="capacity_wait",
+                )
+                await asyncio.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+                continue
             except CloudVideoTemporaryError as error:
-                delay = min(30.0, max(6.0, delay * 2))
+                delay = max(min(30.0, max(6.0, delay * 2)), error.retry_after or 0.0)
                 self.store.update_generation(
                     generation_item_id, stage=f"云端视频服务暂时不可用，{int(delay)} 秒后重试",
                     remote_status="temporary_error", error=str(error),
                 )
-                await asyncio.sleep(delay)
+                await asyncio.sleep(min(delay, max(0.0, deadline - time.monotonic())))
                 continue
             elapsed = time.monotonic() - started
             if snapshot.status == "completed" and snapshot.video_urls:
-                if self._generation_cancelled(generation_item_id):
-                    return
-                await asyncio.to_thread(
-                    self.store.update_generation, generation_item_id,
-                    stage="正在下载成片并上传云存储", progress=92,
-                    remote_status=snapshot.remote_status or "completed",
-                )
-                filename = f"{provider_key}_{remote_task_id.replace(':', '-')}.mp4"
-                output = await asyncio.to_thread(
-                    service.download_and_store, snapshot.video_urls,
-                    prefix=f"cloud_video/{provider_key}", filename=filename,
-                )
-                await asyncio.to_thread(
-                    self.store.update_generation, generation_item_id,
-                    status=JobStatus.SUCCEEDED, stage="生成完成", progress=100,
-                    outputs=[output], error="", remote_status=snapshot.remote_status or "completed",
+                await self._archive_cloud_video(
+                    service, provider_key, generation_item_id, remote_task_id, snapshot,
                 )
                 return
             if snapshot.status == "failed":
-                raise CloudVideoError(
-                    f"云端视频生成失败：{snapshot.message or snapshot.remote_status or '未知原因'}",
-                )
+                raise CloudVideoError(self._cloud_video_failure(snapshot))
             self.store.update_generation(
                 generation_item_id, stage="云端正在生成视频", progress=cloud_video_progress(elapsed),
                 remote_status=snapshot.remote_status or "processing",
             )
-            if elapsed > CLOUD_VIDEO_TIMEOUT_SECONDS:
-                raise CloudVideoError(
-                    f"云端视频生成超过 {CLOUD_VIDEO_TIMEOUT_SECONDS // 60} 分钟，已停止轮询。远端任务 ID {remote_task_id}",
-                )
-            await asyncio.sleep(delay)
+            await asyncio.sleep(min(delay, max(0.0, deadline - time.monotonic())))
 
     async def _refresh_grs_balance(self) -> None:
         if self.grs_provider is None:

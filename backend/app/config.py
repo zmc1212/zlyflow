@@ -29,6 +29,7 @@ class Settings:
     data_dir_override: str | None = os.getenv("ZLY_AI_VIDEO_STUDIO_DATA_DIR")
     comfy_root_override: str | None = os.getenv("ZLY_AI_VIDEO_STUDIO_COMFY_ROOT")
     credential_key_override: str | None = os.getenv("ZLY_AI_VIDEO_STUDIO_CREDENTIAL_KEY")
+    styling_assets_dir_override: str | None = os.getenv("ZLY_AI_VIDEO_STUDIO_STYLING_ASSETS_DIR")
     local_media_roots: tuple[str, ...] = tuple(
         part.strip() for part in os.getenv("ZLY_AI_VIDEO_STUDIO_LOCAL_MEDIA_ROOTS", "").split(os.pathsep) if part.strip()
     )
@@ -114,6 +115,14 @@ class Settings:
     @property
     def frontend_dist_dir(self) -> Path:
         return self.workspace_dir / "frontend" / "dist"
+
+    @property
+    def styling_assets_dir(self) -> Path:
+        return (
+            Path(self.styling_assets_dir_override).resolve()
+            if self.styling_assets_dir_override
+            else self.workspace_dir / "downloads"
+        )
 
 
 settings = Settings()

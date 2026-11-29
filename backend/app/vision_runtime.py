@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from .llm_client import LlmError, OpenAICompatibleClient, is_openai_reasoning_chat_model
+from .llm_client import LlmError, LlmRateLimitError, OpenAICompatibleClient, is_openai_reasoning_chat_model
 from .llm_provider import is_local_base_url, model_supports_vision
 
 VISION_STATUS_USED = "used"
@@ -368,6 +368,8 @@ def complete_authoring(
                 image_count=len(urls),
                 source=endpoint.source,
             )
+        except LlmRateLimitError:
+            raise
         except Exception:
             fallback = text_endpoint or VisionEndpoint(
                 source=endpoint.source,

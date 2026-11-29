@@ -16,6 +16,8 @@ import {
 import type { CanvasNode } from "./canvas-model"
 import { useCanvasTextDraft } from "./useCanvasTextDraft"
 
+import type { CanvasReferenceSource } from "./node-primitives"
+
 export function CanvasGeneratorComposer({ id, data, generator, actions, authenticated = true }: {
   id: string
   data: CanvasNode["data"]
@@ -49,7 +51,7 @@ export function CanvasGeneratorComposer({ id, data, generator, actions, authenti
   const referenceUpgradeMode = isImage && mode && (mode.max_references ?? 0) === 0
     ? pickCanvasReferenceUpgradeMode(generator.modes, mode, "image")
     : null
-  const upgradeWorkflowForReference = (method: "upload" | "library" | "canvas") => {
+  const upgradeWorkflowForReference = (method: CanvasReferenceSource) => {
     setReferenceMenuId(null)
     setReferencePreviewId(null)
     if (!mode || (mode.max_references ?? 0) > 0) {
@@ -91,9 +93,10 @@ export function CanvasGeneratorComposer({ id, data, generator, actions, authenti
     { key: "upload", icon: <Upload size={15} />, label: kind === "image" ? "上传图片" : kind === "video" ? "上传视频" : "上传音频", disabled: kind === "audio" },
     { key: "library", icon: <FolderOpen size={15} />, label: "从资产库添加" },
     { key: "canvas", icon: <MousePointer2 size={15} />, label: "从画布选择" },
+    ...(kind === "image" ? [{ key: "gallery", icon: <FolderOpen size={15} />, label: "从参考图库选择" }] : []),
   ]
 
-  const chooseReferenceSource = (kind: CanvasReferenceKind, sourceId: string | null, method: "upload" | "library" | "canvas") => {
+  const chooseReferenceSource = (kind: CanvasReferenceKind, sourceId: string | null, method: CanvasReferenceSource) => {
     setReferenceMenuId(null)
     setReferencePreviewId(null)
     setInlinePreviewId(null)
@@ -102,7 +105,7 @@ export function CanvasGeneratorComposer({ id, data, generator, actions, authenti
 
   const referenceMenu = (kind: CanvasReferenceKind, sourceId: string | null) => ({
     items: referenceSourceItems(kind),
-    onClick: ({ key }: { key: string }) => chooseReferenceSource(kind, sourceId, key as "upload" | "library" | "canvas"),
+    onClick: ({ key }: { key: string }) => chooseReferenceSource(kind, sourceId, key as CanvasReferenceSource),
   })
 
   const containKeys = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -297,7 +300,7 @@ export function CanvasGeneratorComposer({ id, data, generator, actions, authenti
                 classNames={{ root: "canvas-popup canvas-reference-replace-menu" }}
                 menu={{
                   items: referenceSourceItems("image"),
-                  onClick: ({ key }) => upgradeWorkflowForReference(key as "upload" | "library" | "canvas"),
+                  onClick: ({ key }) => upgradeWorkflowForReference(key as CanvasReferenceSource),
                 }}>
                 <Button type="text" className="canvas-composer-reference-preview" disabled={locked}
                   title={`当前工作流不使用参考图，添加后将切换到「${referenceUpgradeMode.name}」`}

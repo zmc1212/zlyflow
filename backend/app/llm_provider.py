@@ -7,6 +7,7 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 from .grs_provider import CredentialManager
+from . import caller_context
 from .llm_capabilities import STRUCTURED_OBJECT, STRUCTURED_SCHEMA, detect_capabilities
 from .llm_client import (
     LLM_DIRECTOR_CHAT_TIMEOUT_SECONDS,
@@ -83,6 +84,31 @@ class LlmProviderService:
         self.store = store
         self.credentials = CredentialManager(credential_key)
 
+    def _byok_llm_config(self) -> dict[str, Any] | None:
+        """当前调用方的企业 LLM BYOK 配置；无调用方身份或 BYOK 未装配返回 None。"""
+        caller = caller_context.current_caller()
+        if not caller:
+            return None
+        from .enterprise_byok import default_service
+
+        service = default_service()
+        if service is None:
+            return None
+        return service.active_for_user(caller, "llm")
+
+    def _resolved_call_context(self) -> tuple[dict[str, Any], str]:
+        """(配置, API Key)：企业 BYOK 生效时端点/模型/Key 以企业配置覆盖平台值。"""
+        config = self.store.get_llm_settings()
+        byok = self._byok_llm_config()
+        if byok:
+            config = {
+                **config,
+                "base_url": byok.get("base_url") or config.get("base_url", ""),
+                "model": byok.get("model") or config.get("model", ""),
+            }
+            return config, str(byok.get("api_key") or "")
+        return config, str(self.api_key() or "")
+
     def api_key(self) -> str | None:
         decrypted = self.credentials.decrypt(self.store.get_llm_settings().get("api_key_encrypted"))
         if not decrypted:
@@ -98,6 +124,12 @@ class LlmProviderService:
         return self.credentials.decrypt(self.store.get_llm_settings().get("api_key_encrypted"))
 
     def availability(self) -> tuple[bool, str | None]:
+        byok = self._byok_llm_config()
+        if byok:
+            # 企业自有 Key 生效：凭据已在 active_for_user 校验，只需模型名可解析。
+            if not (byok.get("model") or self.store.get_llm_settings().get("model")):
+                return False, "企业自有大模型未配置模型名称 (Model Name)。"
+            return True, None
         config = self.store.get_llm_settings()
         if not config["enabled"]:
             return False, "大模型服务尚未启用，请联系超级管理员配置。"
@@ -157,9 +189,14 @@ class LlmProviderService:
         return summaries
 
     def public_config(self) -> dict[str, Any]:
-        config = self.store.get_llm_settings()
-        api_key = self.api_key()
-        available, reason = self.availability()
+        # 管理页永远展示平台口径：临时清空调用方身份，避免 BYOK 影响回显。
+        token = caller_context.set_caller(None)
+        try:
+            config = self.store.get_llm_settings()
+            api_key = self.api_key()
+            available, reason = self.availability()
+        finally:
+            caller_context.reset_caller(token)
         return {
             "enabled": config["enabled"],
             "base_url": config["base_url"],
@@ -601,8 +638,7 @@ class LlmProviderService:
         if not available:
             raise LlmError(reason or "大模型服务不可用")
 
-        config = self.store.get_llm_settings()
-        api_key = self.api_key()
+        config, api_key = self._resolved_call_context()
         if not api_key:
             raise LlmError("大模型凭据未配置")
 
@@ -721,8 +757,7 @@ class LlmProviderService:
         if not available:
             raise LlmError(reason or "大模型服务不可用")
 
-        config = self.store.get_llm_settings()
-        api_key = self.api_key()
+        config, api_key = self._resolved_call_context()
         if not api_key:
             raise LlmError("大模型凭据未配置")
 
@@ -800,8 +835,7 @@ class LlmProviderService:
         available, reason = self.availability()
         if not available:
             raise LlmError(reason or "大模型服务不可用")
-        config = self.store.get_llm_settings()
-        api_key = self.api_key()
+        config, api_key = self._resolved_call_context()
         if not api_key:
             raise LlmError("大模型凭据未配置")
         return OpenAICompatibleClient(base_url=config["base_url"], api_key=api_key), config["model"]

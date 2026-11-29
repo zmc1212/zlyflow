@@ -12,10 +12,19 @@ RUN corepack enable
 
 COPY pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY frontend/package.json frontend/package.json
-RUN pnpm install --frozen-lockfile --filter zly-ai-video-studio-webui...
+# --mount=type=cache:pnpm store / corepack 下载缓存常驻 BuildKit 状态(CI 侧为
+# docker-container builder 的持久卷),lockfile 变更导致本层重跑时只下载变更依赖,
+# 不再整树冷装(数百 MB 依赖完整冷装需数分钟)
+RUN --mount=type=cache,target=/root/.cache/node/corepack \
+    --mount=type=cache,target=/root/.local/share/pnpm/store \
+    pnpm install --frozen-lockfile --filter zly-ai-video-studio-webui...
 
 COPY frontend frontend
-RUN pnpm --filter zly-ai-video-studio-webui build
+# build:docker = tsc -b + clean-dist + vite build;vitest 全量测试(170+ 文件)不进
+# 镜像构建——本层在 COPY frontend 之后,任何前端改动都会重跑,把测试放这里等于
+# 每次发版都全量回归,是过去 30 分钟级构建的最大头;测试由 CI 独立 job
+# (deploy.yml 的 frontend-test)与镜像构建并行执行,失败则本次不部署
+RUN pnpm --filter zly-ai-video-studio-webui build:docker
 
 
 FROM python:3.11-slim-bookworm AS runtime
@@ -34,8 +43,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 COPY backend/requirements.txt /tmp/requirements.txt
-RUN python -m pip install --no-cache-dir --upgrade pip \
-    && python -m pip install --no-cache-dir --prefer-binary -r /tmp/requirements.txt \
+# --mount=type=cache:pip wheel 缓存常驻,requirements 变更时只下载新增包;
+# 因此 requirements 安装去掉 --no-cache-dir(它会禁用缓存目录,让挂载失效)
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -m pip install --no-cache-dir --upgrade pip \
+    && python -m pip install --prefer-binary -r /tmp/requirements.txt \
     && addgroup --system zlyai \
     && adduser --system --ingroup zlyai --home /app zlyai \
     && mkdir -p /var/lib/zly-ai-video-studio /app/results \

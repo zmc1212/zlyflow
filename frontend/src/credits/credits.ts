@@ -285,3 +285,46 @@ export const ENTERPRISE_POLICY_MODE_LABELS: Record<EnterprisePolicyItem["mode"],
   whitelist: "仅开放选中",
   none: "全部关闭",
 }
+
+// 企业 BYOK（自带 API Key）：按渠道配置企业自有凭据，生效时对应渠道不扣积分。
+export type EnterpriseByokChannel = "llm" | "video"
+
+export type EnterpriseByokChannelConfig = {
+  channel: EnterpriseByokChannel
+  enabled: boolean
+  base_url?: string | null
+  model?: string | null
+  has_api_key: boolean
+  api_key_masked?: string | null
+  credential_ready?: boolean
+  last_test_status?: "ok" | "failed" | null
+  last_test_message?: string | null
+  last_test_at?: string | null
+  updated_at?: string | null
+}
+
+export type EnterpriseByokSettings = {
+  channels: Partial<Record<EnterpriseByokChannel, EnterpriseByokChannelConfig | null>>
+  channel_labels: Record<EnterpriseByokChannel, string>
+}
+
+export type EnterpriseByokChannelUpdate = {
+  enabled: boolean
+  base_url?: string | null
+  model?: string | null
+  api_key?: string | null
+}
+
+export type EnterpriseByokUpdatePayload = {
+  channels: Partial<Record<EnterpriseByokChannel, EnterpriseByokChannelUpdate>>
+}
+
+export type EnterpriseByokTestResult = {
+  ok: boolean
+  message?: string | null
+}
+
+export const ENTERPRISE_BYOK_CHANNEL_LABELS: Record<EnterpriseByokChannel, string> = {
+  llm: "大模型（剧本 / 提示词 / 对话）",
+  video: "云端视频生成",
+}

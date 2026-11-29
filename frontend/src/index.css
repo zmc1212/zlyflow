@@ -5197,3 +5197,36 @@ button:not(:disabled),
   border-color: var(--pricing-accent, var(--studio-primary));
   box-shadow: inset 0 0 0 1px var(--pricing-accent, var(--studio-primary));
 }
+
+/* 价格页：云端视频供应商切换 chips——供应商会持续增加，flex-wrap 自动换行防挤压；选中态带供应商主题色（浅/暗主题共用语义变量）。 */
+.pricing-provider-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  height: 32px;
+  padding: 0 14px;
+  border: 1px solid var(--studio-border);
+  border-radius: 999px;
+  background: var(--studio-surface-raised);
+  color: var(--studio-text-secondary);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+.pricing-provider-chip:hover {
+  border-color: var(--pricing-accent, var(--studio-primary));
+  color: var(--pricing-accent, var(--studio-primary));
+}
+.pricing-provider-chip.is-active {
+  border-color: var(--pricing-accent, var(--studio-primary));
+  background: color-mix(in srgb, var(--pricing-accent, var(--studio-primary)) 12%, transparent);
+  color: var(--pricing-accent, var(--studio-primary));
+  font-weight: 500;
+  box-shadow: inset 0 0 0 1px var(--pricing-accent, var(--studio-primary));
+}
+.pricing-provider-chip:focus-visible {
+  outline: 2px solid var(--pricing-accent, var(--studio-primary));
+  outline-offset: 2px;
+}

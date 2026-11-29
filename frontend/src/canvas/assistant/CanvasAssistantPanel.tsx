@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from "react"
-import { Alert, Button, Collapse, Dropdown, Input, Popover, Select, Space, Spin, Tag, Tooltip } from "antd"
-import { ArrowUp, Check, ChevronDown, Globe, MousePointer2, Plus, Settings2, Sparkles, Square, X, Zap } from "lucide-react"
-import ReactMarkdown from "react-markdown"
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef, type ReactNode } from "react"
+import { Alert, Button, Collapse, Dropdown, Input, Modal, Popover, Select, Space, Spin, Tag, Tooltip } from "antd"
+import { ArrowUp, Check, ChevronDown, Copy, Download, Gauge, Globe, Maximize2, MousePointer2, Plus, Settings2, Sparkles, Square, X, Zap } from "lucide-react"
+import ReactMarkdown, { type Components } from "react-markdown"
 import remarkGfm from "remark-gfm"
 import QuestionCard from "../../director2/assistant/QuestionCard"
 import ResourcePicker from "../../director2/assistant/ResourcePicker"
@@ -20,6 +20,7 @@ import {
   type MessageContext,
 } from "./api"
 import { emptySelections, type CanvasWorkflowModeLite } from "./api"
+import { aggregateSessionUsage, copyPlainText, downloadTextFile, concatMessageMarkdown, formatMessageTime, markdownTableToCsv, type SessionUsageTotals } from "./message-actions"
 import type { CanvasAssistantBridge } from "./assistant-bridge"
 import CanvasProposalCard from "./proposal-card"
 
@@ -50,8 +51,106 @@ function formatCny(value: number, digits = 6): string {
   return `¥${value.toFixed(digits).replace(/0+$/, "").replace(/\.$/, "")}`
 }
 
+// 传送出 body 的弹层统一挂导演台 token 作用域类，暗色主题下与面板同源（与 tooltipProps 一致）。
+const POPUP_TOOLTIP = { classNames: { root: "director-assistant-tooltip" } } as const
+
+/** react-markdown 传入的 hast 节点里只用到 position 偏移量（从原始 Markdown 源码截取表格）。 */
+type MarkdownTableNode = { position?: { start?: { offset?: number | null }; end?: { offset?: number | null } } | null }
+
+function renderMarkdown(text: string, components?: Components) {
+  return <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml disallowedElements={["img"]} components={components}>{text}</ReactMarkdown>
+}
+
 function Markdown({ text }: { text: string }) {
-  return <div className="assistant-markdown"><ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml disallowedElements={["img"]}>{text}</ReactMarkdown></div>
+  // 表格升级为块级卡片：悬浮出现复制/下载 CSV/全屏工具条（对齐参考片即梦式回复排版）。
+  const components = useMemo<Components>(() => ({
+    table: ({ node, children }) => <AssistantTableBlock source={text} node={node}>{children}</AssistantTableBlock>,
+  }), [text])
+  return <div className="assistant-markdown">{renderMarkdown(text, components)}</div>
+}
+
+function AssistantTableBlock({ source, node, children }: { source: string; node?: MarkdownTableNode; children?: ReactNode }) {
+  const [previewing, setPreviewing] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const raw = useMemo(() => {
+    const start = node?.position?.start?.offset
+    const end = node?.position?.end?.offset
+    if (typeof start !== "number" || typeof end !== "number") return null
+    const slice = source.slice(start, end)
+    return slice.includes("|") ? slice : null
+  }, [source, node])
+
+  async function copyTable() {
+    if (!raw) return
+    if (await copyPlainText(raw)) {
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1600)
+    }
+  }
+
+  function downloadCsv() {
+    if (!raw) return
+    // \uFEFF BOM 让 Excel 直接双击打开时正确识别中文。
+    downloadTextFile("表格.csv", `\uFEFF${markdownTableToCsv(raw)}`, "text/csv;charset=utf-8")
+  }
+
+  return <div className="assistant-table-block">
+    <div className="assistant-table-toolbar" role="toolbar" aria-label="表格操作">
+      <Tooltip {...POPUP_TOOLTIP} title={copied ? "已复制" : "复制表格 Markdown"}>
+        <Button type="text" size="small" aria-label="复制表格" disabled={!raw} icon={copied ? <Check size={13} /> : <Copy size={13} />} onClick={() => void copyTable()} />
+      </Tooltip>
+      <Tooltip {...POPUP_TOOLTIP} title="下载 CSV">
+        <Button type="text" size="small" aria-label="下载表格 CSV" disabled={!raw} icon={<Download size={13} />} onClick={downloadCsv} />
+      </Tooltip>
+      <Tooltip {...POPUP_TOOLTIP} title="全屏查看">
+        <Button type="text" size="small" aria-label="全屏查看表格" disabled={!raw} icon={<Maximize2 size={13} />} onClick={() => setPreviewing(true)} />
+      </Tooltip>
+    </div>
+    <table>{children}</table>
+    <Modal title="表格预览" open={previewing} onCancel={() => setPreviewing(false)} footer={null} width={760} centered zIndex={1200}
+      className="assistant-table-modal" styles={{ body: { maxHeight: "calc(100vh - 160px)", overflowY: "auto" } }}>
+      {raw && <div className="assistant-markdown">{renderMarkdown(raw)}</div>}
+    </Modal>
+  </div>
+}
+
+/** 消息底部时间戳与复制/下载动作（仅助手消息展示；结构与参考片即梦式消息脚注一致）。 */
+function MessageFooter({ message }: { message: AssistantMessage }) {
+  const [copied, setCopied] = useState(false)
+  const text = useMemo(() => concatMessageMarkdown(message.parts), [message.parts])
+  const time = formatMessageTime(message.created_at)
+  if (!time && !text) return null
+  async function copyMessage() {
+    if (!text || !await copyPlainText(text)) return
+    setCopied(true)
+    window.setTimeout(() => setCopied(false), 1600)
+  }
+  return <footer className="assistant-message-foot">
+    {time && <time dateTime={message.created_at}>{time}</time>}
+    {text && <span className="assistant-foot-actions">
+      <Tooltip {...POPUP_TOOLTIP} title={copied ? "已复制" : "复制回复 Markdown"}>
+        <Button type="text" size="small" aria-label="复制回复" icon={copied ? <Check size={12} /> : <Copy size={12} />} onClick={() => void copyMessage()} />
+      </Tooltip>
+      <Tooltip {...POPUP_TOOLTIP} title="下载为 .md 文件">
+        <Button type="text" size="small" aria-label="下载回复 Markdown" icon={<Download size={12} />} onClick={() => downloadTextFile("画布助手回复.md", text, "text/markdown;charset=utf-8")} />
+      </Tooltip>
+    </span>}
+  </footer>
+}
+
+/** 会话用量统计 Popover：聚合本会话全部回复的 usage part（tokens/缓存命中率/积分/费用）。 */
+function UsageStatsPopover({ usage }: { usage: SessionUsageTotals }) {
+  const cacheRatio = usage.prompt_tokens > 0 ? Math.round((usage.cached_tokens / usage.prompt_tokens) * 100) : null
+  return <div className="assistant-picker assistant-usage-stats">
+    <strong>会话用量</strong>
+    <p className="assistant-secondary">累计 {usage.replies} 轮回复 · {usage.requests} 次模型请求</p>
+    <div className="assistant-usage-row"><span>输入 tokens</span><b>{usage.prompt_tokens.toLocaleString("zh-CN")}{cacheRatio !== null && usage.cached_tokens > 0 && <small>缓存 {usage.cached_tokens.toLocaleString("zh-CN")} · {cacheRatio}%</small>}</b></div>
+    <div className="assistant-usage-row"><span>输出 tokens</span><b>{usage.completion_tokens.toLocaleString("zh-CN")}</b></div>
+    <div className="assistant-usage-row"><span>合计 tokens</span><b>{usage.total_tokens.toLocaleString("zh-CN")}</b></div>
+    {usage.unit_credits !== null && <div className="assistant-usage-row"><span>平台积分</span><b>{usage.unit_credits.toLocaleString("zh-CN")} 积分</b></div>}
+    {usage.cost_cny !== null && <div className="assistant-usage-row"><span>费用</span><b>{usage.cost_basis === "actual" ? formatCny(usage.cost_cny) : `≈${formatCny(usage.cost_cny)}（${usage.cost_basis === "mixed" ? "含估算" : "估算"}）`}</b></div>}
+    <p className="assistant-secondary">单轮明细见各条回复底部的用量行。</p>
+  </div>
 }
 
 export default function CanvasAssistantPanel({ canvasId, csrfToken, bridge, modes, open, onClose }: {
@@ -313,6 +412,8 @@ export default function CanvasAssistantPanel({ canvasId, csrfToken, bridge, mode
     </span>,
   })), [history])
 
+  const sessionUsage = useMemo(() => aggregateSessionUsage(detail?.messages || []), [detail?.messages])
+
   function renderPart(part: AssistantMessage["parts"][number], index: number) {
     if (part.type === "markdown") {
       return part.text ? <Markdown key={index} text={part.text} /> : null
@@ -365,6 +466,11 @@ export default function CanvasAssistantPanel({ canvasId, csrfToken, bridge, mode
           }} classNames={{ root: "director-assistant-tooltip" }}>
             <Button type="text" size="small" aria-label="历史会话" disabled={busy}>历史</Button>
           </Dropdown>
+          {sessionUsage && <Popover trigger="click" placement="bottomRight" content={<UsageStatsPopover usage={sessionUsage} />}>
+            <Tooltip {...tooltipProps} title="会话用量统计">
+              <Button type="text" size="small" aria-label="会话用量统计" disabled={busy} icon={<Gauge size={15} />} />
+            </Tooltip>
+          </Popover>}
           <Tooltip {...tooltipProps} title="新对话"><Button type="text" size="small" aria-label="新对话" disabled={busy} icon={<Plus size={16} />} onClick={() => void newConversation()} /></Tooltip>
           <Tooltip {...tooltipProps} title="关闭智能助手"><Button type="text" size="small" aria-label="关闭智能助手" icon={<X size={16} />} onClick={onClose} /></Tooltip>
         </Space>
@@ -387,6 +493,7 @@ export default function CanvasAssistantPanel({ canvasId, csrfToken, bridge, mode
             {m.role === "assistant" && <div className="assistant-speaker"><Sparkles size={13} /><span>{m.resource_names?.skill || "画布助手"}</span></div>}
             {m.parts.map((part, index) => renderPart(part, index))}
             {(m.error || m.status === "cancelled") && <Alert type="error" title={m.error || "本轮已手动停止"} action={<Button size="small" disabled={busy} onClick={() => void retry(m.run_id)}>重试继续</Button>} />}
+            {m.role === "assistant" && <MessageFooter message={m} />}
           </article>)}
           {busy && <div className="assistant-phase"><Spin size="small" /><span>{phase || "正在准备回复…"}</span></div>}
           {error && <Alert className="assistant-error" type="error" showIcon title={error} closable onClose={() => setError("")} />}

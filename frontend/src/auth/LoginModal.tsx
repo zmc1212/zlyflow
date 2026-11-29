@@ -4,6 +4,7 @@ import { ArrowLeft, ArrowRight, KeyRound, LockKeyhole, Mail, ShieldCheck, Sparkl
 import { useEffect, useState } from "react"
 import type { AuthStatus } from "../api"
 import { ApiRequestError, requestJson } from "../api"
+import { EMAIL_INVALID_MESSAGE, EMAIL_PATTERN } from "../lib/email-validation"
 import type { RememberedLogin } from "./remembered-login"
 import { clearRememberedLogin, loadRememberedLogin, saveRememberedLogin } from "./remembered-login"
 import "./login-modal.css"
@@ -53,7 +54,10 @@ function ForgotPasswordForm({ onAuthenticated, onBack }: {
     </p>
     <Form layout="vertical" requiredMark={false} onFinish={() => { step === "email" ? challenge.mutate() : reset.mutate() }}>
       {step === "email" ? (
-        <Form.Item name="recover-email" label="找回邮箱" rules={[{ required: true, message: "请输入找回邮箱" }]}>
+        <Form.Item name="recover-email" label="找回邮箱" rules={[
+          { required: true, whitespace: true, message: "请输入找回邮箱" },
+          { pattern: EMAIL_PATTERN, message: EMAIL_INVALID_MESSAGE },
+        ]}>
           <Input
             type="email"
             autoComplete="off"
@@ -73,7 +77,10 @@ function ForgotPasswordForm({ onAuthenticated, onBack }: {
             <Mail size={14} />
             <span>验证码已发送至 <strong>{maskedEmail}</strong>，15 分钟内有效。</span>
           </div>
-          <Form.Item name="recover-code" label="验证码" rules={[{ required: true, message: "请输入 6 位验证码" }]}>
+          <Form.Item name="recover-code" label="验证码" rules={[
+            { required: true, message: "请输入 6 位验证码" },
+            { len: 6, message: "验证码为 6 位数字" },
+          ]}>
             <Input
               autoComplete="one-time-code"
               inputMode="numeric"

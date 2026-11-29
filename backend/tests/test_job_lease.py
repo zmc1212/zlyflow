@@ -212,14 +212,14 @@ class CloudJobResumeTests(unittest.TestCase):
                 self.submit_calls = 0
                 self.polled: list[str] = []
 
-            def availability(self, provider_key: str):
+            def availability(self, provider_key: str, *, api_key: str | None = None):
                 return True, None
 
             def submit_generation(self, *args, **kwargs):
                 self.submit_calls += 1
                 return "should-not-submit"
 
-            def wait_for_task(self, provider_key: str, remote_task_id: str, on_progress=None):
+            def wait_for_task(self, provider_key: str, remote_task_id: str, on_progress=None, **_kwargs):
                 self.polled.append(remote_task_id)
                 return CloudTaskSnapshot(
                     status="completed", progress=100, video_urls=["https://remote/v.mp4"],

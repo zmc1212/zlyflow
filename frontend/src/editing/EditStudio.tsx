@@ -36,7 +36,6 @@ import {
   RATIOS,
   frame,
   laneClips,
-  makeClip,
   timecode,
   type EditAsset,
   type EditDocument,
@@ -45,6 +44,7 @@ import {
 import { acquireEditSession, editorSessionKey, ensureEditableAsset, mergeEditAssetPool } from "./editing-shared"
 import { assetFrames, imageFrames } from "./filmstrip"
 import { useEditDocument } from "./use-edit-document"
+import { replaceAutomaticSubtitles, transcriptSubtitleCues } from "./subtitle-timing"
 import Preview from "./Preview"
 import Timeline from "./Timeline"
 import Inspector from "./Inspector"
@@ -243,38 +243,17 @@ export default function EditStudio(props: Props) {
     setTranscriptNote("")
     try {
       const transcript: MediaTranscript = await readTranscript(scopeProjectId, sequence)
-      const cues: { start: number; text: string }[] = []
-      for (const item of transcript.items || []) {
-        if (item.status !== "succeeded") continue
-        for (const span of item.spans || []) {
-          for (const segment of item.segments || []) {
-            const offset = (segment.start - span.in_point) / (span.speed || 1)
-            const start = span.timeline_start + Math.max(0, offset)
-            if (segment.end <= span.in_point) continue
-            if (start >= span.timeline_start + span.timeline_duration) continue
-            const text = segment.text.trim()
-            if (!text) continue
-            cues.push({ start: frame(start, doc.settings.fps), text: text.slice(0, 60) })
-            if (cues.length >= 120) break
-          }
-          if (cues.length >= 120) break
-        }
-        if (cues.length >= 120) break
-      }
+      const current = docRef.current
+      const cues = transcriptSubtitleCues(transcript, current.settings.fps)
       if (!cues.length) {
         setTranscriptNote("当前工程没有可用的音轨转写结果，请先在智能剪辑工作台生成转写。")
         return
       }
-      commit((current) => {
-        let next = current
-        for (const cue of cues) {
-          const clip = makeClip(next, undefined, cue.start, "text")
-          Object.assign(clip, { text: cue.text, font_size: 56, y: 36 })
-          next = { ...next, clips: [...next.clips, clip] }
-        }
-        return next
-      })
-      message.success(`已按转写生成 ${cues.length} 条字幕片段，可在片段属性中调整`)
+      const result = replaceAutomaticSubtitles(current, cues)
+      commit(result.document)
+      const skipped = result.skippedCount ? `，跳过 ${result.skippedCount} 条重叠字幕` : ""
+      const replaced = result.replacedCount ? `，替换上次自动字幕 ${result.replacedCount} 条` : ""
+      message.success(`已按转写生成 ${result.addedCount} 条字幕片段${replaced}${skipped}，可在片段属性中调整`)
     } catch (error) {
       setTranscriptNote(`字幕生成失败：${errorText(error)}`)
     } finally {

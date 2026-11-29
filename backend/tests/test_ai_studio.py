@@ -840,6 +840,63 @@ class JobEndpointTests(unittest.TestCase):
                 main_module.settings = original_settings
                 main_module.JobWorker = original_worker
 
+    def test_job_origin_defaults_to_studio_and_filters_list(self) -> None:
+        class WorkerStub:
+            def __init__(self, *_args) -> None:
+                pass
+
+            async def start(self) -> None:
+                pass
+
+            async def stop(self) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            original_settings = main_module.settings
+            original_worker = main_module.JobWorker
+            root = Path(directory)
+            main_module.settings = Settings(workspace_dir=root, data_dir_override=str(root / "data"))
+            main_module.JobWorker = WorkerStub
+            try:
+                with isolated_lifespan_state(main_module.app), TestClient(main_module.app) as client:
+                    user = main_module.app.state.auth_store.create_user(
+                        "origin-owner", "来源测试", "secure-pass-123", UserRole.SUPER_ADMIN, must_change_password=False,
+                    )
+                    token, _ = main_module.app.state.auth_store.create_session(user["id"])
+                    cookies = {"zly_ai_video_studio_session": token}
+                    store = main_module.app.state.store
+                    store.create(
+                        "origin-default", JobMode.MINIMAX_H3_T2V, "画布外的任务", "", None, [], owner_user_id=user["id"],
+                    )
+                    store.create(
+                        "origin-canvas", JobMode.MINIMAX_H3_T2V, "画布里的任务", "", None, [], owner_user_id=user["id"],
+                        origin="canvas",
+                    )
+
+                    default_job = store.get("origin-default")
+                    self.assertEqual(default_job["origin"], "studio")
+                    canvas_job = store.get("origin-canvas")
+                    self.assertEqual(canvas_job["origin"], "canvas")
+
+                    listed = client.get("/api/jobs", cookies=cookies)
+                    self.assertEqual(listed.status_code, 200)
+                    self.assertEqual({job["id"] for job in listed.json()}, {"origin-default", "origin-canvas"})
+
+                    canvas_only = client.get("/api/jobs?origin=canvas", cookies=cookies)
+                    self.assertEqual(canvas_only.status_code, 200)
+                    self.assertEqual([job["id"] for job in canvas_only.json()], ["origin-canvas"])
+                    self.assertEqual(canvas_only.json()[0]["origin"], "canvas")
+
+                    studio_only = client.get("/api/jobs?origin=studio", cookies=cookies)
+                    self.assertEqual(studio_only.status_code, 200)
+                    self.assertEqual([job["id"] for job in studio_only.json()], ["origin-default"])
+
+                    unknown = client.get("/api/jobs?origin=nowhere", cookies=cookies)
+                    self.assertEqual(unknown.status_code, 422)
+            finally:
+                main_module.settings = original_settings
+                main_module.JobWorker = original_worker
+
     def test_round_reference_preview_uses_image_content_type_without_extension(self) -> None:
         class WorkerStub:
             def __init__(self, *_args) -> None:

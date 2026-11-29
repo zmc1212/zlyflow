@@ -7,12 +7,13 @@
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 import requests
 from requests import exceptions as request_exceptions
 
+from ..provider_limits import parse_retry_after
 from .base import (
     CloudVideoConnectionError,
     CloudVideoError,
@@ -30,6 +31,10 @@ CONNECT_RETRIES = 1
 CONNECT_RETRY_DELAY_SECONDS = 0.5
 
 
+def _retry_after(response: requests.Response) -> float | None:
+    return parse_retry_after(response.headers.get("Retry-After"))
+
+
 class CloudVideoHttpClient:
     """requests 会话封装：连接错误分级 + 临时错误识别 + JSON 解析。"""
 
@@ -40,6 +45,7 @@ class CloudVideoHttpClient:
         self.base_url = (base_url or "").rstrip("/")
         self.session = session or requests.Session()
         self.provider_label = provider_label
+        self.admit_request: Callable[[], None] | None = None
 
     def label(self, action: str) -> str:
         return f"{self.provider_label}{action}"
@@ -52,10 +58,12 @@ class CloudVideoHttpClient:
 
     def request(
         self, method: str, url: str, *, action: str, timeout: float | tuple[float, float],
-        uncertain_on_read: bool = False, **kwargs: Any,
+        uncertain_on_read: bool = False, uncertain_on_disconnect: bool = False, **kwargs: Any,
     ) -> requests.Response:
         last_connect: BaseException | None = None
         for attempt in range(CONNECT_RETRIES + 1):
+            if self.admit_request is not None:
+                self.admit_request()
             try:
                 return getattr(self.session, method)(url, timeout=timeout, **kwargs)
             except request_exceptions.ReadTimeout as error:
@@ -70,6 +78,10 @@ class CloudVideoHttpClient:
                 request_exceptions.ProxyError,
                 request_exceptions.ConnectionError,
             ) as error:
+                if (uncertain_on_disconnect or (uncertain_on_read and self.admit_request is not None)) and type(error) is request_exceptions.ConnectionError:
+                    raise CloudVideoUncertainSubmitError(
+                        with_cloud_video_billing_caution(f"{self.label(action)}时连接中断，无法确认厂商是否已接单"),
+                    ) from error
                 last_connect = error
                 if attempt + 1 < CONNECT_RETRIES + 1:
                     time.sleep(CONNECT_RETRY_DELAY_SECONDS)
@@ -89,7 +101,11 @@ class CloudVideoHttpClient:
         self, response: requests.Response, action: str, *, allow_client_error: bool = False,
     ) -> dict[str, Any]:
         if response.status_code >= 500 or response.status_code in {408, 425, 429}:
-            raise CloudVideoTemporaryError(f"{self.label(action)}暂时不可用（HTTP {response.status_code}）")
+            raise CloudVideoTemporaryError(
+                f"{self.label(action)}暂时不可用（HTTP {response.status_code}）",
+                status_code=int(response.status_code),
+                retry_after=_retry_after(response),
+            )
         try:
             payload = response.json()
         except ValueError as error:

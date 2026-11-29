@@ -188,10 +188,10 @@ def filter_workflow_definitions(store: Any, user_id: str | None, definitions: li
 def policy_catalog() -> dict[str, list[dict[str, str]]]:
     """管理端模型清单：各策略类型下可勾选的模型/能力键与展示名。"""
     from .credit_service import LLM_BILLING_KINDS, VLM_BILLING_KINDS
-    from .workflow_registry import WORKFLOWS
+    from .workflow_registry import WORKFLOWS, enabled_dashscope_video_workflows
 
     video, image = [], []
-    for definition in WORKFLOWS:
+    for definition in (*WORKFLOWS, *enabled_dashscope_video_workflows()):
         entry = {"key": definition.id, "label": definition.name}
         (image if workflow_policy_kind(definition) == "image" else video).append(entry)
     return {

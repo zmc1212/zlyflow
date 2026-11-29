@@ -4,6 +4,7 @@ import { Upload as UploadIcon } from "lucide-react"
 import { useMemo, useState } from "react"
 import { AuthStatus, jsonMutation, requestJson, User } from "../api"
 import { PasswordField } from "../auth/AuthScreens"
+import { optionalEmailError } from "../lib/email-validation"
 
 const MAX_AVATAR_BYTES = 5 * 1024 * 1024
 
@@ -20,9 +21,12 @@ export default function RenameUserModal({
   const [displayName, setDisplayName] = useState(target.display_name)
   const [email, setEmail] = useState(target.email ?? "")
   const [currentPassword, setCurrentPassword] = useState("")
+  // 找回邮箱为可选字段：失焦或提交后才显示格式错误，输入过程不打扰；一旦显示则实时跟随修正。
+  const [emailTouched, setEmailTouched] = useState(false)
   const [avatarValidationError, setAvatarValidationError] = useState<string | null>(null)
   const trimmed = displayName.trim()
   const nextEmail = email.trim()
+  const emailError = emailTouched ? optionalEmailError(email) : null
   const emailChanged = nextEmail.toLowerCase() !== (target.email ?? "").toLowerCase()
   const nameChanged = trimmed !== target.display_name
   const canSubmit = useMemo(() => {
@@ -72,6 +76,10 @@ export default function RenameUserModal({
   const avatarError = avatarValidationError ?? avatarUpload.error?.message
 
   const submit = () => {
+    if (optionalEmailError(email)) {
+      setEmailTouched(true)
+      return
+    }
     if (!canSubmit || mutation.isPending || uploading) return
     mutation.mutate()
   }
@@ -133,10 +141,13 @@ export default function RenameUserModal({
       autoComplete="off"
       value={email}
       maxLength={255}
+      status={emailError ? "error" : undefined}
       placeholder="忘记密码时接收验证码，留空表示不绑定"
       onChange={(event) => setEmail(event.target.value)}
+      onBlur={() => setEmailTouched(true)}
       onPressEnter={submit}
     />
+    {emailError ? <p className="mt-1.5 text-xs text-[var(--studio-danger)]" role="alert">{emailError}</p> : null}
     <p className="mt-2 text-xs text-[var(--studio-text-muted)]">登录账号不变；邮箱仅用于忘记密码时接收验证码。</p>
     {self && emailChanged ? (
       <PasswordField

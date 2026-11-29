@@ -15,5 +15,13 @@ frontend/dist/
 desktop/
 data/
 results/
+docs/design-ref-*/
+docs/导演台设计图/
 ui-*.png
 workflows/
+
+# Local PoseWear styling assets (8.1GB) are mounted at runtime via compose, never baked in.
+downloads/
+test-results/
+tmp/
+.tmp/

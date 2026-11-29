@@ -168,8 +168,17 @@ class QiniuStorage:
         )
 
     def store_bytes(self, prefix: str, source_filename: str, content: bytes) -> StoredResource:
+        return self._store_bytes(prefix, source_filename, content)
+
+    def store_temporary_bytes(self, prefix: str, source_filename: str, content: bytes) -> StoredResource:
+        return self._store_bytes(prefix, source_filename, content, delete_after_days=1)
+
+    def _store_bytes(
+        self, prefix: str, source_filename: str, content: bytes, *, delete_after_days: int = 0,
+    ) -> StoredResource:
         key = self._key(prefix, source_filename)
-        token = self._auth.upload_token(str(self.config["bucket"]), key, 3600)
+        policy = {"policy": {"deleteAfterDays": delete_after_days}} if delete_after_days else {}
+        token = self._auth.upload_token(str(self.config["bucket"]), key, 3600, **policy)
         last_info: object | None = None
         for attempt in range(UPLOAD_ATTEMPTS):
             try:

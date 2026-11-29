@@ -12,6 +12,7 @@ from starlette.concurrency import run_in_threadpool
 from ..models import ProjectCreateRequest, ProjectItem, ProjectUpdateRequest
 from ..services.episode_video_service import EpisodeVideoService
 from ..services.llm_service import LlmService
+from ...llm_client import LlmRateLimitError
 from ..services.project_detail_service import ProjectDetailService
 from ..services.project_service import ProjectService
 from ..services.workbench_service import WorkbenchService
@@ -389,6 +390,8 @@ def register_project_routes(
                 name=payload.get("name") or "",
                 role=payload.get("role") or "",
             )
+        except LlmRateLimitError:
+            raise
         except (ValueError, RuntimeError) as err:
             raise HTTPException(status_code=400, detail=str(err)) from err
         except Exception as err:

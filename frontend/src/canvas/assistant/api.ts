@@ -38,7 +38,7 @@ export type AssistantRun = RecordBase & { session_id: string; message_id: string
 
 /** 与后端 canvas_assistant.canvas_actions 输出对齐的归一化操作。 */
 export type CanvasAssistantOp = {
-  op: "create_text" | "create_generator" | "connect" | "update_generator" | "update_text" | "submit" | "insert_library_item" | "delete_node"
+  op: "create_text" | "create_generator" | "connect" | "update_generator" | "update_text" | "submit" | "insert_library_item" | "delete_node" | "create_styling"
   ref: string
   op_index?: number
   label?: string | null
@@ -101,6 +101,7 @@ export const OP_LABELS: Record<CanvasAssistantOp["op"], string> = {
   submit: "提交生成任务",
   insert_library_item: "插入作品库素材",
   delete_node: "删除节点",
+  create_styling: "新建造型工作台",
 }
 
 /** 常用参数 key 的中文展示名；未收录的 key 原样显示（与工作流参数名一致）。 */
@@ -142,6 +143,8 @@ export function describeOp(op: CanvasAssistantOp, modes: { id: string; name: str
     return modes.find(mode => mode.id === id)?.name || id
   }
   switch (op.op) {
+    case "create_styling":
+      return `「${(op.label || "造型工作台").slice(0, 40)}」（打开工作台挑参考图）`
     case "create_text":
       return `「${(op.label || op.text || "文字").slice(0, 40)}」`
     case "create_generator": {

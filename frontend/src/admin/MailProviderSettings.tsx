@@ -3,6 +3,7 @@ import { Alert, Button, Input, InputNumber, Select, Switch, message } from "antd
 import { CheckCircle2, KeyRound, Mail } from "lucide-react"
 import { useEffect, useState } from "react"
 import { jsonMutation, requestJson } from "../api"
+import { optionalEmailError } from "../lib/email-validation"
 import { CopyFieldButton } from "./FieldCopy"
 
 type MailConfig = {
@@ -42,6 +43,11 @@ export default function MailProviderSettings({ csrfToken }: { csrfToken: string 
   const [password, setPassword] = useState("")
   const [fromAddress, setFromAddress] = useState("")
   const [fromName, setFromName] = useState("")
+  // 发件人邮箱后端必填并做格式校验（mail_provider.update → validate_email），前端同口径预检。
+  const [fromAddressTouched, setFromAddressTouched] = useState(false)
+  const fromAddressError = fromAddressTouched
+    ? (fromAddress.trim() ? optionalEmailError(fromAddress) : "请输入发件人邮箱")
+    : null
 
   useEffect(() => {
     if (!query.data) return
@@ -82,6 +88,13 @@ export default function MailProviderSettings({ csrfToken }: { csrfToken: string 
     },
   })
   const error = save.error ?? test.error ?? query.error
+
+  /** 保存/测试前先过发件人邮箱校验；不合法时显示错误并阻止提交。 */
+  const runWithFromAddress = (run: () => void) => {
+    setFromAddressTouched(true)
+    if (optionalEmailError(fromAddress) || !fromAddress.trim()) return
+    run()
+  }
 
   return (
     <main className="studio-admin-panel max-w-[1180px] px-5 py-6 lg:px-8">
@@ -185,9 +198,12 @@ export default function MailProviderSettings({ csrfToken }: { csrfToken: string 
               <Input
                 className="mt-1.5"
                 value={fromAddress}
+                status={fromAddressError ? "error" : undefined}
                 onChange={(event) => setFromAddress(event.target.value)}
+                onBlur={() => setFromAddressTouched(true)}
                 placeholder="noreply@example.com"
               />
+              {fromAddressError ? <p className="mt-1 text-xs text-[var(--studio-danger)]" role="alert">{fromAddressError}</p> : null}
             </div>
             <div>
               <label className="block text-xs font-medium text-[#4b5563]">发件人名称</label>
@@ -201,8 +217,8 @@ export default function MailProviderSettings({ csrfToken }: { csrfToken: string 
           </div>
           {error ? <Alert type="error" showIcon message={error.message} /> : null}
           <div className="studio-admin-actions">
-            <Button type="primary" loading={save.isPending} onClick={() => save.mutate()}>保存配置</Button>
-            <Button loading={test.isPending} onClick={() => test.mutate()} icon={<CheckCircle2 size={15} />}>测试连接</Button>
+            <Button type="primary" loading={save.isPending} onClick={() => runWithFromAddress(() => save.mutate())}>保存配置</Button>
+            <Button loading={test.isPending} onClick={() => runWithFromAddress(() => test.mutate())} icon={<CheckCircle2 size={15} />}>测试连接</Button>
           </div>
         </div>
 

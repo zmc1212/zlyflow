@@ -1,5 +1,6 @@
 # ZLY AI Video Studio:仅手动触发(workflow_dispatch)时,
-# 构建 Docker 镜像 → 推送 Gitea 镜像仓库 → SSH 到部署服务器滚动更新 → 健康检查(失败自动回滚)。
+# 前端测试(node 容器)与镜像构建(buildx + registry 缓存)并行 → 两者都通过后
+# SSH 到部署服务器滚动更新 → 健康检查(失败自动回滚) → 更新仓库 latest 标签。
 # 不再随 push / 打标签自动部署:普通提交只进仓库,发版需到 Gitea → Actions → build-and-deploy → 运行工作流。
 # 如需恢复自动部署,把 on: 下的 push 块加回来即可。
 #
@@ -52,7 +53,8 @@ jobs:
           sed -i 's#https://dl-cdn.alpinelinux.org#https://mirrors.huaweicloud.com#g' /etc/apk/repositories
           ok=0
           for i in 1 2 3; do
-            if apk add --no-cache git bash; then ok=1; break; fi
+            # docker-cli-buildx:registry 层缓存需要 buildx 的 docker-container driver
+            if apk add --no-cache git bash docker-cli-buildx; then ok=1; break; fi
             echo "apk add 第 ${i} 次失败,3 秒后重试" >&2
             sleep 3
           done
@@ -73,19 +75,117 @@ jobs:
 
       - name: 构建并推送镜像
         id: image
+        shell: bash   # create_opts=(...) 是 bash 数组,act_runner 默认的 sh 不支持
         run: |
           set -eu
           TAG="${GITHUB_SHA:0:8}"
           IMAGE="${REGISTRY}/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
           echo "构建 ${IMAGE}:${TAG}"
-          docker build -t "${IMAGE}:${TAG}" -t "${IMAGE}:latest" src
+
+          # —— buildx + registry 层缓存(跨 runner 主机生效) ——
+          # 缓存清单存 ${IMAGE}:buildcache(mode=max 连前端构建阶段一并缓存);
+          # buildcache 标签不是可运行镜像。部署使用提交标签，发布完成后再更新 latest。
+          # docker-container driver 的 buildkitd 是独立容器,不继承 daemon.json:
+          #   * 自签证书:buildx 会把宿主机 /etc/docker/certs.d 挂进 buildkitd,信任来源与 daemon 相同;
+          #   * 镜像加速:daemon 配了 registry-mirrors 时须显式写进 buildkitd.toml,否则 FROM 拉不到
+          #     基础镜像(配置随 builder 常驻;daemon 镜像加速变更后需手动 `docker buildx rm zly-buildkit`);
+          #   * 任一环节失败都会走无缓存回退(docker build + docker push),部署不被阻断。
+          BUILDER="zly-buildkit"
+          cleanup() { docker stop "buildx_buildkit_${BUILDER}0" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+
+          bk_toml="$(mktemp)"
+          mirrors="$(docker info --format '{{json .RegistryConfig.Mirrors}}' 2>/dev/null || echo 'null')"
+          case "$mirrors" in
+            'null'|'[]') : ;;
+            *)
+              {
+                echo '[registry."docker.io"]'
+                echo '  mirrors = ['
+                sep=""
+                q="'"
+                for m in $(echo "$mirrors" | tr -d '[]" ' | tr ',' ' '); do
+                  [ -n "$m" ] || continue
+                  case "$m" in *://*) ;; *) m="https://$m" ;; esac
+                  echo "    $sep${q}${m}${q}"
+                  sep=","
+                done
+                echo '  ]'
+              } > "$bk_toml"
+              ;;
+          esac
+
+          # builder 常驻以保留 Dockerfile 里 RUN --mount=type=cache 的 pnpm store / pip
+          # wheel 缓存(lockfile/requirements 变更重装时只下载增量);构建后停容器省内存,
+          # 下次构建自动拉起
+          create_opts=()
+          if [ -s "$bk_toml" ]; then create_opts=(--buildkitd-config "$bk_toml"); fi
+          docker buildx inspect "$BUILDER" >/dev/null 2>&1 \
+            || docker buildx create --name "$BUILDER" --driver docker-container "${create_opts[@]}" \
+            || echo ">> buildx builder 创建失败,本次将走 docker build 回退" >&2
+
+          if docker buildx build \
+              --builder "$BUILDER" \
+              --push \
+              --provenance=false \
+              -t "${IMAGE}:${TAG}" \
+              --cache-from "type=registry,ref=${IMAGE}:buildcache" \
+              --cache-to "type=registry,ref=${IMAGE}:buildcache,mode=max" \
+              src; then
+            echo "image_ref=${IMAGE}:${TAG}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo ">> buildx 构建失败,回退到无缓存 docker build(结果仍推送,部署不被阻断)" >&2
+          docker build -t "${IMAGE}:${TAG}" src
           docker push "${IMAGE}:${TAG}"
-          docker push "${IMAGE}:latest"
           echo "image_ref=${IMAGE}:${TAG}" >> "$GITHUB_OUTPUT"
+
+  frontend-test:
+    name: 前端测试
+    runs-on: ubuntu-latest
+    container:
+      image: node:22-bookworm-slim
+    steps:
+      - name: 安装基础工具
+        run: |
+          set -eu
+          # node:22-bookworm-slim 是 Debian:官方源换华为云镜像(与 apk 同理,runner 网络直连不稳)
+          sed -i 's#deb.debian.org#mirrors.huaweicloud.com#g' /etc/apt/sources.list.d/debian.sources
+          ok=0
+          for i in 1 2 3; do
+            if apt-get update && apt-get install -y --no-install-recommends git; then ok=1; break; fi
+            echo "apt install 第 ${i} 次失败,3 秒后重试" >&2
+            sleep 3
+          done
+          [ "$ok" = 1 ]
+
+      - name: 检出代码
+        run: |
+          set -eu
+          git init src
+          cd src
+          git config http.sslVerify false
+          git remote add origin "https://oauth2:${{ secrets.CI_TOKEN }}@${GIT_SERVER_URL#https://}/${GITHUB_REPOSITORY}.git"
+          git fetch --depth 1 origin "$GITHUB_SHA"
+          git checkout FETCH_HEAD
+
+      # vitest 全量(170+ 文件)不在 docker build 里跑——那是过去 30 分钟级构建的最大头;
+      # 与镜像构建并行,失败则本次不部署。pnpm 版本与 Dockerfile 一致由 corepack 托管
+      - name: 安装依赖并运行测试
+        env:
+          NPM_CONFIG_REGISTRY: https://registry.npmmirror.com
+          COREPACK_NPM_REGISTRY: https://registry.npmmirror.com
+        run: |
+          set -eu
+          cd src
+          corepack enable
+          pnpm install --frozen-lockfile --filter zly-ai-video-studio-webui...
+          pnpm --filter zly-ai-video-studio-webui test
 
   deploy:
     name: 部署到服务器
-    needs: build-push
+    needs: [build-push, frontend-test]
     runs-on: ubuntu-latest
     container:
       image: docker:27-cli
@@ -143,3 +243,16 @@ jobs:
           scp "${scp_opts[@]}" src/ops/deploy/deploy.sh src/ops/deploy/rollback.sh "$TARGET:${DEPLOY_DIR}/ops/"
           ssh "${ssh_opts[@]}" "$TARGET" \
             "cd '${DEPLOY_DIR}' && REGISTRY_USER='${{ secrets.CI_USER }}' REGISTRY_PASSWORD='${{ secrets.CI_TOKEN }}' LOCAL_IMAGE='${LOCAL_IMAGE}' SERVICE='${SERVICE_NAME}' HEALTH_URL='${HEALTH_URL}' DEPLOY_IMAGE='${{ needs.build-push.outputs.image_ref }}' bash ops/deploy.sh"
+
+      - name: 更新已发布镜像标签
+        env:
+          IMAGE_REF: ${{ needs.build-push.outputs.image_ref }}
+          REGISTRY_USER: ${{ secrets.CI_USER }}
+          REGISTRY_PASSWORD: ${{ secrets.CI_TOKEN }}
+        run: |
+          set -eu
+          printf '%s' "$REGISTRY_PASSWORD" | docker login "$REGISTRY" --username "$REGISTRY_USER" --password-stdin
+          LATEST="${IMAGE_REF%:*}:latest"
+          docker pull "$IMAGE_REF"
+          docker tag "$IMAGE_REF" "$LATEST"
+          docker push "$LATEST"

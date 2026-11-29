@@ -16,7 +16,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from .storage import CreditInsufficientError, JobCreditQuote, JobStore
+from .storage import CreditInsufficientError, CreditPriceConflictError, JobCreditQuote, JobStore
 
 # LLM/VLM 按次计费种类（price rule key 后缀）；调用方在成功完成后按 kind 扣费。
 LLM_BILLING_KINDS = (
@@ -437,14 +437,17 @@ class CreditService:
         if duration <= 0:
             duration = self._default_duration(mode)
         variants = resolve_price_rule_units(rule)
-        from .workflow_registry import cloud_billing_variant, workflow_for
+        from .workflow_registry import cloud_billing_variant, dashscope_profile_for_workflow, workflow_for
 
         # MiniMax 官方按「模型档位:分辨率」分档；其余云端工作流沿用 kling_mode / resolution。
         variant = cloud_billing_variant(mode, options)
         if not variant:
             # 预估兜底：提交前 normalize 会填充 schema 默认档；此处直接读默认档计价。
             variant = self._default_variant(mode)
-        unit = self._cloud_variant_unit(variant, variants, rule)
+        if dashscope_profile_for_workflow(mode):
+            unit = variants.get(variant, 0)
+        else:
+            unit = self._cloud_variant_unit(variant, variants, rule)
         duration_credits = unit * max(0, duration)
         input_credits, input_count, input_unit = self._input_image_cost(
             rule, mode, options, reference_counts,
@@ -681,6 +684,10 @@ class CreditService:
         estimate = self.estimate_job(mode, options, reference_counts=reference_counts)
         cost = int(estimate.get("credits") or 0)
         if cost <= 0:
+            from .workflow_registry import dashscope_profile_for_workflow
+
+            if dashscope_profile_for_workflow(mode):
+                raise CreditPriceConflictError("该百炼视频档位缺少生效的积分价格。")
             return None
         items = max(1, int(estimate.get("items") or 1))
         return JobCreditQuote(cost, cost // items, estimate.get("price_key"), estimate.get("breakdown"))
@@ -690,6 +697,19 @@ class CreditService:
         job_id: str, reference_counts: list[int] | None = None,
     ) -> dict[str, Any]:
         """在工作台任务表以外创建的云端任务，保留预扣钱包供退款。"""
+        user_id = user["id"] if isinstance(user, dict) else user
+        from .workflow_registry import is_cloud_video_workflow
+
+        if is_cloud_video_workflow(mode):
+            from .enterprise_byok import default_service
+
+            service = default_service()
+            snapshot = service.billing_snapshot(user_id, "video") if service is not None else None
+            if snapshot:
+                return {
+                    "total": 0, "per_item": None,
+                    "billing_channel": snapshot[0], "billing_enterprise_id": snapshot[1],
+                }
         quote = self.quote_job(user, mode, options, reference_counts=reference_counts)
         if quote is None:
             return {"total": 0, "per_item": None}
@@ -737,6 +757,8 @@ class CreditService:
         """
         user_id = user["id"] if isinstance(user, dict) else user
         self._ensure_enterprise_call_policy(user_id, scope, kind)
+        if self._byok_active(user_id, scope, kind):
+            return 0
         price_key = f"{scope}:{kind}"
         rule = self.price_rule(price_key)
         if rule is None:
@@ -797,6 +819,8 @@ class CreditService:
         """
         user_id = user["id"] if isinstance(user, dict) else user
         self._ensure_enterprise_call_policy(user_id, scope, kind)
+        if self._byok_active(user_id, scope, kind):
+            return
         cost = self.estimate_call(scope, kind, model=model)
         if cost <= 0:
             return
@@ -805,6 +829,20 @@ class CreditService:
             raise CreditInsufficientError(int(account.get("balance") or 0), cost)
         # 企业成员的分配额度预检：避免先消耗算力、扣费时才发现超额。
         self.store.check_member_quota(user_id, cost)
+
+    def _byok_active(self, user_id: str | None, scope: str, kind: str) -> bool:
+        """企业 LLM BYOK 生效时调用不扣积分（上游成本由企业自有 Key 承担）。
+
+        VLM scope 不在此列：BYOK 第一版只覆盖 llm 渠道，看图仍走平台计费。
+        """
+        if scope != "llm":
+            return False
+        from .enterprise_byok import default_service
+
+        service = default_service()
+        if service is None:
+            return False
+        return service.is_active_for_user(user_id, "llm")
 
     def _ensure_enterprise_call_policy(self, user_id: str, scope: str, kind: str) -> None:
         """企业成员的 LLM/VLM 能力访问策略校验；未绑定企业直接放行。"""

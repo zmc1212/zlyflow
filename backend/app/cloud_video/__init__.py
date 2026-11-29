@@ -17,6 +17,7 @@ from .base import (
     CloudVideoConnectionError,
     CloudVideoError,
     CloudVideoProviderSpec,
+    CloudVideoRemoteTimeout,
     CloudVideoSubmitRequest,
     CloudVideoTemporaryError,
     CloudVideoUncertainSubmitError,
@@ -28,6 +29,7 @@ from .base import (
     normalize_video_urls,
     with_cloud_video_billing_caution,
 )
+from .dashscope import DashScopeVideoClient
 from .grs_video import GrsVideoClient
 from .hailuo import HailuoClient
 from .http import CloudVideoHttpClient
@@ -60,6 +62,8 @@ def build_adapter(
         return GrsVideoClient(effective_base, api_key, session=session)
     if spec.key == "minimax":
         return MiniMaxClient(effective_base, api_key, session=session)
+    if spec.key == "dashscope":
+        return DashScopeVideoClient(effective_base, api_key, session=session)
     raise CloudVideoError(f"未知的云端视频供应商: {provider_key}")  # pragma: no cover
 
 
@@ -73,6 +77,7 @@ __all__ = [
     "CloudVideoError",
     "CloudVideoHttpClient",
     "CloudVideoProviderSpec",
+    "CloudVideoRemoteTimeout",
     "CloudVideoSubmitRequest",
     "CloudVideoTemporaryError",
     "CloudVideoUncertainSubmitError",

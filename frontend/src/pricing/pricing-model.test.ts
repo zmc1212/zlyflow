@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import {
   creditsToYuan,
+  durationChoices,
   durationBounds,
   quotePricing,
   type PricingModel,
@@ -104,5 +105,27 @@ describe("duration bounds", () => {
   it("keeps official H3-Max at 5 seconds minimum", () => {
     expect(durationBounds("minimax", "MiniMax-H3-Max", "768P")).toEqual({ min: 5, max: 15 })
     expect(durationBounds("minimax", "MiniMax-H3-Lite", "480P")).toEqual({ min: 4, max: 15 })
+  })
+
+  it("prefers per-resolution discrete duration choices", () => {
+    const resolution: PricingResolution = {
+      ...grs768,
+      duration_min: null,
+      duration_max: null,
+      duration_choices: [10, 5, 10, 15],
+    }
+    expect(durationBounds("dashscope-wan", "wan-3.0", "720p", resolution)).toEqual({ min: 5, max: 15 })
+    expect(durationChoices(resolution)).toEqual([5, 10, 15])
+  })
+
+  it("uses explicit duration bounds before provider fallback", () => {
+    const resolution: PricingResolution = {
+      ...grs768,
+      duration_min: 3,
+      duration_max: 8,
+      duration_choices: null,
+    }
+    expect(durationBounds("dashscope-wan", "wan-3.0", "720p", resolution)).toEqual({ min: 3, max: 8 })
+    expect(durationChoices(resolution)).toBeNull()
   })
 })

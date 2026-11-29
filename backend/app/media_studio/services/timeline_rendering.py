@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, asdict
 from typing import Any, Iterable, Literal
 
-from ...workflow_registry import WORKFLOWS, WorkflowDefinition, h3_length, workflow_for
+from ...workflow_registry import WORKFLOWS, WorkflowDefinition, enabled_dashscope_video_workflows, h3_length, workflow_for
 
 
 @dataclass(frozen=True)
@@ -45,7 +45,7 @@ def uses_director_timeline(workflow_id: str | None) -> bool:
 def listed_episode_r2v_workflows() -> list[WorkflowDefinition]:
     """Workshop-selectable multi-reference video workflows (整集直出 + 逐镜)."""
     return [
-        item for item in WORKFLOWS
+        item for item in (*WORKFLOWS, *enabled_dashscope_video_workflows())
         if item.media_type == "video"
         and item.reference_mode == "collection"
         and int(item.max_references or 0) >= 3

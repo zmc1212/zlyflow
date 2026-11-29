@@ -34,14 +34,19 @@ Host 侧实现两条连接路径，最终都拿到 OAuth 令牌并发起同一�
 refresh token 存进 DSH 凭据，用 `${credential:ZLY_STUDIO_MCP_TOKEN}` 注册 MCP 服务；令牌自动刷新，
 mcp-client 随凭据变化重连。工具以 `mcp__zlystudio__*` 出现在会话里（工作台共 44 个 `studio_*`）。
 
+内嵌页面与 MCP 使用同一个工作台地址。保存新地址会断开当前 MCP 授权，随后可连接到新服务。DSH 重启后恢复上次保存的地址及与该地址匹配的会话。临时续期故障会自动重试，授权到期或被撤销时可重新连接。
+
 状态/操作路由（仅本机回环可访问）：
 
 - `GET  /zly-studio/mcp/status`
-- `POST /zly-studio/mcp/login`（账号密码一键连接）
-- `POST /zly-studio/mcp/start`（浏览器授权）
-- `POST /zly-studio/mcp/refresh`
+- `POST /zly-studio/mcp/target`（保存服务地址，JSON 字段 `url`）
+- `POST /zly-studio/mcp/login`（账号密码一键连接，JSON 字段 `username`、`password`、`expectedStudioUrl`）
+- `POST /zly-studio/mcp/start`（浏览器授权，JSON 字段 `expectedStudioUrl`）
+- `POST /zly-studio/mcp/refresh`（JSON 字段 `expectedStudioUrl`）
 - `POST /zly-studio/mcp/disconnect`
 - `GET  /zly-studio/mcp/callback`（OAuth 回调）
+
+运行 Host 离线回归可使用 `node --test dsh-plugins/zly-studio/test/index.test.mjs`。
 
 ## 后续
 

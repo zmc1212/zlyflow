@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 from PIL import Image
 from cryptography.fernet import Fernet
+from requests.exceptions import ConnectionError as RequestsConnectionError
 
 from backend.app.cloud_video import (
     CloudVideoError,
@@ -22,7 +23,8 @@ from backend.app.cloud_video import (
     normalize_cloud_task_status,
     with_cloud_video_billing_caution,
 )
-from backend.app.cloud_video.base import CloudTaskSnapshot
+from backend.app.cloud_video.base import CloudTaskSnapshot, CloudVideoSubmitRequest
+from backend.app.cloud_video.dashscope import DASHSCOPE_WAN_MODEL, DASHSCOPE_WAN_PRIME_MODEL
 from backend.app.cloud_video.kling import kling_jwt
 from backend.app.cloud_video.scnet import ScnetClient
 from backend.app.cloud_video_service import CloudVideoService
@@ -94,7 +96,7 @@ class _FakeSession:
 
 class RegistryCloudVideoTests(unittest.TestCase):
     def test_cloud_workflows_registered(self) -> None:
-        self.assertEqual(len(CLOUD_VIDEO_WORKFLOW_IDS), 26)
+        self.assertEqual(len(CLOUD_VIDEO_WORKFLOW_IDS), 33)
         for workflow_id in CLOUD_VIDEO_WORKFLOW_IDS:
             definition = workflow_for(workflow_id)
             self.assertEqual(definition.executor, "cloud_video")
@@ -102,6 +104,53 @@ class RegistryCloudVideoTests(unittest.TestCase):
             self.assertTrue(definition.cloud_model)
             self.assertTrue(is_cloud_video_workflow(workflow_id))
             self.assertFalse(is_cloud_video_workflow("minimax-h3-t2v"))
+
+    def test_dashscope_wan_workflows_use_registry_options_and_reference_slots(self) -> None:
+        for mode, reference_mode, minimum, maximum, ratio in (
+            ("t2v", "none", 0, 0, "16:9"),
+            ("r2v", "collection", 1, 10, "16:9"),
+            ("fl2v", "keyframes", 2, 2, "adaptive"),
+            ("i2v", "keyframes", 1, 1, "adaptive"),
+        ):
+            with self.subTest(mode=mode):
+                workflow_id = f"cloud-dashscope-wan-{mode}"
+                definition = workflow_for(workflow_id)
+                self.assertEqual(definition.cloud_provider, "dashscope")
+                self.assertEqual(cloud_model_for(workflow_id), DASHSCOPE_WAN_MODEL)
+                self.assertEqual((definition.reference_mode, definition.min_references, definition.max_references),
+                                 (reference_mode, minimum, maximum))
+                defaults = normalize_options(workflow_id, {})
+                self.assertEqual((defaults["aspect_ratio"], defaults["duration"], defaults["resolution"]), (ratio, 5, "720p"))
+                self.assertTrue(defaults["generate_audio"])
+                self.assertGreater(defaults["seed"], 0)
+                options = next(parameter["schema"]["properties"] for parameter in definition.payload()["parameters"]
+                               if parameter["name"] == "options")
+                self.assertEqual({name for name, value in options.items() if value["ui_group"] == "primary"},
+                                 {"aspect_ratio", "duration", "resolution"})
+                self.assertEqual({name for name, value in options.items() if value["ui_group"] == "advanced"},
+                                 {"generate_audio", "seed"})
+                with self.assertRaisesRegex(ValueError, "不能大于 30"):
+                    normalize_options(workflow_id, {"duration": 31})
+        family = next(item for item in director_workflow_families() if item["id"] == "cloud_video:dashscope-wan")
+        self.assertEqual(family["routes"]["i2v"], "cloud-dashscope-wan-i2v")
+
+    def test_dashscope_prime_image_routes(self) -> None:
+        for mode, ref_mode, minimum, maximum in (
+            ("i2v", "keyframes", 1, 1),
+            ("fl2v", "keyframes", 2, 2),
+            ("r2v", "collection", 1, 10),
+        ):
+            with self.subTest(mode=mode):
+                workflow_id = f"cloud-dashscope-wan-prime-{mode}"
+                definition = workflow_for(workflow_id)
+                self.assertEqual(cloud_model_for(workflow_id), DASHSCOPE_WAN_PRIME_MODEL)
+                self.assertEqual((definition.reference_mode, definition.min_references, definition.max_references),
+                                 (ref_mode, minimum, maximum))
+        family = next(item for item in director_workflow_families() if item["id"] == "cloud_video:dashscope-wan-prime")
+        self.assertEqual(family["routes"], {
+            "i2v": "cloud-dashscope-wan-prime-i2v",
+            "r2v": "cloud-dashscope-wan-prime-r2v",
+        })
 
     def test_i2v_reference_slots(self) -> None:
         kling_i2v = workflow_for("cloud-kling-i2v")
@@ -1046,7 +1095,7 @@ class CloudVideoAdapterTests(unittest.TestCase):
                 options={"aspect_ratio": "16:9", "duration": 5, "resolution": "720p"},
             ))
         first = Path(self._tmp_image("wan-conflict.png", "PNG"))
-        with self.assertRaisesRegex(CloudVideoError, "首尾帧与参考图互斥"):
+        with self.assertRaisesRegex(CloudVideoError, "首尾帧与参考图/参考音频互斥"):
             client.submit(_submit_request(
                 model="wan-3.0", first_frame=first, references=[first],
                 options={"aspect_ratio": "16:9", "duration": 5, "resolution": "720p"},
@@ -1263,13 +1312,122 @@ def _submit_request(
     *, model: str = "kling-v1-6", first_frame: Path | None = None, last_frame: Path | None = None,
     references: list[Path] | None = None, options: dict | None = None,
 ):
-    from backend.app.cloud_video.base import CloudVideoSubmitRequest
-
     return CloudVideoSubmitRequest(
         model=model, prompt="一只猫在雪地里奔跑", negative_prompt="低画质",
         first_frame=first_frame, last_frame=last_frame, references=references,
         options=options or {"aspect_ratio": "16:9", "duration": "5"},
     )
+
+
+class DashScopeVideoTests(unittest.TestCase):
+    submit_path = "/api/v1/services/aigc/video-generation/video-synthesis"
+
+    def client(self, session: _FakeSession):
+        return build_adapter("dashscope", base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+                             api_key="dashscope-test-key", session=session)
+
+    def test_async_submit_maps_text_parameters(self) -> None:
+        session = _FakeSession({("post", self.submit_path): _FakeResponse({"output": {"task_id": "wan-task"}})})
+        options = normalize_options("cloud-dashscope-wan-t2v", {
+            "aspect_ratio": "9:16", "resolution": "480p", "duration": 2, "generate_audio": False, "seed": 42,
+        })
+        request = CloudVideoSubmitRequest(model=DASHSCOPE_WAN_MODEL, prompt=" 一只猫散步 ", options=options)
+        self.assertEqual(self.client(session).submit(request), "wan-task")
+        _, url, kwargs = session.calls[0]
+        self.assertEqual(url, f"https://dashscope.aliyuncs.com{self.submit_path}")
+        self.assertEqual(kwargs["headers"]["X-DashScope-Async"], "enable")
+        self.assertFalse(kwargs["allow_redirects"])
+        self.assertEqual(kwargs["json"], {
+            "model": "wan3.0-video",
+            "input": {"prompt": "一只猫散步"},
+            "parameters": {"resolution": "480P", "ratio": "9:16", "duration": 2, "audio": False, "seed": 42},
+        })
+
+    def test_submit_preserves_prime_model_and_image_roles(self) -> None:
+        session = _FakeSession({("post", self.submit_path): _FakeResponse({"output": {"task_id": "prime-task"}})})
+        with tempfile.TemporaryDirectory() as directory:
+            first = Path(directory) / "first.png"
+            last = Path(directory) / "last.png"
+            Image.new("RGB", (256, 256), "red").save(first)
+            Image.new("RGB", (256, 256), "blue").save(last)
+            for kind, media, roles in (
+                ("i2v", {"first_frame": first}, ["first_frame"]),
+                ("fl2v", {"first_frame": first, "last_frame": last}, ["first_frame", "last_frame"]),
+                ("r2v", {"references": [first, last]}, ["reference_image", "reference_image"]),
+            ):
+                with self.subTest(kind=kind):
+                    mode = f"cloud-dashscope-wan-prime-{kind}"
+                    request = CloudVideoSubmitRequest(
+                        model=cloud_model_for(mode), prompt="保持画面连续",
+                        options=normalize_options(mode, {"aspect_ratio": "16:9", "duration": 5}), **media,
+                    )
+                    self.assertEqual(self.client(session).submit(request), "prime-task")
+                    body = session.calls[-1][2]["json"]
+                    self.assertEqual(body["model"], "wan3.0-video-prime")
+                    self.assertEqual([image["type"] for image in body["input"]["media"]], roles)
+
+    def test_images_use_ordered_roles_and_native_reference_tokens(self) -> None:
+        session = _FakeSession({("post", self.submit_path): _FakeResponse({"output": {"task_id": "wan-task"}})})
+        with tempfile.TemporaryDirectory() as directory:
+            first, last = (Path(directory) / name for name in ("first.png", "last.png"))
+            Image.new("RGBA", (240, 300), (0, 0, 0, 0)).save(first)
+            Image.new("RGB", (240, 300), "red").save(last)
+            for mode, media, roles in (
+                ("i2v", {"first_frame": first}, ["first_frame"]),
+                ("fl2v", {"first_frame": first, "last_frame": last}, ["first_frame", "last_frame"]),
+                ("r2v", {"references": [last, first]}, ["reference_image", "reference_image"]),
+            ):
+                with self.subTest(mode=mode):
+                    prompt = "<Picture 1> 接近 <Picture 2>" if mode == "r2v" else "相机拉远"
+                    options = normalize_options(f"cloud-dashscope-wan-{mode}", {})
+                    request = CloudVideoSubmitRequest(model=DASHSCOPE_WAN_MODEL, prompt=prompt, options=options, **media)
+                    self.client(session).submit(request)
+                    body = session.calls[-1][2]["json"]
+                    self.assertEqual([item["type"] for item in body["input"]["media"]], roles)
+                    for item in body["input"]["media"]:
+                        self.assertTrue(item["url"].startswith("data:image/jpeg;base64,/9j/"))
+                    if mode == "r2v":
+                        self.assertEqual(body["input"]["prompt"], "图1 接近 图2")
+                        self.assertNotEqual(body["input"]["media"][0]["url"], body["input"]["media"][1]["url"])
+            with self.assertRaisesRegex(CloudVideoError, "同时提供首帧"):
+                self.client(session).submit(CloudVideoSubmitRequest(
+                    model=DASHSCOPE_WAN_MODEL, prompt="拉远", last_frame=last,
+                ))
+
+    def test_poll_reads_success_and_failure_from_output(self) -> None:
+        video_url = "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/path/video.mp4?expires=1"
+        session = _FakeSession({
+            ("get", "/api/v1/tasks/done"): _FakeResponse({"output": {"task_status": "SUCCEEDED", "video_url": video_url}}),
+            ("get", "/api/v1/tasks/bad"): _FakeResponse({"output": {"task_status": "FAILED", "message": "素材不符合要求"}}),
+            ("get", "/api/v1/tasks/live"): _FakeResponse({"output": {"task_status": "RUNNING"}}),
+        })
+        client = self.client(session)
+        done = client.poll("done")
+        self.assertEqual((done.status, done.progress, done.video_urls), ("completed", 100, [video_url]))
+        failure = client.poll("bad")
+        self.assertEqual((failure.status, failure.message), ("failed", "素材不符合要求"))
+        self.assertEqual(client.poll("live").status, "active")
+
+    def test_probe_distinguishes_missing_authorization_from_authentication_failure(self) -> None:
+        route = ("get", "/api/v1/models/permissions")
+        session = _FakeSession({route: _FakeResponse({"success": True, "output": {"permissions": []}})})
+        self.assertIn("暂未查到", self.client(session).test_connection())
+        self.assertEqual(session.calls[0][2]["params"]["model"], "wan3.0-video")
+        session.routes[route] = _FakeResponse({"code": "InvalidApiKey", "message": "invalid"}, status_code=401)
+        with self.assertRaisesRegex(CloudVideoError, "API Key.*InvalidApiKey"):
+            self.client(session).test_connection()
+
+    def test_submit_without_a_confirmed_remote_id_is_not_retried(self) -> None:
+        options = normalize_options("cloud-dashscope-wan-t2v", {})
+        request = CloudVideoSubmitRequest(model=DASHSCOPE_WAN_MODEL, prompt="拉远", options=options)
+        session = MagicMock()
+        session.post.side_effect = RequestsConnectionError("server disconnected")
+        with self.assertRaises(CloudVideoUncertainSubmitError):
+            self.client(session).submit(request)
+        session.post.assert_called_once()
+        missing_id = _FakeSession({("post", self.submit_path): _FakeResponse({"output": {}})})
+        with self.assertRaises(CloudVideoUncertainSubmitError):
+            self.client(missing_id).submit(request)
 
 
 class CloudVideoServiceTests(unittest.TestCase):
@@ -1313,11 +1471,47 @@ class CloudVideoServiceTests(unittest.TestCase):
         service = CloudVideoService.configure(self.store, self.key, None)
         configs = service.public_configs()
         self.assertEqual(
-            [item["provider_key"] for item in configs], ["kling", "jimeng", "hailuo", "scnet", "grs", "minimax"],
+            [item["provider_key"] for item in configs], ["kling", "jimeng", "hailuo", "scnet", "grs", "minimax", "dashscope"],
         )
         for item in configs:
             self.assertIn("available", item)
             self.assertIn("unavailable_reason", item)
+
+    def test_dashscope_reuses_active_and_archived_llm_keys_for_the_same_host(self) -> None:
+        service = CloudVideoService(self.store, self.key, None)
+        workspace = "https://workspace-test.cn-beijing.maas.aliyuncs.com"
+        compatible = f"{workspace}/compatible-mode/v1"
+        llm_key = "saved-llm-secret"
+        encrypted = service.credentials.encrypt(llm_key)
+        self.store.update_llm_settings(base_url=compatible, api_key_encrypted=encrypted)
+        config = service.update_provider("dashscope", {"enabled": True, "reuse_llm_api_key": True})
+        self.assertTrue(config["available"])
+        self.assertEqual(config["api_key_source"], "llm")
+        self.assertEqual(config["effective_base_url"], f"{workspace}/api/v1")
+        self.assertNotIn(llm_key, json.dumps(config))
+        saved = self.store.get_cloud_video_settings("dashscope")
+        self.assertIsNone(saved["api_key_encrypted"])
+        self.assertEqual(saved["base_url"], f"{workspace}/api/v1")
+        self.assertEqual(service.client("dashscope").api_key, llm_key)
+
+        self.store.upsert_llm_endpoint_credential(compatible, encrypted, "qwen-plus")
+        self.store.update_llm_settings(base_url="https://other.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+                                       api_key_encrypted=service.credentials.encrypt("other-key"))
+        self.assertEqual(service.client("dashscope").api_key, llm_key)
+        self.assertEqual(service.client("dashscope", base_url="https://dashscope.aliyuncs.com").api_key, "")
+        with self.assertRaisesRegex(CloudVideoError, "官方 DashScope"):
+            service.client("dashscope", base_url="https://dashscope.aliyuncs.com.example.test/api/v1")
+
+    def test_dashscope_dedicated_key_can_be_replaced_by_llm_reuse(self) -> None:
+        service = CloudVideoService(self.store, self.key, None)
+        self.store.update_llm_settings(base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+                                       api_key_encrypted=service.credentials.encrypt("llm-secret"))
+        config = service.update_provider("dashscope", {"api_key": "video-secret", "reuse_llm_api_key": False})
+        self.assertEqual(config["api_key_source"], "cloud_video")
+        self.assertEqual(service.client("dashscope").api_key, "video-secret")
+        self.assertEqual(service.client("dashscope", reuse_llm_api_key=True).api_key, "llm-secret")
+        self.assertEqual(service.update_provider("dashscope", {"reuse_llm_api_key": True})["api_key_source"], "llm")
+        self.assertEqual(service.client("dashscope").api_key, "llm-secret")
 
     def test_test_provider_writes_last_test(self) -> None:
         service = CloudVideoService.configure(self.store, self.key, None)
@@ -1349,7 +1543,7 @@ class _StubCloudVideoService:
     def __init__(self, *, fail_submit: bool = False) -> None:
         self.fail_submit = fail_submit
 
-    def availability(self, provider_key: str):
+    def availability(self, provider_key: str, *, api_key: str | None = None):
         return True, None
 
     def submit_generation(self, provider_key: str, **kwargs):
@@ -1357,7 +1551,7 @@ class _StubCloudVideoService:
             raise CloudVideoUncertainSubmitError(with_cloud_video_billing_caution("提交已发出但等待响应超时"))
         return "remote-123"
 
-    def resume_snapshot(self, provider_key: str, remote_task_id: str) -> CloudTaskSnapshot:
+    def resume_snapshot(self, provider_key: str, remote_task_id: str, **_kwargs) -> CloudTaskSnapshot:
         return CloudTaskSnapshot(
             status="completed", video_urls=["https://cdn/fake.mp4"], remote_status="succeed",
         )
@@ -1401,6 +1595,24 @@ class WorkerCloudVideoTests(unittest.TestCase):
         self.assertEqual(item["outputs"][0]["kind"], "video")
         self.assertEqual(stub.downloaded_filename, "kling_remote-123.mp4")
 
+    def test_dashscope_wan_job_keeps_effective_options_and_output(self) -> None:
+        mode = "cloud-dashscope-wan-t2v"
+        job_id = str(uuid.uuid4())
+        submitted = {"duration": 7, "seed": 42, "generate_audio": False}
+        options = normalize_options(mode, submitted)
+        self.store.create(job_id, mode, "猫在雪地里跑", "", None, [], options, submitted_options=submitted)
+        generation_id = self.store.get(job_id)["rounds"][-1]["generation_items"][0]["id"]
+        stub = _StubCloudVideoService()
+        with patch.object(worker_module.CloudVideoService, "instance", return_value=stub):
+            self._run(self.worker.execute_cloud_video(generation_id))
+
+        job_round = self.store.get(job_id)["rounds"][-1]
+        self.assertEqual(job_round["options"], options)
+        generation = job_round["generation_items"][0]
+        self.assertEqual(generation["status"], JobStatus.SUCCEEDED.value)
+        self.assertEqual(generation["remote_task_id"], "remote-123")
+        self.assertTrue(generation["outputs"][0]["path"].endswith("dashscope_remote-123.mp4"))
+
     def test_execute_cloud_video_uncertain_submit_interrupted(self) -> None:
         job_id, item_id = self._create_job("cloud-kling-t2v")
         stub = _StubCloudVideoService(fail_submit=True)
@@ -1416,7 +1628,7 @@ class WorkerCloudVideoTests(unittest.TestCase):
     def test_execute_cloud_video_service_unavailable(self) -> None:
         job_id, item_id = self._create_job("cloud-hailuo-t2v")
         stub = _StubCloudVideoService()
-        stub.availability = lambda provider_key: (False, "「海螺 Hailuo（MiniMax）」尚未在管理设置中启用。")
+        stub.availability = lambda provider_key, *, api_key=None: (False, "「海螺 Hailuo（MiniMax）」尚未在管理设置中启用。")
         with patch.object(worker_module, "CloudVideoService") as service_class:
             service_class.instance.return_value = stub
             self._run(self.worker.execute_cloud_video(item_id))

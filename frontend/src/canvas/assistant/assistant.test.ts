@@ -120,6 +120,38 @@ describe("applyAssistantProposalOps", () => {
     expect(edgesRef.current[0].target).toBe(nodesRef.current[1].id)
   })
 
+  it("创建造型工作台：应用后回调打开工作台", async () => {
+    const { ctx, nodesRef } = makeContext([], [])
+    const openStyling = vi.fn()
+    ctx.openStylingWorkbench = openStyling
+    const ops: CanvasAssistantOp[] = [{ op: "create_styling", ref: "n1", label: "秋日造型", op_index: 1 }]
+    const result = await applyAssistantProposalOps(ops, ctx)
+    expect(result.applied).toBe(1)
+    expect(result.failed).toHaveLength(0)
+    expect(nodesRef.current).toHaveLength(1)
+    expect(nodesRef.current[0].type).toBe("styling")
+    expect(nodesRef.current[0].data.label).toBe("秋日造型")
+    expect(openStyling).toHaveBeenCalledTimes(1)
+    expect(openStyling).toHaveBeenCalledWith(nodesRef.current[0].id)
+    expect(result.created_node_ids).toEqual([nodesRef.current[0].id])
+  })
+
+  it("造型节点连线规则：不能作为生成器参考，也不接受连入", async () => {
+    const { ctx, edgesRef } = makeContext([], [{ id: "wf-x", name: "测试工作流", media_type: "image" } as unknown as CanvasWorkflowMode])
+    const ops: CanvasAssistantOp[] = [
+      { op: "create_styling", ref: "n1", op_index: 1 },
+      { op: "create_generator", ref: "n2", workflow_id: "wf-x", prompt: "p", op_index: 2 },
+      { op: "connect", ref: "c1", source_ref: "n1", target_ref: "n2", op_index: 3 },
+      { op: "create_text", ref: "n3", text: "x", op_index: 4 },
+      { op: "connect", ref: "c2", source_ref: "n3", target_ref: "n1", op_index: 5 },
+    ]
+    const result = await applyAssistantProposalOps(ops, ctx)
+    expect(result.applied).toBe(3)
+    expect(result.failed).toHaveLength(2)
+    expect(result.failed.map((item) => item.op_index)).toEqual([3, 5])
+    expect(edgesRef.current).toHaveLength(0)
+  })
+
   it("同一提案给长正文和不同比例的视频框预留互不重叠的位置", async () => {
     const mode: CanvasWorkflowMode = {
       id: "video", name: "视频工作流", media_type: "video",

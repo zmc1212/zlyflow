@@ -48,6 +48,8 @@ export type CanvasMediaPreview = {
 
 export const CanvasMediaPreviewContext = createContext<(preview: CanvasMediaPreview) => void>(() => undefined)
 
+export type CanvasReferenceSource = "upload" | "library" | "canvas" | "gallery"
+
 export type CanvasGeneratorContextValue = {
   modes: CanvasWorkflowMode[]
   modesLoading: boolean
@@ -58,7 +60,7 @@ export type CanvasGeneratorContextValue = {
   referenceCountFor: (nodeId: string) => number
   referencesFor: (nodeId: string) => CanvasNode[]
   chooseReference: (nodeId: string, kind: CanvasReferenceKind, sourceId?: string) => void
-  chooseReferenceSource: (nodeId: string, kind: CanvasReferenceKind, sourceId: string | null, method: "upload" | "library" | "canvas") => void
+  chooseReferenceSource: (nodeId: string, kind: CanvasReferenceKind, sourceId: string | null, method: CanvasReferenceSource) => void
   removeReference: (nodeId: string, sourceId: string) => void
   moveReference: (nodeId: string, sourceId: string, direction: -1 | 1) => void
   promptInfoFor: (nodeId: string) => CanvasGeneratorPromptState
@@ -118,6 +120,26 @@ export const CanvasNodeActionsContext = createContext<CanvasNodeActions>({
   saveCanvas: () => undefined,
   generateAudio: () => undefined,
 })
+
+/** 节点边缘可点击/可拖拽的「+」端口：点击弹出下游（或上游）节点菜单，拖拽走 React Flow 连线。 */
+export function CanvasMenuPort({ nodeId, direction = "out", opensMenu = true }: {
+  nodeId: string
+  direction?: "in" | "out"
+  opensMenu?: boolean
+}) {
+  const { openConnectMenu } = useContext(CanvasNodeActionsContext)
+  const type = direction === "out" ? "source" : "target"
+  return opensMenu ? (
+    <CanvasPort type={type} id={direction} role="button" tabIndex={0} aria-label={direction === "out" ? "添加下游节点" : "添加上游节点"} aria-haspopup="menu"
+      onClick={(event) => { event.stopPropagation(); openConnectMenu(nodeId, event.currentTarget, direction) }}
+      onKeyDown={(event) => {
+        if (event.key !== "Enter" && event.key !== " ") return
+        event.preventDefault()
+        event.stopPropagation()
+        openConnectMenu(nodeId, event.currentTarget, direction)
+      }} />
+  ) : <CanvasPort type={type} id={direction} aria-label={direction === "out" ? "输出" : "输入"} />
+}
 
 export function canvasBranchMenu(onPick: (direction: CanvasBranchDirection) => void) {
   return {

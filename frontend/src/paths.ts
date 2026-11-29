@@ -44,6 +44,7 @@ export const PATHS = {
   adminAccounts: "/admin/accounts",
   adminEnterprises: "/admin/enterprises",
   adminProviders: "/admin/providers",
+  adminLimits: "/admin/limits",
   adminLlm: "/admin/llm",
   adminVlm: "/admin/vlm",
   adminTts: "/admin/tts",
@@ -76,9 +77,9 @@ export const ROUTE_PATTERNS = {
   adminTab: "/admin/:tab",
 } as const
 
-export const ADMIN_TABS = ["accounts", "enterprises", "credits", "providers", "llm", "vlm", "tts", "storage", "mail"] as const
+export const ADMIN_TABS = ["accounts", "enterprises", "credits", "providers", "limits", "llm", "vlm", "tts", "storage", "mail"] as const
 export type AdminTab = (typeof ADMIN_TABS)[number]
-export const SUPER_ADMIN_ONLY_TABS: readonly AdminTab[] = ["providers", "llm", "vlm", "tts", "storage", "mail"]
+export const SUPER_ADMIN_ONLY_TABS: readonly AdminTab[] = ["providers", "limits", "llm", "vlm", "tts", "storage", "mail"]
 
 const AUTH_SCREEN_PATHS = new Set<string>([PATHS.login, PATHS.setup, PATHS.password])
 
@@ -230,7 +231,7 @@ export function adminTabPath(tab: AdminTab) {
 }
 
 export function isAdminTab(value: string | undefined): value is AdminTab {
-  return value === "accounts" || value === "enterprises" || value === "credits" || value === "providers" || value === "llm" || value === "vlm" || value === "tts" || value === "storage" || value === "mail"
+  return value === "accounts" || value === "enterprises" || value === "credits" || value === "providers" || value === "limits" || value === "llm" || value === "vlm" || value === "tts" || value === "storage" || value === "mail"
 }
 
 export function isAdminPath(pathname: string) {

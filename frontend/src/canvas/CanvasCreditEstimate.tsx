@@ -8,10 +8,11 @@ import { requestJson } from "../api"
 import { formatCredits, type CreditEstimate } from "../credits/credits"
 import type { CanvasOptionValue, CanvasWorkflowMode } from "./canvas-generation"
 
-export function CanvasCreditEstimate({ mode, values, referenceCount, authenticated = true }: {
+export function CanvasCreditEstimate({ mode, values, referenceCount, referenceCounts, authenticated = true }: {
   mode: CanvasWorkflowMode | null
   values: Record<string, CanvasOptionValue>
   referenceCount: number
+  referenceCounts?: number[]
   /** 游客（未登录）不预估：estimate 接口需要登录态。 */
   authenticated?: boolean
 }) {
@@ -21,17 +22,25 @@ export function CanvasCreditEstimate({ mode, values, referenceCount, authenticat
     const timer = setTimeout(() => setDebouncedKey(serialized), 450)
     return () => clearTimeout(timer)
   }, [serialized])
-  const estimateQuery = useQuery({
-    queryKey: ["canvas-credits-estimate", mode?.id ?? "", debouncedKey, referenceCount],
-    queryFn: () => requestJson<CreditEstimate>("/api/credits/estimate", {
+  const counts = referenceCounts?.length ? referenceCounts : [referenceCount]
+  const estimateFor = (count: number) => requestJson<CreditEstimate>("/api/credits/estimate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         mode: mode?.id,
         options: JSON.parse(debouncedKey || "{}"),
-        reference_count: referenceCount,
+        reference_count: count,
       }),
-    }),
+  })
+  const estimateQuery = useQuery({
+    queryKey: ["canvas-credits-estimate", mode?.id ?? "", debouncedKey, counts.length === 1 ? counts[0] : counts.join(",")],
+    queryFn: async () => {
+      if (counts.length === 1) return estimateFor(counts[0])
+      const byCount = new Map(await Promise.all([...new Set(counts)].map(async (count) => [count, await estimateFor(count)] as const)))
+      const total = counts.reduce((sum, count) => sum + byCount.get(count)!.credits, 0)
+      const first = byCount.get(counts[0])!
+      return { ...first, credits: total, sufficient: first.balance >= total, breakdown: `${counts.length} 组生成合计，按实际提交计费` }
+    },
     enabled: Boolean(authenticated) && Boolean(mode?.billing?.enabled) && Boolean(debouncedKey),
     staleTime: 1000 * 10,
   })

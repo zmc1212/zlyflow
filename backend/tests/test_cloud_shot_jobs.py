@@ -115,7 +115,7 @@ class CloudShotRunTests(unittest.TestCase):
             calls["submit"][-1]["reference_count"] = len(kwargs.get("references") or [])
             return "remote-1"
 
-        def wait(provider, remote_task_id, *, on_progress=None):
+        def wait(provider, remote_task_id, *, on_progress=None, **_kwargs):
             return SimpleNamespace(
                 status="completed", video_urls=["https://cdn.example.com/out.mp4"],
                 message="", remote_status="succeeded",
@@ -126,7 +126,7 @@ class CloudShotRunTests(unittest.TestCase):
             return {"kind": "video", "path": f"{prefix}/{filename}", "cloud_url": "https://cdn.qiniu.example.com/out.mp4"}
 
         service = SimpleNamespace(
-            availability=lambda provider: (True, None),
+            availability=lambda provider, *, api_key=None: (True, None),
             resource_storage=object(),
             submit_generation=submit,
             wait_for_task=wait,

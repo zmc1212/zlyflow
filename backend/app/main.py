@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
 from threading import Lock
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlencode, urlsplit
 
 import requests
@@ -75,7 +75,7 @@ from .director_project_service import merge_recipe_creative, merge_recipe_execut
 from .director_operations import DirectorOperationService
 from .director_stream import TERMINAL_OPERATION_STATUSES, terminal_event_for_status
 from .grs_provider import GrsProviderService
-from .llm_client import LlmError, LlmUsageCollector, is_upstream_llm_failure
+from .llm_client import LlmError, LlmRateLimitError, LlmUsageCollector, is_upstream_llm_failure
 from .llm_provider import LlmProviderService
 from .profile_avatar import MAX_PROFILE_AVATAR_BYTES, normalize_profile_avatar
 from .zhipu_catalog import model_provider_presets
@@ -123,6 +123,8 @@ from .models import (
     EnterpriseDetailResponse, EnterpriseMemberResponse, EnterpriseCreditTransactionResponse,
     EnterpriseCreditAdjustRequest, EnterpriseMemberBindRequest,
     EnterpriseMemberQuotaRequest, EnterpriseMemberQuotaResponse,
+    EnterpriseByokSettingsResponse, EnterpriseByokUpdateRequest,
+    EnterpriseByokTestRequest, EnterpriseByokTestResponse,
     CanvasProjectCreateRequest, CanvasProjectUpdateRequest, CanvasDraftSaveRequest,
     CanvasLinkedProjectRequest, CanvasProjectCreditStatsRequest,
     CanvasProjectListItem, CanvasProjectResponse, CanvasDraftSaveResponse, CanvasDraftVersionItem,
@@ -132,6 +134,8 @@ from .motion_transfer_media import validate_motion_video
 from .keep_face_restore_workflow import KEEP_MAX_UPLOAD_BYTES, validate_face_restore_sources
 from .scail2_workflow import probe_scail_canvas, resolve_scail_video_options
 from .provider_secret import reveal_secret
+from .caller_context import set_caller as set_caller_context
+from .enterprise_byok import EnterpriseByokService, install_default_service as install_byok_service
 from .enterprise_service import (
     EnterpriseModelForbiddenError,
     ensure_mode_allowed,
@@ -174,8 +178,9 @@ from .media_studio.services.project_detail_service import ProjectDetailService
 from .media_studio.services.project_service import ProjectService
 from .media_studio.services.shot_plan_job_service import ShotPlanJobService
 from .media_studio.services.tts_generation_job_service import TtsGenerationJobService
-from .cloud_video.base import CloudVideoError, cloud_video_provider_keys
+from .cloud_video.base import CloudVideoError, cloud_video_provider_keys, cloud_video_provider_spec
 from .cloud_video_service import CloudVideoService
+from .provider_limits import ProviderLimitManager, ProviderLimitPolicy, install_provider_limits, llm_pool_key
 from .music_job_service import MusicJobService, MusicServiceError
 from .music_chat import MusicChatError, MusicChatNotFoundError, generate_from_proposal, create_chat as create_music_chat_record, send_music_chat_message, stream_music_chat_message
 from .music_lyrics import MusicLyricsBusy, music_lyrics_status, start_music_lyrics
@@ -184,6 +189,7 @@ from .qiniu_provider import QiniuProviderService
 from .request_log import RequestLogMiddleware, write_request_log
 from .mcp_gateway.routes import register_mcp_routes
 from .mcp_gateway.store import McpStore
+from .styling_assets import register_styling_asset_routes
 
 from .resource_storage import ResourceStorage, create_resource_storage, resource_object_url
 from .storage import (
@@ -191,8 +197,10 @@ from .storage import (
     CreditInsufficientError,
     DirectorProjectConflictError,
     FINISHED_STATUSES,
+    JOB_ORIGINS,
     JobStore,
     elapsed_ms_between,
+    normalize_job_origin,
 )
 from .credit_report import build_usage_report, resolve_range
 from .credit_service import (
@@ -227,11 +235,14 @@ from .workflow_registry import (
     AUDIO_REFERENCE_SUFFIXES, AVATAR_MAX_SCENE_SECONDS, CLOUD_PRICING_PROVIDERS, GRS_WAN_MAX_AUDIO_SECONDS,
     GRS_WAN_MAX_VIDEO_SECONDS, LIPSYNC_SOURCE_MAX_SECONDS, LIPSYNC_SOURCE_MIN_SECONDS, WORKFLOWS,
     apply_billing_option_hints,
+    dashscope_profile_for_workflow, dashscope_video_durations, dashscope_video_pricing_specs,
+    dashscope_workflow_pricing_ready, enabled_dashscope_video_workflows,
     comfy_ram_total_bytes, is_cloud_video_workflow, is_composite_image_workflow, is_depth_workflow,
     is_grs_image_workflow, is_lip_sync_workflow, is_local_comfy_job,
     is_motion_ref_video_workflow, is_relayvsr_upscale_workflow, is_seedvr2_upscale_workflow,
     is_upscale_workflow, normalize_options, option_visible, quality_for_megapixels, set_catalog_lookup,
     reference_media_kind, set_hardware_profile_resolver, validate_option_relationships, validate_references, workflow_for,
+    set_dashscope_models_lookup,
 )
 
 
@@ -420,6 +431,8 @@ def browser_direct_view_url(source_info: dict) -> str:
 
 def raise_as_llm_http(error: BaseException) -> None:
     """Map LLM client failures to HTTP errors, keeping the upstream log in detail."""
+    if isinstance(error, LlmRateLimitError):
+        raise error
     if isinstance(error, requests.exceptions.RequestException):
         raise HTTPException(status_code=502, detail=f"大模型网络异常：{error}") from error
     if isinstance(error, LlmError):
@@ -428,14 +441,18 @@ def raise_as_llm_http(error: BaseException) -> None:
     raise HTTPException(status_code=400, detail=str(error)) from error
 
 
-def current_user(
+async def current_user(
     request: Request,
     token: Annotated[str | None, Security(session_cookie_scheme)],
 ) -> dict:
+    # async 依赖在请求任务上下文中执行：BYOK 的调用方身份 contextvar 必须在这里
+    # 设置才能对 handler 及其 asyncio.to_thread / create_task 后代可见。
+    # 若改为同步依赖，FastAPI 会把它丢进线程池，set_caller 的修改不会回传主任务。
     user = app.state.auth_store.user_for_session(token)
     if user is None:
         raise HTTPException(status_code=401, detail="请先登录")
     request.state.session_token = token
+    set_caller_context(user["id"])
     return user
 
 
@@ -905,6 +922,8 @@ async def lifespan(app: FastAPI):
     auth_store = AuthStore(database)
     store = JobStore(database)
     app.state.mcp_store = McpStore(database)
+    enterprise_byok = EnterpriseByokService(store, settings.credential_key)
+    install_byok_service(enterprise_byok)
     qiniu_provider = QiniuProviderService(store, settings.credential_key)
     resource_storage = qiniu_provider.enabled_storage() or create_resource_storage(settings.resource_provider, settings.staging_dir)
     grs_provider = GrsProviderService(store, settings.credential_key)
@@ -937,6 +956,7 @@ async def lifespan(app: FastAPI):
     set_hardware_profile_resolver(resolve_hardware_profile)
     app.state.auth_store = auth_store
     app.state.store = store
+    app.state.enterprise_byok = enterprise_byok
     app.state.credits = CreditService(store)
     app.state.library_cache = EpochCache(max_entries=16)
     app.state.media_index = MediaOutputIndex(store)
@@ -952,7 +972,10 @@ async def lifespan(app: FastAPI):
     app.state.comfy_provider = comfy_provider
     MusicJobService.configure(store, settings.credential_key, resource_storage)
     app.state.music_jobs = MusicJobService
-    CloudVideoService.configure(store, settings.credential_key, resource_storage)
+    app.state.provider_limits = ProviderLimitManager(store, default_video_inflight=settings.cloud_video_max_concurrency)
+    previous_provider_limits = install_provider_limits(app.state.provider_limits)
+    cloud_video_service = CloudVideoService.configure(store, settings.credential_key, resource_storage)
+    set_dashscope_models_lookup(cloud_video_service.enabled_dashscope_video_models)
     app.state.cloud_video = CloudVideoService
     app.state.worker = worker
     director_operations = DirectorOperationService(
@@ -990,7 +1013,7 @@ async def lifespan(app: FastAPI):
         if is_grs_image_workflow(definition.id):
             return app.state.grs_provider.availability(definition.id)
         if is_cloud_video_workflow(definition.id):
-            return _cloud_provider_availability(definition.cloud_provider)
+            return _cloud_provider_availability(definition.cloud_provider, definition.id)
         return True, None
 
     def canvas_library_entries(owner: str) -> list:
@@ -1005,13 +1028,20 @@ async def lifespan(app: FastAPI):
     app.state.canvas_assistant.recover()
     app.state.script_diagnosis = DiagnosisService(store, llm_provider)
     app.state.script_diagnosis.repo.recover()
-    await worker.start()
-    async with app.state.mcp_prepare_transport().run():
-        yield
-    app.state.script_diagnosis.stop()
-    set_catalog_lookup(None)
-    await director_operations.stop()
-    await worker.stop()
+    try:
+        await worker.start()
+        async with app.state.mcp_prepare_transport().run():
+            yield
+    finally:
+        try:
+            app.state.script_diagnosis.stop()
+            set_catalog_lookup(None)
+            set_dashscope_models_lookup(None)
+            await director_operations.stop()
+            await worker.stop()
+            cloud_video_service.shutdown_video_capacity()
+        finally:
+            install_provider_limits(previous_provider_limits)
 
 
 
@@ -1069,6 +1099,7 @@ register_showcase_routes(
 )
 register_assistant_routes(app, current_user=current_user, mutating_user=mutating_user)
 register_canvas_assistant_routes(app, current_user=current_user, mutating_user=mutating_user)
+register_styling_asset_routes(app, current_user=current_user, root=settings.styling_assets_dir)
 register_diagnosis_routes(app, current_user=current_user, mutating_user=mutating_user)
 app.add_middleware(RequestLogMiddleware)
 
@@ -1092,6 +1123,12 @@ async def request_validation_log(request: Request, exc: RequestValidationError) 
 async def enterprise_model_forbidden(request: Request, exc: EnterpriseModelForbiddenError) -> JSONResponse:
     """企业模型访问策略拦截（任务提交 / LLM·VLM 调用 / 导演台链路）统一转 403。"""
     return JSONResponse(status_code=403, content={"detail": str(exc)})
+
+
+@app.exception_handler(LlmRateLimitError)
+async def llm_rate_limited(_: Request, exc: LlmRateLimitError) -> JSONResponse:
+    headers = {"Retry-After": str(max(1, math.ceil(exc.retry_after)))} if exc.retry_after is not None else None
+    return JSONResponse(status_code=429, content={"detail": str(exc)}, headers=headers)
 
 
 def public_openapi() -> dict:
@@ -1648,12 +1685,17 @@ def health() -> dict:
     }
 
 
-def _cloud_provider_availability(provider: str | None) -> tuple[bool, str | None]:
-    """云端视频供应商可用性：未初始化/未启用/缺 Key 时返回可读原因。"""
+def _cloud_provider_availability(
+    provider: str | None, workflow_id: str | None = None, *, api_key: str | None = None,
+) -> tuple[bool, str | None]:
+    """云端视频供应商可用性：未初始化/未启用/缺 Key 时返回可读原因；api_key 为企业 BYOK 覆盖。"""
     available, reason = False, "云端视频服务尚未初始化。"
     if provider and hasattr(app.state, "cloud_video"):
         try:
-            available, reason = CloudVideoService.instance().availability(provider)
+            service = CloudVideoService.instance()
+            if workflow_id is None or not dashscope_profile_for_workflow(workflow_id):
+                return service.availability(provider, api_key=api_key)
+            return service.workflow_availability(provider, workflow_id, api_key=api_key)
         except CloudVideoError as error:
             available, reason = False, str(error)
     return available, reason
@@ -1686,7 +1728,7 @@ def mode_payload(definition) -> dict:
         payload["available"] = available
         payload["unavailable_reason"] = reason
     elif is_cloud_video_workflow(definition.id):
-        available, reason = _cloud_provider_availability(definition.cloud_provider)
+        available, reason = _cloud_provider_availability(definition.cloud_provider, definition.id)
         payload["available"] = available
         payload["unavailable_reason"] = reason
     return _attach_billing(payload, definition)
@@ -1705,7 +1747,7 @@ def listed_workflows():
     if hasattr(app.state, "grs_provider"):
         image_workflows = app.state.grs_provider.enabled_image_workflows()
     visible = [item for item in WORKFLOWS if not item.hidden_from_catalog]
-    return [*image_workflows, *visible]
+    return [*image_workflows, *visible, *enabled_dashscope_video_workflows()]
 
 
 @app.get("/api/modes", response_model=ModesResponse, tags=["工作流"], summary="获取工作流注册表")
@@ -1824,13 +1866,15 @@ def cloud_video_pricing() -> dict:
     """
     credits = getattr(app.state, "credits", None)
     providers: list[dict] = []
-    for spec in CLOUD_PRICING_PROVIDERS:
+    dynamic_workflows = enabled_dashscope_video_workflows()
+    for spec in (*CLOUD_PRICING_PROVIDERS, *dashscope_video_pricing_specs(dynamic_workflows)):
         try:
             definition = workflow_for(spec["workflow_id"])
         except KeyError:
             continue
         billing = credits.billing_info(definition.id) if credits is not None else None
-        if billing is None:
+        profile = dashscope_profile_for_workflow(definition.id)
+        if billing is None or not dashscope_workflow_pricing_ready(definition.id, billing):
             continue
         units = billing.get("resolved_unit_by_variant") or {}
         native_prices = billing.get("native_variant_prices") or {}
@@ -1843,16 +1887,23 @@ def cloud_video_pricing() -> dict:
                 variant = (
                     f"{model['key']}:{value}" if spec.get("variant_by") == "model:resolution" else value
                 )
+                if model.get("audio_price_suffix"):
+                    variant = f"{value}:{model['audio_price_suffix']}"
                 per_second = int(units.get(variant) or 0)
                 if per_second <= 0:
                     continue
+                durations = dashscope_video_durations(profile, value) if profile else None
+                duration_meta = {"duration_min": min(durations), "duration_max": max(durations)} if durations else {}
+                if durations and len(durations) != max(durations) - min(durations) + 1:
+                    duration_meta["duration_choices"] = list(durations)
                 resolutions.append({
                     "value": value,
                     "label": value,
                     "credits_per_second": per_second,
                     "native_price_per_second": native_prices.get(variant),
-                    "credits_5s": per_second * 5,
-                    "credits_10s": per_second * 10,
+                    "credits_5s": per_second * 5 if durations is None or 5 in durations else None,
+                    "credits_10s": per_second * 10 if durations is None or 10 in durations else None,
+                    **duration_meta,
                 })
             if not resolutions:
                 continue
@@ -1871,7 +1922,8 @@ def cloud_video_pricing() -> dict:
             })
         if not models:
             continue
-        available, reason = _cloud_provider_availability(spec.get("provider_key", spec["key"]))
+        available, reason = _cloud_provider_availability(spec.get("provider_key", spec["key"]), definition.id)
+        workflows = [definition] if profile else [item for item in WORKFLOWS if item.cloud_family == spec["family"]]
         providers.append({
             "key": spec["key"],
             "label": spec["label"],
@@ -1879,7 +1931,8 @@ def cloud_video_pricing() -> dict:
             "description": spec["description"],
             "available": available,
             "unavailable_reason": reason,
-            "workflow_ids": [item.id for item in WORKFLOWS if item.cloud_family == spec["family"]],
+            "workflow_ids": [item.id for item in workflows],
+            "max_reference_images": max((item.max_references for item in workflows), default=0),
             "modes": list(spec["modes"]),
             "models": models,
             "input_image_free_quota": free_quota,
@@ -1945,25 +1998,31 @@ def estimate_credits(payload: CreditEstimateRequest, user: Annotated[dict, Depen
         options = payload.options or {}
     if payload.input_video_seconds > 0:
         options = {**options, "input_video_seconds": payload.input_video_seconds}
+    byok_active = False
+    if is_cloud_video_workflow(payload.mode):
+        from .enterprise_byok import default_service as byok_default_service
+
+        byok_service = byok_default_service()
+        byok_active = bool(byok_service and byok_service.is_active_for_user(user["id"], "video"))
     estimate = app.state.credits.estimate_job(
         payload.mode, options, reference_counts=[payload.reference_count],
     )
     # 企业成员展示企业钱包余额（提交时实际扣费来源），保证「余额是否充足」预判正确。
     account = app.state.store.billing_account_snapshot(user["id"])
     balance = int(account.get("balance") or 0)
-    credits = int(estimate.get("credits") or 0)
+    credits = 0 if byok_active else int(estimate.get("credits") or 0)
     return {
         "mode": payload.mode,
         "credits": credits,
         "unit_credits": int(estimate.get("unit_credits") or 0),
         "items": int(estimate.get("items") or 0),
-        "breakdown": estimate.get("breakdown") or "",
+        "breakdown": "企业自有 Key 生成，不消耗积分" if byok_active else (estimate.get("breakdown") or ""),
         "input_image_credits": int(estimate.get("input_image_credits") or 0),
         "input_image_count": int(estimate.get("input_image_count") or 0),
         "input_image_unit_credits": int(estimate.get("input_image_unit_credits") or 0),
         "price_key": estimate.get("price_key"),
         "balance": balance,
-        "sufficient": balance >= credits,
+        "sufficient": True if byok_active else balance >= credits,
     }
 
 
@@ -2584,6 +2643,129 @@ def admin_update_enterprise_policies(
     }
 
 
+def _enterprise_byok_service() -> EnterpriseByokService:
+    service = getattr(app.state, "enterprise_byok", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="企业自有 Key 服务尚未初始化，请重启工作台后端")
+    return service
+
+
+@app.get(
+    "/api/admin/enterprises/{enterprise_id}/byok",
+    response_model=EnterpriseByokSettingsResponse,
+    tags=["管理后台"], summary="获取企业 BYOK（自带 Key）配置（Key 只回掩码）",
+)
+def get_enterprise_byok(
+    enterprise_id: Annotated[str, ApiPath(description="企业 ID")],
+    _: Annotated[dict, Depends(admin_user)],
+) -> dict:
+    _enterprise_or_404(enterprise_id)
+    return _enterprise_byok_service().public_settings(enterprise_id)
+
+
+@app.put(
+    "/api/admin/enterprises/{enterprise_id}/byok",
+    response_model=EnterpriseByokSettingsResponse,
+    tags=["管理后台"], summary="更新企业 BYOK 配置（api_key 缺省=保留，空串=清除）",
+)
+def update_enterprise_byok(
+    enterprise_id: Annotated[str, ApiPath(description="企业 ID")],
+    payload: EnterpriseByokUpdateRequest, request: Request,
+    user: Annotated[dict, Depends(mutating_admin_user)],
+) -> dict:
+    _enterprise_or_404(enterprise_id)
+    service = _enterprise_byok_service()
+    changed: list[str] = []
+    try:
+        for channel, item in payload.channels.items():
+            config = service.save_channel(
+                enterprise_id, channel,
+                enabled=item.enabled, base_url=item.base_url, model=item.model,
+                api_key=item.api_key if item.api_key is not None else "__keep__",
+            )
+            changed.append(
+                f"{channel}: {'启用' if config.get('enabled') else '停用'}"
+                + ("，Key 已更新" if item.api_key else ("，Key 已清除" if item.api_key == "" else ""))
+                + (f"，端点={config.get('base_url') or '-'}" if channel == "llm" else ""),
+            )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    app.state.auth_store.audit(
+        "update_enterprise_byok", "enterprise", actor_user_id=user["id"], target_id=enterprise_id,
+        detail="; ".join(changed), ip_address=client_ip(request),
+    )
+    return service.public_settings(enterprise_id)
+
+
+@app.post(
+    "/api/admin/enterprises/{enterprise_id}/byok/{channel}/test",
+    response_model=EnterpriseByokTestResponse,
+    tags=["管理后台"], summary="测试企业 BYOK 连通性",
+)
+async def test_enterprise_byok(
+    enterprise_id: Annotated[str, ApiPath(description="企业 ID")],
+    channel: Annotated[str, ApiPath(description="BYOK 渠道：llm（大模型）或 video（云端视频）")],
+    payload: EnterpriseByokTestRequest | None,
+    request: Request,
+    user: Annotated[dict, Depends(mutating_admin_user)],
+) -> dict:
+    _enterprise_or_404(enterprise_id)
+    service = _enterprise_byok_service()
+    if channel not in {"llm", "video"}:
+        raise HTTPException(status_code=404, detail="未知的 BYOK 渠道")
+    arguments = payload or EnterpriseByokTestRequest()
+    inputs = service.resolve_test_inputs(
+        enterprise_id, channel,
+        submitted_api_key=arguments.api_key, submitted_base_url=arguments.base_url,
+        submitted_model=arguments.model,
+    )
+    ok, message = False, ""
+    try:
+        if channel == "llm":
+            # llm_provider.test 失败时抛异常，走到这里即为成功。
+            result = await asyncio.to_thread(
+                app.state.llm_provider.test,
+                {
+                    "base_url": inputs.get("base_url") or "",
+                    "api_key": inputs.get("api_key") or "",
+                    "model": inputs.get("model") or "",
+                },
+            )
+            ok = True
+            message = str(result.get("last_test_message") or "连接成功")
+        else:
+            # 视频渠道按平台已启用的云厂商逐个用企业 Key 测试，取第一个成功者；
+            # 直接构造 client 而不走 test_provider，避免覆盖平台配置的 last_test_*。
+            attempts = []
+            for key in cloud_video_provider_keys():
+                settings_row = CloudVideoService.instance().provider_settings(key)
+                if not settings_row.get("enabled"):
+                    continue
+                attempts.append(key)
+                try:
+                    client = await asyncio.to_thread(
+                        CloudVideoService.instance().client, key,
+                        api_key=inputs.get("api_key"),
+                    )
+                    reply = await asyncio.to_thread(client.test_connection)
+                    ok, message = True, f"「{key}」连接成功：{str(reply or '')[:120]}"
+                    break
+                except Exception as error:  # noqa: BLE001 — 逐个厂商尝试，失败记录继续
+                    message = f"「{key}」{error}"
+            if not attempts:
+                message = "平台尚未启用任何云端视频供应商，请先在管理设置中启用。"
+    except Exception as error:  # noqa: BLE001 — 测试失败转为 failed 结果而非 500
+        ok, message = False, str(error)
+    service.set_test_result(enterprise_id, channel, ok=ok, message=message)
+    app.state.auth_store.audit(
+        f"test_enterprise_byok_{channel}", "enterprise", actor_user_id=user["id"],
+        target_id=enterprise_id,
+        detail=("ok" if ok else f"failed: {message[:180]}"),
+        ip_address=client_ip(request),
+    )
+    return {"ok": ok, "message": message or None}
+
+
 @app.get("/api/admin/providers/grs", response_model=GrsProviderResponse, tags=["管理后台"])
 def get_grs_provider(_: Annotated[dict, Depends(super_admin_user)]) -> dict:
     return app.state.grs_provider.public_config()
@@ -3127,11 +3309,85 @@ def music_status(user: Annotated[dict, Depends(current_user)]) -> dict:
     return {"configured": config["configured"], "base_url": config["base_url"], "credential_ready": config["credential_ready"]}
 
 
+def provider_limits_payload() -> dict:
+    manager: ProviderLimitManager = app.state.provider_limits
+    policies, runtime = manager.snapshot()
+    pools: dict[tuple[str, str], dict] = {}
+    models: dict[tuple[str, str], set[str]] = {}
+    llm_labels = {
+        "dashscope": "阿里云百炼", "siliconflow": "硅基流动", "modelscope": "魔搭",
+        "deepseek": "DeepSeek", "zhipu": "智谱", "qiniu": "七牛云", "internai": "端砚",
+    }
+
+    def add(pool: str, kind: str, model: str = "", label: str | None = None) -> None:
+        key = (pool, kind)
+        if key not in pools:
+            pools[key] = {"pool": pool, "kind": kind, "label": label or llm_labels.get(pool, pool)}
+            models[key] = set()
+        if model:
+            models[key].add(model)
+
+    for key in cloud_video_provider_keys():
+        add(key, "video", label=cloud_video_provider_spec(key).label)
+    for workflow in (*WORKFLOWS, *enabled_dashscope_video_workflows()):
+        if workflow.cloud_provider and workflow.cloud_model:
+            add(workflow.cloud_provider, "video", workflow.cloud_model)
+
+    store = app.state.store
+    llm_config = store.get_llm_settings()
+    vlm_config = store.get_vlm_settings()
+    llm_url = llm_config.get("base_url") or ""
+    vlm_url = app.state.vlm_provider.base_url(vlm_config)
+    add("dashscope", "llm")
+    if llm_url:
+        pool = llm_pool_key(llm_url)
+        add(pool, "llm", llm_config.get("model") or "")
+        for model in app.state.llm_provider.assistant_models():
+            add(pool, "llm", model)
+    if vlm_url:
+        add(llm_pool_key(vlm_url), "llm", vlm_config.get("model") or "")
+    for settings_row in store.list_llm_endpoint_credentials():
+        if base_url := settings_row.get("base_url"):
+            add(llm_pool_key(base_url), "llm", settings_row.get("model") or "")
+    for row in (*policies, *runtime):
+        add(row["pool"], row["kind"], row["model"])
+    return {
+        "pools": [dict(value, models=sorted(models[key])) for key, value in pools.items()],
+        "policies": policies,
+        "runtime": runtime,
+    }
+
+
+@app.get("/api/admin/providers/limits", tags=["管理后台"], summary="获取供应商限流配置与状态")
+def get_provider_limit_settings(_: Annotated[dict, Depends(super_admin_user)]) -> dict:
+    return provider_limits_payload()
+
+
+@app.patch("/api/admin/providers/limits", tags=["管理后台"], summary="更新供应商或模型限流配置")
+def update_provider_limit_settings(
+    payload: ProviderLimitPolicy,
+    request: Request,
+    user: Annotated[dict, Depends(mutating_super_admin_user)],
+) -> dict:
+    if not any(
+        scope["pool"] == payload.pool and scope["kind"] == payload.kind
+        for scope in provider_limits_payload()["pools"]
+    ):
+        raise HTTPException(status_code=404, detail="供应商限流范围不存在")
+    app.state.provider_limits.save(payload)
+    app.state.auth_store.audit(
+        "update_provider_limits", "provider", actor_user_id=user["id"],
+        target_id=f"{payload.kind}:{payload.pool}", ip_address=client_ip(request),
+        detail=payload.model_dump_json(exclude={"pool", "kind"}, exclude_none=True),
+    )
+    return provider_limits_payload()
+
+
 @app.get(
     "/api/admin/providers/cloud-video",
     response_model=list[CloudVideoProviderResponse],
     tags=["管理后台"],
-    summary="获取云端视频供应商配置列表（可灵/方舟/海螺/超算互联网）",
+    summary="获取云端视频供应商配置列表",
 )
 def get_cloud_video_providers(_: Annotated[dict, Depends(super_admin_user)]) -> list[dict]:
     return CloudVideoService.instance().public_configs()
@@ -3144,7 +3400,7 @@ def get_cloud_video_providers(_: Annotated[dict, Depends(super_admin_user)]) -> 
     summary="更新云端视频供应商配置",
 )
 def update_cloud_video_provider(
-    provider_key: Annotated[str, ApiPath(description="云端视频供应商标识（kling / jimeng / hailuo / scnet）")],
+    provider_key: Annotated[str, ApiPath(description="云端视频供应商标识（如 dashscope）")],
     payload: CloudVideoProviderUpdateRequest,
     request: Request,
     user: Annotated[dict, Depends(mutating_super_admin_user)],
@@ -3169,7 +3425,7 @@ def update_cloud_video_provider(
     summary="测试云端视频供应商连接",
 )
 async def test_cloud_video_provider(
-    provider_key: Annotated[str, ApiPath(description="云端视频供应商标识（kling / jimeng / hailuo / scnet）")],
+    provider_key: Annotated[str, ApiPath(description="云端视频供应商标识（如 dashscope）")],
     request: Request,
     user: Annotated[dict, Depends(mutating_super_admin_user)],
     payload: CloudVideoProviderTestRequest | None = None,
@@ -3181,6 +3437,7 @@ async def test_cloud_video_provider(
         result = await asyncio.to_thread(
             CloudVideoService.instance().test_provider, provider_key,
             base_url=arguments.base_url, api_key=arguments.api_key, api_secret=arguments.api_secret,
+            reuse_llm_api_key=arguments.reuse_llm_api_key,
         )
     except Exception as error:
         app.state.auth_store.audit(
@@ -3191,6 +3448,119 @@ async def test_cloud_video_provider(
     app.state.auth_store.audit(
         "test_cloud_video_provider", "provider", actor_user_id=user["id"],
         target_id=f"cloud-video:{provider_key}", ip_address=client_ip(request),
+    )
+    return result
+
+
+def _dashscope_catalog_before_enable(connection: Any, model_id: str, prices: list[dict[str, Any]]) -> None:
+    """在目录启用事务中校验并初始化该模型的计费规则。
+
+    工作流注册表负责模型能力与官方价格分档，本层只负责把回调接入目录事务。
+    动态目录未接入注册表模板或价格不完整时，整个启用操作回滚。
+    """
+    try:
+        from .workflow_registry import ensure_dashscope_video_price_rules
+    except ImportError as error:  # pragma: no cover - rolling deployments
+        raise ValueError("百炼视频模型注册表尚未提供计费规则检查") from error
+    if not prices:
+        raise ValueError("该模型的上游目录没有返回已核对的官方计费分档，不能启用")
+    ensure_dashscope_video_price_rules(connection, model_id, prices)
+
+
+def _dashscope_catalog_public_error(error: Exception, action: str) -> str:
+    """给目录管理页返回可操作提示，不把数据库/驱动原始异常透出。"""
+    if isinstance(error, (ValueError, TypeError)):
+        return str(error)[:500] or f"{action}失败。"
+    return f"{action}失败，请稍后重试并检查服务日志。"
+
+
+@app.get(
+    "/api/admin/providers/cloud-video/dashscope/models",
+    tags=["管理后台"],
+    summary="获取百炼视频模型目录",
+)
+def get_dashscope_video_models(
+    _: Annotated[dict, Depends(super_admin_user)],
+    include_history: bool = Query(default=False, description="是否附带每个模型最近的同步快照"),
+    limit: int = Query(default=1000, ge=1, le=5000, description="最多返回的模型条目数"),
+) -> dict[str, Any]:
+    return CloudVideoService.instance().dashscope_video_catalog(
+        include_history=include_history,
+        limit=limit,
+    )
+
+
+@app.get(
+    "/api/admin/providers/cloud-video/dashscope/models/history",
+    tags=["管理后台"],
+    summary="获取百炼视频模型目录同步历史",
+)
+def get_dashscope_video_model_history(
+    _: Annotated[dict, Depends(super_admin_user)],
+    limit: int = Query(default=100, ge=1, le=1000, description="最多返回的目录同步记录数"),
+) -> dict[str, Any]:
+    return {"history": CloudVideoService.instance().dashscope_video_catalog_history(limit=limit)}
+
+
+@app.post(
+    "/api/admin/providers/cloud-video/dashscope/models/sync",
+    tags=["管理后台"],
+    summary="同步百炼视频模型目录",
+)
+async def sync_dashscope_video_models(
+    request: Request,
+    user: Annotated[dict, Depends(mutating_super_admin_user)],
+) -> dict[str, Any]:
+    try:
+        result = await asyncio.to_thread(
+            CloudVideoService.instance().sync_dashscope_video_models,
+        )
+    except Exception as error:
+        app.state.auth_store.audit(
+            "sync_dashscope_video_models_failed", "provider", actor_user_id=user["id"],
+            target_id="cloud-video:dashscope",
+            detail=f"{type(error).__name__}: {str(error)[:200]}", ip_address=client_ip(request),
+        )
+        raise HTTPException(status_code=502, detail=_dashscope_catalog_public_error(error, "同步百炼模型目录")) from error
+    app.state.auth_store.audit(
+        "sync_dashscope_video_models", "provider", actor_user_id=user["id"],
+        target_id="cloud-video:dashscope", ip_address=client_ip(request),
+    )
+    return result
+
+
+@app.put(
+    "/api/admin/providers/cloud-video/dashscope/models",
+    tags=["管理后台"],
+    summary="更新百炼视频模型启用状态",
+)
+def update_dashscope_video_models(
+    request: Request,
+    user: Annotated[dict, Depends(mutating_super_admin_user)],
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    raw_items = payload.get("models") if isinstance(payload, dict) else None
+    if raw_items is None and isinstance(payload, dict):
+        raw_items = [payload]
+    if not isinstance(raw_items, list) or not raw_items:
+        raise HTTPException(status_code=422, detail="models 必须是非空数组")
+    try:
+        result = CloudVideoService.instance().update_dashscope_video_models(
+            raw_items,
+            before_enable=_dashscope_catalog_before_enable,
+        )
+    except (ValueError, TypeError) as error:
+        raise HTTPException(status_code=422, detail=_dashscope_catalog_public_error(error, "更新百炼模型状态")) from error
+    except Exception as error:
+        app.state.auth_store.audit(
+            "update_dashscope_video_models_failed", "provider", actor_user_id=user["id"],
+            target_id="cloud-video:dashscope",
+            detail=f"{type(error).__name__}: {str(error)[:200]}", ip_address=client_ip(request),
+        )
+        raise HTTPException(status_code=500, detail="更新百炼模型状态失败，请稍后重试并检查服务日志。") from error
+    app.state.auth_store.audit(
+        "update_dashscope_video_models", "provider", actor_user_id=user["id"],
+        target_id="cloud-video:dashscope", ip_address=client_ip(request),
     )
     return result
 
@@ -3255,6 +3625,8 @@ async def create_music_from_vibe(
         )
     except MusicServiceError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
+    except LlmRateLimitError:
+        raise
     except LlmError as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
     except ValueError as error:
@@ -3365,6 +3737,8 @@ async def send_music_chat_message_endpoint(
         raise HTTPException(status_code=404, detail=str(error)) from error
     except MusicChatError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+    except LlmRateLimitError:
+        raise
     except LlmError as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
     chat = app.state.store.get_music_chat(chat_id, owner_user_id=user["id"]) or result["chat"]
@@ -3488,13 +3862,16 @@ def admin_reveal_provider_secret(
     user: Annotated[dict, Depends(mutating_super_admin_user)],
 ) -> dict:
     try:
-        value = reveal_secret(app.state, payload.provider, payload.field)
+        value = reveal_secret(app.state, payload.provider, payload.field, provider_key=payload.provider_key)
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     response.headers["Cache-Control"] = "no-store"
+    target = f"{payload.provider}.{payload.field}"
+    if payload.provider_key:
+        target = f"{payload.provider}.{payload.provider_key}.{payload.field}"
     app.state.auth_store.audit(
         "reveal_provider_secret", "provider", actor_user_id=user["id"],
-        target_id=f"{payload.provider}.{payload.field}",
+        target_id=target,
         detail="revealed" if value else "empty", ip_address=client_ip(request),
     )
     return {"provider": payload.provider, "field": payload.field, "value": value}
@@ -5269,12 +5646,14 @@ async def create_job(
     source_job_id: Annotated[str | None, Form(description="来源任务 ID；人脸修复支持视频来源，其他视频生成支持图片来源。")]= None,
     source_generation_item_id: Annotated[str | None, Form(description="来源生成项 ID。")]= None,
     source_output_index: Annotated[int | None, Form(description="来源输出序号。")]= None,
+    origin: Annotated[str | None, Form(description="任务来源界面；画布等创作面提交时标记，缺省 studio。")]= None,
     references: list[UploadFile] = File(default=[], description="参考素材文件；类型、数量与顺序见工作流定义。"),
 ) -> dict:
     return await submit_generation(
         user=user, mode=mode, prompt=prompt, negative_prompt=negative_prompt, image_size=image_size,
         options=options, title=title, display_prompt=display_prompt, source_job_id=source_job_id,
         source_generation_item_id=source_generation_item_id, source_output_index=source_output_index,
+        origin=origin,
         references=references,
     )
 
@@ -5329,10 +5708,13 @@ async def submit_generation(
     options: str | None = None, title: str | None = None, display_prompt: str | None = None,
     source_job_id: str | None = None,
     source_generation_item_id: str | None = None, source_output_index: int | None = None,
+    origin: str | None = None,
     references: list[UploadFile] | None = None, job_id: str | None = None,
 ) -> dict:
     """Shared creation path for browser forms and authenticated MCP tools."""
     references = references or []
+    if origin and origin.strip() not in JOB_ORIGINS:
+        raise HTTPException(status_code=422, detail="未知任务来源")
     try:
         definition = workflow_for(mode)
     except KeyError as error:
@@ -5379,13 +5761,16 @@ async def submit_generation(
         if not available:
             raise HTTPException(status_code=409, detail=reason or "图片服务能力不可用")
 
+    byok_video = None
     if is_cloud_video_workflow(mode):
-        available, reason = False, "云端视频服务尚未初始化。"
-        if definition.cloud_provider and hasattr(app.state, "cloud_video"):
-            try:
-                available, reason = CloudVideoService.instance().availability(definition.cloud_provider)
-            except CloudVideoError as error:
-                available, reason = False, str(error)
+        from .enterprise_byok import default_service as byok_default_service
+
+        byok_service = byok_default_service()
+        byok_video = byok_service.active_for_user(user["id"], "video") if byok_service else None
+        available, reason = _cloud_provider_availability(
+            definition.cloud_provider, definition.id,
+            api_key=byok_video.get("api_key") if byok_video else None,
+        )
         if not available:
             raise HTTPException(status_code=409, detail=reason or "云端视频服务不可用")
 
@@ -5427,8 +5812,10 @@ async def submit_generation(
     store: JobStore = app.state.store
     normalized_display_prompt = display_prompt.strip() if display_prompt and display_prompt.strip() != prompt else None
     credits = getattr(app.state, "credits", None)
-    quote = credits.quote_job(user, mode, generation_options, reference_counts=[len(references_paths)]) if credits is not None else None
     try:
+        quote = None if byok_video else (
+            credits.quote_job(user, mode, generation_options, reference_counts=[len(references_paths)]) if credits is not None else None
+        )
         await asyncio.to_thread(
             store.create,
             job_id,
@@ -5444,10 +5831,16 @@ async def submit_generation(
             source=source,
             display_prompt=normalized_display_prompt,
             credit_quote=quote,
+            origin=origin,
+            billing_channel="byok" if byok_video else None,
+            billing_enterprise_id=str(byok_video.get("enterprise_id")) if byok_video else None,
         )
     except CreditInsufficientError as error:
         shutil.rmtree(upload_dir, ignore_errors=True)
         raise HTTPException(status_code=402, detail=str(error)) from error
+    except CreditPriceConflictError as error:
+        shutil.rmtree(upload_dir, ignore_errors=True)
+        raise HTTPException(status_code=409, detail=str(error)) from error
     await app.state.worker.enqueue(job_id)
     return public_job(await asyncio.to_thread(store.get, job_id))
 
@@ -5500,13 +5893,16 @@ async def create_job_round(
         available, reason = app.state.grs_provider.availability(mode)
         if not available:
             raise HTTPException(status_code=409, detail=reason or "图片服务能力不可用")
+    byok_video = None
     if is_cloud_video_workflow(mode):
-        available, reason = False, "云端视频服务尚未初始化。"
-        if definition.cloud_provider and hasattr(app.state, "cloud_video"):
-            try:
-                available, reason = CloudVideoService.instance().availability(definition.cloud_provider)
-            except CloudVideoError as error:
-                available, reason = False, str(error)
+        from .enterprise_byok import default_service as byok_default_service
+
+        byok_service = byok_default_service()
+        byok_video = byok_service.active_for_user(user["id"], "video") if byok_service else None
+        available, reason = _cloud_provider_availability(
+            definition.cloud_provider, definition.id,
+            api_key=byok_video.get("api_key") if byok_video else None,
+        )
         if not available:
             raise HTTPException(status_code=409, detail=reason or "云端视频服务不可用")
     sequence = len(existing["rounds"]) + 1
@@ -5526,8 +5922,10 @@ async def create_job_round(
         raise
     credits = getattr(app.state, "credits", None)
     owner = user if owner_user_id == user["id"] else owner_user_id
-    quote = credits.quote_job(owner, mode, generation_options, reference_counts=[len(reference_paths)]) if credits is not None else None
     try:
+        quote = None if byok_video else (
+            credits.quote_job(owner, mode, generation_options, reference_counts=[len(reference_paths)]) if credits is not None else None
+        )
         await asyncio.to_thread(
             app.state.store.create_round,
             job_id, prompt=prompt,
@@ -5539,6 +5937,8 @@ async def create_job_round(
             ) else None,
             display_prompt=display_prompt.strip() if display_prompt and display_prompt.strip() != prompt else None,
             credit_quote=quote,
+            billing_channel="byok" if byok_video else None,
+            billing_enterprise_id=str(byok_video.get("enterprise_id")) if byok_video else None,
         )
     except CreditInsufficientError as error:
         shutil.rmtree(upload_dir, ignore_errors=True)
@@ -5563,16 +5963,29 @@ async def retry_failed_generation_items(
         raise HTTPException(status_code=404, detail="轮次不存在")
     owner_user_id = job.get("owner_user_id") or user["id"]
     ensure_mode_allowed(app.state.store, owner_user_id, job["mode"])
+    byok_video = None
+    if dashscope_profile_for_workflow(job["mode"]):
+        from .enterprise_byok import default_service as byok_default_service
+
+        byok_service = byok_default_service()
+        byok_video = byok_service.active_for_user(user["id"], "video") if byok_service else None
+        available, reason = _cloud_provider_availability(
+            "dashscope", job["mode"], api_key=byok_video.get("api_key") if byok_video else None,
+        )
+        if not available:
+            raise HTTPException(status_code=409, detail=reason or "百炼视频工作流不可用。")
     owner = user if owner_user_id == user["id"] else owner_user_id
     credits = getattr(app.state, "credits", None)
-    quote = credits.quote_job(
-        owner, job["mode"], target_round.get("options") or {},
-        reference_counts=[len(target_round.get("references") or [])],
-    ) if credits is not None else None
     try:
+        quote = None if byok_video else credits.quote_job(
+            owner, job["mode"], target_round.get("options") or {},
+            reference_counts=[len(target_round.get("references") or [])],
+        ) if credits is not None else None
         retried = await asyncio.to_thread(app.state.store.retry_failed_items, job_id, round_id, credit_quote=quote)
     except CreditInsufficientError as error:
         raise HTTPException(status_code=402, detail=str(error)) from error
+    except CreditPriceConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     except KeyError as error:
         raise HTTPException(status_code=404, detail="轮次不存在") from error
     if not retried:
@@ -5586,12 +5999,24 @@ async def retry_failed_generation_items(
 
 
 @app.get("/api/jobs", response_model=list[JobResponse], tags=["任务"], summary="列出最近任务")
-def list_jobs(user: Annotated[dict, Depends(current_user)], limit: int = 100, user_id: str | None = None) -> list[dict]:
+def list_jobs(
+    user: Annotated[dict, Depends(current_user)],
+    limit: Annotated[int, Query(description="返回条数上限，1-200，默认 100。")] = 100,
+    user_id: Annotated[str | None, Query(description="管理员查看指定用户任务；all 表示全部用户，员工传入被忽略。")] = None,
+    origin: Annotated[str | None, Query(description="按任务来源过滤（如 canvas 只看画布任务）；不传返回全部来源。")] = None,
+) -> list[dict]:
+    if origin and origin.strip() not in JOB_ORIGINS:
+        raise HTTPException(status_code=422, detail="未知任务来源")
     if user["role"] in {"admin", "super_admin"} and user_id is not None:
         target_user_id = None if user_id == "all" else user_id
     else:
         target_user_id = user["id"]
-    return [public_job(job) for job in app.state.store.list_jobs(target_user_id, max(1, min(limit, 200)))]
+    return [
+        public_job(job)
+        for job in app.state.store.list_jobs(
+            target_user_id, max(1, min(limit, 200)), origin=normalize_job_origin(origin) if origin else None,
+        )
+    ]
 
 
 @app.get("/api/jobs/{job_id}", response_model=JobResponse, tags=["任务"], summary="查询任务状态")

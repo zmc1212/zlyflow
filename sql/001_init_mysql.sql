@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     source_generation_item_id VARCHAR(128) NULL,
     source_output_index INTEGER NULL,
     legacy_read_only TINYINT(1) NOT NULL DEFAULT 0,
+    origin VARCHAR(32) NOT NULL DEFAULT 'studio',
     finished_at VARCHAR(64) NULL,
     execution_elapsed_ms INTEGER NULL,
     KEY idx_jobs_owner_created (owner_user_id, created_at),

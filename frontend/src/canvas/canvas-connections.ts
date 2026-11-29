@@ -31,6 +31,9 @@ export function canvasAcceptsNodeInput(source: CanvasNode, targetKind: keyof typ
 
 export function canvasConnectTargets(source: CanvasNode | undefined, modes: CanvasWorkflowMode[]): CanvasConnectTarget[] {
   if (!source) return []
+  // 造型工作台的产出是图片节点（结果回填即 styling→image），「+」下游固定提供图片节点；
+  // 生成节点无法把造型节点整体当作参考位（无单一 URL），所以不提供生成目标。
+  if (source.type === "styling") return [{ kind: "image" }]
   const outputKind = canvasOutputKind(source)
   if (!outputKind) return []
   const kind = outputKind === "text" ? null : outputKind

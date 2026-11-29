@@ -3,8 +3,8 @@ import { Copy } from "lucide-react"
 import { useState } from "react"
 import { jsonMutation, requestJson } from "../api"
 
-export type SecretProvider = "llm" | "vlm" | "tts" | "grs" | "qiniu" | "mail"
-export type SecretField = "api_key" | "access_key" | "secret_key" | "password"
+export type SecretProvider = "llm" | "vlm" | "tts" | "grs" | "qiniu" | "mail" | "cloud_video"
+export type SecretField = "api_key" | "api_secret" | "access_key" | "secret_key" | "password"
 
 type Props = {
   /** 出现在提示与「XX已复制」里的字段名。 */
@@ -15,9 +15,11 @@ type Props = {
   /** 传入后，输入框为空时改为取回已保存的明文凭据。 */
   provider?: SecretProvider
   field?: SecretField
+  /** 云端视频用一个 provider 承载多家厂商，需要指明是哪一家。 */
+  providerKey?: string
 }
 
-export function CopyFieldButton({ label, value, csrfToken, provider, field = "api_key" }: Props) {
+export function CopyFieldButton({ label, value, csrfToken, provider, field = "api_key", providerKey }: Props) {
   const [loading, setLoading] = useState(false)
   const typed = (value || "").trim()
 
@@ -43,7 +45,7 @@ export function CopyFieldButton({ label, value, csrfToken, provider, field = "ap
     try {
       const result = await requestJson<{ value: string | null }>(
         "/api/admin/providers/secret",
-        jsonMutation(csrfToken, { provider, field }),
+        jsonMutation(csrfToken, providerKey ? { provider, field, provider_key: providerKey } : { provider, field }),
       )
       if (!result.value) message.info(`还没有已保存的${label}，或当前凭证主密钥无法解密`)
       else await write(result.value)

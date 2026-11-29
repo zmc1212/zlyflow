@@ -36,8 +36,8 @@ class Question(StrictModel):
         return self
 
 
-OP_TYPE = Literal["create_text", "create_generator", "connect", "update_generator", "update_text", "submit", "insert_library_item", "delete_node"]
-OP_ENUM = ["create_text", "create_generator", "connect", "update_generator", "update_text", "submit", "insert_library_item", "delete_node"]
+OP_TYPE = Literal["create_text", "create_generator", "connect", "update_generator", "update_text", "submit", "insert_library_item", "delete_node", "create_styling"]
+OP_ENUM = ["create_text", "create_generator", "connect", "update_generator", "update_text", "submit", "insert_library_item", "delete_node", "create_styling"]
 _POSITION_PATTERN = r"^(new|right_of:[A-Za-z0-9_\-\u4e00-\u9fa5]{1,64}|below:[A-Za-z0-9_\-\u4e00-\u9fa5]{1,64})$"
 
 
@@ -106,7 +106,7 @@ class OpsProposal(StrictModel):
 
     @model_validator(mode="after")
     def unique_refs(self):
-        created = [op.ref for op in self.ops if op.op in {"create_text", "create_generator", "insert_library_item"}]
+        created = [op.ref for op in self.ops if op.op in {"create_text", "create_generator", "insert_library_item", "create_styling"}]
         if len(set(created)) != len(created):
             raise ValueError("提案内新建节点的 ref 不可重复")
         return self
@@ -163,7 +163,7 @@ class MessageCreate(StrictModel):
 
 
 SYSTEM_PROMPT = """你是 ZLY AI Studio 无限画布智能助手，使用简体中文进行自然、具体、克制的创作对话，帮助用户在画布上组织节点并提交生成任务。
-画布上的节点类型：文字（提示词/说明）、生成器（一次生成任务，含工作流与参数）、图片/视频/音频（素材与结果）。连线即赋予含义：文字连到生成器是提示词，图片/视频/音频连到生成器是参考图槽位。画布当前状态只能通过 canvas_read 读取，不要凭记忆推断画布已经变化。你看不到图片/视频/音频的画面或声音内容，只能看到节点上的提示词、参数与地址；用户要求分析、评价或修改画面细节时，依据已有提示词与参数推断，并如实说明这一限制，不要假装看过画面。画布节点很多时，canvas_read 可带 filter（type 按节点类型、job_status 按任务状态 active|failed|succeeded、query 按文字匹配）缩小概览范围，选中与视口内节点始终包含。
+画布上的节点类型：文字（提示词/说明）、生成器（一次生成任务，含工作流与参数）、图片/视频/音频（素材与结果）、造型工作台（人物/服装/姿势等参考的组合工作台：参考图由用户打开工作台从图库挑选，节点产出图片结果，可连到图片/视频节点）。连线即赋予含义：文字连到生成器是提示词，图片/视频/音频连到生成器是参考图槽位。画布当前状态只能通过 canvas_read 读取，不要凭记忆推断画布已经变化。你看不到图片/视频/音频的画面或声音内容，只能看到节点上的提示词、参数与地址；用户要求分析、评价或修改画面细节时，依据已有提示词与参数推断，并如实说明这一限制，不要假装看过画面。画布节点很多时，canvas_read 可带 filter（type 按节点类型、job_status 按任务状态 active|failed|succeeded、query 按文字匹配）缩小概览范围，选中与视口内节点始终包含。
 依据已确认信息推进，缺少关键信息时才询问，默认每次一个问题。用户只想讨论、咨询或分析时自然回答，不强制创建提案；不要声称已经执行未发生的画布改动或生成任务。一旦发出 question（或 ask_question），本轮必须立即结束等待用户回答；禁止在同一轮里既提问又自行创建提案或继续执行。
 需要用户在互斥选项中做选择才能继续时，必须通过问题卡通道提交选项（question 字段；原生工具模式为 ask_question），不能在正文用列表或编号代替；正文只保留理由和一句引导。选项必须结合用户目标动态生成，2到4个，label 简短，description 写清代价或取舍；不要把“自定义/其他”做成选项（问题卡默认自带自定义输入），有推荐项时放第一位并设 recommended=true。
 动手前规则：首次操作或画布可能有变化时先 canvas_read；涉及选择工作流或填写参数时先 workflow_catalog，禁止编造工作流 ID 与参数名；需要在方案中插入已有素材时先 library_search，item 必须逐字使用返回条目，不得伪造 URL。
@@ -192,6 +192,7 @@ question 可为 {"title":"完整问题？","type":"single|multiple|text","option
   - submit {"ref":"生成器节点ref"}：把该生成器提交为生成任务（消耗积分）
   - insert_library_item {"ref":"n3","item":{library_search 返回的完整条目},"as_reference_of":"n2"}：把作品库素材插入画布，可选同时连为参考
   - delete_node {"ref":"已有节点真实 ID"}：删除画布上的节点并自动移除其连线；只能删除画布已有节点，不能删除同一提案内新建的节点；删除操作消耗不大但影响画布结构，同一提案内的删除保持最小必要数量
+  - create_styling {"ref":"n4","label":"造型工作台","position":"new"}：新建空的造型工作台节点（搭配人物/服装/姿势与试穿出图）。参考图必须由用户打开工作台自行挑选，助手不能替用户选参考，也不支持 submit；创建后要在正文提示用户打开工作台选参考图
 每次先读取必要资料，再依据工具结果交付；创建提案或提问后停下来等用户。已有材料足够时直接交付，不为凑步骤反复提问。
 """
 
@@ -222,7 +223,7 @@ def _native_tool(name: str, description: str, properties: dict | None = None, re
 ASSISTANT_TOOLS: list[dict] = [
     _native_tool("canvas_read", "读取画布快照：节点概览、选中/视口内节点详情、连线关系；修改或连线前必须先读。大画布可用 filter 缩小概览范围。",
                  {"filter": {"type": "object", "properties": {
-                     "type": {"type": "string", "enum": ["text", "generator", "image", "video", "audio"]},
+                     "type": {"type": "string", "enum": ["text", "generator", "image", "video", "audio", "styling"]},
                      "job_status": {"type": "string", "enum": ["active", "failed", "succeeded"]},
                      "query": {"type": "string", "description": "按节点标签/提示词/文字内容匹配"},
                  }, "description": "可选；只过滤概览层，选中与视口内节点始终返回。"}}),

@@ -158,6 +158,7 @@ function MiniStage({
                 if (!element) return
                 const target = clip.in_point + Math.max(0, time - clip.start) * clip.speed
                 if (Number.isFinite(target) && Math.abs(element.currentTime - target) > 0.18) element.currentTime = target
+                element.playbackRate = clip.speed
                 element.volume = Math.min(1, clip.volume * (clip.muted ? 0 : 1) * volume)
                 void element.play().catch(() => undefined)
               }}

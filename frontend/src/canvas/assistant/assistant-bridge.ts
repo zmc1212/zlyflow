@@ -8,6 +8,7 @@ import {
   createAudioNode,
   createGeneratorNode,
   createLibraryNode,
+  createStylingNode,
   createTextNode,
   findCanvasFreePosition,
   libraryItemUrl,
@@ -46,6 +47,8 @@ export type CanvasAssistantEditorContext = {
   globalPrompt: () => string
   submitGenerator: (nodeId: string) => Promise<boolean> | boolean
   saveNow?: () => unknown
+  /** 应用 create_styling 后打开造型工作台，让用户立刻挑选参考图（可选）。 */
+  openStylingWorkbench?: (nodeId: string) => void
 }
 
 export type CanvasAssistantBridge = {
@@ -109,11 +112,14 @@ function nodeInfo(node: CanvasNode): NodeInfo {
 }
 
 function connectFailure(source: NodeInfo, target: NodeInfo): string | null {
-  const sourceKind = source.kind === "text" ? "text" : source.kind === "generator" ? (source.media_kind || "image") : source.kind
+  const sourceKind = source.kind === "text" ? "text"
+    : source.kind === "generator" ? (source.media_kind || "image")
+    : source.kind
   const accepted: Record<string, string[]> = {
     text: ["text", "video", "audio"],
     audio: ["text", "audio"],
     generator: ["text", "image", "video", "audio"],
+    styling: ["image", "video"],
     image: ["generator"],
     video: ["generator"],
   }
@@ -135,6 +141,7 @@ export async function applyAssistantProposalOps(ops: CanvasAssistantOp[], ctx: C
   const edgeUpdates: Array<(edges: CanvasEdge[]) => CanvasEdge[]> = []
   const removedIds = new Set<string>()
   const submitTargets: CanvasAssistantOp[] = []
+  const stylingCreated: string[] = []
   // React 会批处理状态更新，提案内部的排版和引用依赖当前批次的草稿。
   let nodes = ctx.nodesRef.current
   const idForRef = (ref: string | null | undefined) => ref ? created.get(ref) ?? (isExistingRef(ref) ? ref : null) : null
@@ -158,7 +165,13 @@ export async function applyAssistantProposalOps(ops: CanvasAssistantOp[], ctx: C
 
   for (const op of ops) {
     try {
-      if (op.op === "create_text") {
+      if (op.op === "create_styling") {
+        // 造型工作台：参考图由用户在工作台内挑选，助手只创建节点并在应用后打开它。
+        const node = createStylingNode({ x: 0, y: 0 }, op.label || "造型工作台")
+        appendNode(op, node)
+        stylingCreated.push(node.id)
+        result.applied++
+      } else if (op.op === "create_text") {
         const node = createTextNode({ x: 0, y: 0 }, op.text || "")
         if (op.label) node.data = { ...node.data, label: op.label }
         appendNode(op, node)
@@ -299,6 +312,8 @@ export async function applyAssistantProposalOps(ops: CanvasAssistantOp[], ctx: C
   // 方案卡据此检测「已应用」状态与画布是否一致。
   result.created_node_ids = [...new Set(created.values())]
   result.removed_node_ids = [...removedIds]
+  // 应用完成后打开新建的造型工作台（多个时打开第一个），让用户马上挑参考图。
+  if (stylingCreated.length) ctx.openStylingWorkbench?.(stylingCreated[0])
   // 应用完成后立即落盘：自动保存有 1.2s 防抖窗口，应用后立刻刷新可能丢节点。
   try { await ctx.saveNow?.() } catch { /* 保存失败交回自动保存重试链路 */ }
   return result

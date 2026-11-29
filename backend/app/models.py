@@ -86,6 +86,13 @@ class JobMode(str, Enum):
     CLOUD_MINIMAX_H3_I2V = "cloud-minimax-h3-i2v"
     CLOUD_MINIMAX_H3_FL2V = "cloud-minimax-h3-fl2v"
     CLOUD_MINIMAX_H3_R2V = "cloud-minimax-h3-r2v"
+    CLOUD_DASHSCOPE_WAN_T2V = "cloud-dashscope-wan-t2v"
+    CLOUD_DASHSCOPE_WAN_I2V = "cloud-dashscope-wan-i2v"
+    CLOUD_DASHSCOPE_WAN_PRIME_I2V = "cloud-dashscope-wan-prime-i2v"
+    CLOUD_DASHSCOPE_WAN_PRIME_FL2V = "cloud-dashscope-wan-prime-fl2v"
+    CLOUD_DASHSCOPE_WAN_PRIME_R2V = "cloud-dashscope-wan-prime-r2v"
+    CLOUD_DASHSCOPE_WAN_FL2V = "cloud-dashscope-wan-fl2v"
+    CLOUD_DASHSCOPE_WAN_R2V = "cloud-dashscope-wan-r2v"
 
 
 class MediaType(str, Enum):
@@ -230,6 +237,9 @@ class JobResponse(BaseModel):
     media_type: MediaType = MediaType.VIDEO
     title: str | None = None
     pinned: bool = False
+    origin: str = Field(default="studio", description="任务来源界面：studio=生成页，canvas=画布。")
+    billing_channel: str | None = Field(default=None, description="计费口径快照：byok=企业自有 Key，空=平台 Key。")
+    billing_enterprise_id: str | None = Field(default=None, description="BYOK 生效时提交时归属的企业 ID。")
     rounds: list[JobRoundResponse] = Field(default_factory=list)
     source: JobSourceResponse | None = None
 
@@ -807,6 +817,58 @@ class EnterpriseDetailResponse(BaseModel):
     catalog: EnterprisePolicyCatalogResponse = Field(description="可勾选的模型/能力清单。")
 
 
+class EnterpriseByokChannelConfig(BaseModel):
+    """企业 BYOK 单渠道配置（掩码口径，永不回传明文）。"""
+    channel: str = Field(description="渠道：llm | video。")
+    enabled: bool = Field(default=False, description="是否启用企业自有 Key。")
+    base_url: str | None = Field(default=None, description="自定义端点（仅 LLM 渠道使用；空=沿用平台端点）。")
+    model: str | None = Field(default=None, description="自定义模型名（仅 LLM 渠道使用；空=沿用平台模型）。")
+    has_api_key: bool = Field(default=False, description="是否已保存 Key。")
+    api_key_masked: str | None = Field(default=None, description="Key 掩码回显。")
+    credential_ready: bool = Field(default=True, description="平台凭证主密钥是否可用。")
+    last_test_status: str | None = Field(default=None, description="最近连通测试状态：ok | failed。")
+    last_test_message: str | None = Field(default=None, description="最近连通测试消息。")
+    last_test_at: str | None = Field(default=None, description="最近连通测试时间。")
+    updated_at: str | None = Field(default=None, description="最近配置更新时间。")
+
+
+class EnterpriseByokSettingsResponse(BaseModel):
+    channels: dict[str, EnterpriseByokChannelConfig | None] = Field(
+        description="按渠道的企业 BYOK 配置；未配置渠道为 null。",
+    )
+    channel_labels: dict[str, str] = Field(description="渠道展示名称。")
+
+
+class EnterpriseByokUpdateRequest(BaseModel):
+    channels: dict[str, "EnterpriseByokChannelUpdateItem"] = Field(
+        min_length=1, max_length=2, description="按渠道提交的 BYOK 配置（只提交的渠道会被更新）。",
+    )
+
+
+class EnterpriseByokChannelUpdateItem(BaseModel):
+    enabled: bool = Field(default=False, description="是否启用企业自有 Key。")
+    base_url: str | None = Field(default=None, max_length=512, description="自定义端点（仅 LLM 渠道）。")
+    model: str | None = Field(default=None, max_length=256, description="自定义模型名（仅 LLM 渠道）。")
+    api_key: str | None = Field(
+        default=None, max_length=4096,
+        description="新 Key 明文；null/缺省=保留已存值，空串=清除已存 Key。",
+    )
+
+
+class EnterpriseByokTestRequest(BaseModel):
+    api_key: str | None = Field(default=None, max_length=4096, description="测试用 Key 明文；缺省用已保存 Key。")
+    base_url: str | None = Field(default=None, max_length=512, description="测试用端点；缺省用已保存/平台端点。")
+    model: str | None = Field(default=None, max_length=256, description="测试用模型名；缺省用已保存/平台模型。")
+
+
+class EnterpriseByokTestResponse(BaseModel):
+    ok: bool = Field(description="连通测试是否通过。")
+    message: str | None = Field(default=None, description="测试结果说明。")
+
+
+EnterpriseByokUpdateRequest.model_rebuild()
+
+
 class EnterpriseMemberResponse(BaseModel):
     id: str = Field(description="用户 ID。")
     username: str = Field(description="登录账号名。")
@@ -963,8 +1025,13 @@ class QiniuProviderResponse(BaseModel):
 
 
 class ProviderSecretRevealRequest(BaseModel):
-    provider: Literal["llm", "vlm", "tts", "grs", "qiniu"]
-    field: Literal["api_key", "access_key", "secret_key"] = "api_key"
+    provider: Literal["llm", "vlm", "tts", "grs", "qiniu", "cloud_video"]
+    field: Literal["api_key", "api_secret", "access_key", "secret_key"] = "api_key"
+    provider_key: str | None = Field(
+        default=None,
+        max_length=64,
+        description="云端视频供应商标识（如 dashscope）；仅 provider=cloud_video 时必填",
+    )
 
 
 class ProviderSecretRevealResponse(BaseModel):
@@ -1650,12 +1717,14 @@ class CloudVideoProviderUpdateRequest(BaseModel):
     api_secret: str | None = Field(
         default=None, max_length=512, description="双密钥厂商（可灵 SK / 方舟 SK）使用；留空表示保持现有密钥不变",
     )
+    reuse_llm_api_key: bool | None = Field(default=None, description="百炼专用，复用同一业务空间的 LLM API Key")
 
 
 class CloudVideoProviderTestRequest(BaseModel):
     base_url: str | None = Field(default=None, max_length=500)
     api_key: str | None = Field(default=None, max_length=512, description="留空则使用已保存密钥")
     api_secret: str | None = Field(default=None, max_length=512, description="留空则使用已保存密钥")
+    reuse_llm_api_key: bool | None = Field(default=None, description="百炼专用，测试同一业务空间的 LLM API Key")
 
 
 class CloudVideoProviderResponse(BaseModel):
@@ -1671,6 +1740,7 @@ class CloudVideoProviderResponse(BaseModel):
     effective_base_url: str = ""
     has_api_key: bool = False
     api_key_masked: str = ""
+    api_key_source: Literal["llm", "cloud_video"] | None = None
     has_api_secret: bool = False
     credential_ready: bool = False
     # 「测试连接」结果字段：必须随 test 响应回传，否则前端会把成功误判为失败（见 MusicProviderResponse 注释）。

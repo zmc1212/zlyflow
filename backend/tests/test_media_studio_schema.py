@@ -35,11 +35,23 @@ class MediaStudioSchemaTests(unittest.TestCase):
             "llm_provider_settings": {"id", "enabled", "base_url", "model", "api_key_encrypted"},
             "vlm_provider_settings": {"use_llm_credentials"},
             "canvas_projects": {"tags_json", "is_favorite", "deleted_at", "preview_json", "linked_director_project_id"},
+            # 当前基线 jobs 已含任务来源列与 BYOK 计费快照列；本用例只验证 LLM 迁移恰好执行一次。
+            "jobs": {"origin", "billing_channel", "billing_enterprise_id"},
             # 当前基线 generation_items 已含积分计费列；本用例只验证 LLM 迁移恰好执行一次。
-            "generation_items": {"refine_state_json", "credits_billed", "credits_settled"},
+            "generation_items": {
+                "refine_state_json",
+                "credits_billed",
+                "credits_settled",
+                "credits_wallet_enterprise_id",
+            },
             "job_rounds": {"display_prompt"},
             # 当前基线 music_jobs 已含 chat_id；本用例只验证 LLM 迁移恰好执行一次。
             "music_jobs": {"chat_id"},
+            # 这些列由积分/企业额度表的当前建表 SQL 提供；保留它们可让
+            # 本用例只覆盖旧 LLM 表的增量迁移，不把其他表误判成待迁移。
+            "credit_transactions": {"meta_json"},
+            "enterprise_credit_transactions": {"meta_json"},
+            "enterprises": {"parent_id"},
         }
         database.column_names.side_effect = lambda conn, table: columns[table]
         database.ensure_column.side_effect = lambda *args: Database.ensure_column(database, *args)

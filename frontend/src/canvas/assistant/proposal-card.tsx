@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import { Alert, Button, Space, Tag, Tooltip } from "antd"
-import { Check, Coins, FilePenLine, Link2, ListPlus, PenLine, Play, Replace, Sparkles, Trash2, Upload } from "lucide-react"
+import { Check, Coins, FilePenLine, Link2, ListPlus, PenLine, Play, Replace, Shirt, Sparkles, Trash2, Upload } from "lucide-react"
 import { canvasAssistantMutate, describeOp, formatOptionChips, OP_LABELS, type CanvasAssistantOp, type CanvasProposal } from "./api"
 
 // 画布方案卡与导演台的产物卡/媒体审批卡同构：assistant-deliverable 容器 + ops 清单。
@@ -16,6 +16,7 @@ const OP_ICONS: Record<CanvasAssistantOp["op"], typeof Sparkles> = {
   submit: Play,
   insert_library_item: Upload,
   delete_node: Trash2,
+  create_styling: Shirt,
 }
 
 const OP_TONE: Partial<Record<CanvasAssistantOp["op"], string>> = { submit: "tone-submit", delete_node: "tone-submit" }
@@ -26,6 +27,7 @@ export function ProposalSummaryChips({ proposal }: { proposal: CanvasProposal })
   if (counts.create_generator) chips.push({ label: `${counts.create_generator} 个生成节点` })
   if (counts.create_text) chips.push({ label: `${counts.create_text} 个文字节点` })
   if (counts.insert_library_item) chips.push({ label: `${counts.insert_library_item} 个素材` })
+  if (counts.create_styling) chips.push({ label: `${counts.create_styling} 个造型工作台` })
   if (counts.connect) chips.push({ label: `${counts.connect} 条连线` })
   if (counts.update_generator) chips.push({ label: `${counts.update_generator} 处更新` })
   if (counts.delete_node) chips.push({ label: `${counts.delete_node} 个删除`, tone: "orange" })

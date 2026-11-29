@@ -27,6 +27,7 @@ import {
 } from "./enterprise-tree"
 
 const ProviderSettings = lazy(() => import("./ProviderSettings"))
+const ProviderLimitsSettings = lazy(() => import("./ProviderLimitsSettings"))
 const CreditAdminSettings = lazy(() => import("./CreditAdminSettings"))
 const EnterpriseAdminSettings = lazy(() => import("./EnterpriseAdminSettings"))
 const QiniuStorageSettings = lazy(() => import("./QiniuStorageSettings"))
@@ -195,6 +196,7 @@ export default function AdminSettings({ user, csrfToken }: { user: User; csrfTok
           ...(user.role === "super_admin"
             ? [
                 { key: "providers", label: "AI 供应商" },
+                { key: "limits", label: "限流与并发" },
                 { key: "llm", label: "LLM 大模型" },
                 { key: "vlm", label: "VLM 视觉模型" },
                 { key: "tts", label: "TTS 语音合成" },
@@ -437,6 +439,8 @@ export default function AdminSettings({ user, csrfToken }: { user: User; csrfTok
           <EnterpriseAdminSettings csrfToken={csrfToken} />
         ) : tab === "providers" ? (
           <ProviderSettings csrfToken={csrfToken} />
+        ) : tab === "limits" ? (
+          <ProviderLimitsSettings csrfToken={csrfToken} />
         ) : tab === "llm" ? (
           <LlmProviderSettings csrfToken={csrfToken} />
         ) : tab === "vlm" ? (

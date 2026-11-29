@@ -3856,7 +3856,6 @@ class DirectorDualEngineApiTests(unittest.TestCase):
                 self.outer.enqueued.append(job_id)
 
         app.state.worker = WorkerStub(self)
-        self._original_grs_provider = getattr(app.state, "grs_provider", None)
         self.user = self.auth_store.create_user(
             "director_dual", "双引擎", "password123456", UserRole.EMPLOYEE, must_change_password=False,
         )
@@ -3865,9 +3864,8 @@ class DirectorDualEngineApiTests(unittest.TestCase):
         self.client.cookies.set("zly_ai_video_studio_session", self.token)
 
     def tearDown(self) -> None:
+        self.client.close()
         restore_app_state(app, self._app_state)
-        if hasattr(self, "_original_grs_provider"):
-            app.state.grs_provider = self._original_grs_provider
         self.temp_dir.cleanup()
 
     def _headers(self) -> dict[str, str]:

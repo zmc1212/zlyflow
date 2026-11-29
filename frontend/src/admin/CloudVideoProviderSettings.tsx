@@ -4,6 +4,8 @@ import { CheckCircle2, Clapperboard } from "lucide-react"
 import { useEffect, useState } from "react"
 import { jsonMutation, requestJson } from "../api"
 import { cloudVideoShortLabel, resolveCloudVideoProvider } from "./cloud-video-switch"
+import { CopyFieldButton } from "./FieldCopy"
+import DashScopeVideoCatalog from "./DashScopeVideoCatalog"
 
 type CloudVideoProviderConfig = {
   provider_key: string
@@ -18,6 +20,7 @@ type CloudVideoProviderConfig = {
   effective_base_url: string
   has_api_key: boolean
   api_key_masked: string
+  api_key_source?: "llm" | "cloud_video" | null
   has_api_secret: boolean
   credential_ready: boolean
   available: boolean
@@ -27,7 +30,7 @@ type CloudVideoProviderConfig = {
   last_test_at?: string | null
 }
 
-/** 「AI 供应商」页的云端视频模型卡片：可灵 / 即梦 Seedance（火山方舟）/ 海螺 Hailuo / 超算互联网（SCNet）/ GRS（H3 / Agnes / Wan）/ MiniMax 官方直连官方 API。 */
+/** 「AI 供应商」页的云端视频模型卡片。 */
 export default function CloudVideoProviderSettings({ csrfToken }: { csrfToken: string }) {
   const query = useQuery({
     queryKey: ["cloud-video-providers"],
@@ -47,7 +50,7 @@ export default function CloudVideoProviderSettings({ csrfToken }: { csrfToken: s
         <div>
           <h2 className="text-base font-semibold text-[#111827]">云端视频模型</h2>
           <p className="mt-1 text-xs leading-5 text-[#4b5563]">
-            直连厂商官方 API 的云端视频生成（可灵 / 即梦 Seedance / 海螺 / 超算互联网 / GRS H3·Agnes·Wan / MiniMax 官方），按次计费，不走本地显卡。
+            通过厂商 API 生成视频，按所选模型的规则计费。
             启用后对应工作流出现在创作页「云端视频模型」分组；未启用或密钥缺失时下拉置灰并提示原因。
           </p>
         </div>
@@ -108,11 +111,22 @@ function CloudVideoProviderCard({ csrfToken, config }: { csrfToken: string; conf
   const [baseUrl, setBaseUrl] = useState(config.base_url)
   const [apiKey, setApiKey] = useState("")
   const [apiSecret, setApiSecret] = useState("")
+  const [reuseLlmKey, setReuseLlmKey] = useState(config.api_key_source !== "cloud_video")
+  const isDashScope = config.provider_key === "dashscope"
+  const usingLlmKey = isDashScope && reuseLlmKey
+  const hasMatchingKey = config.has_api_key && (!isDashScope || usingLlmKey === (config.api_key_source === "llm"))
+  const canCopyKey = !isDashScope || (hasMatchingKey && baseUrl === config.base_url) || (!usingLlmKey && Boolean(apiKey))
+  const keyPlaceholder = usingLlmKey
+    ? hasMatchingKey && baseUrl === config.base_url
+      ? `复用已保存的 LLM Key（${config.api_key_masked}）`
+      : "匹配同一百炼业务空间的 LLM API Key"
+    : hasMatchingKey ? `已保存（${config.api_key_masked}），留空表示不修改` : `输入${config.api_key_label}`
 
   useEffect(() => {
     setEnabled(config.enabled)
     setBaseUrl(config.base_url)
-  }, [config])
+    setReuseLlmKey(config.api_key_source !== "cloud_video")
+  }, [config.enabled, config.base_url, config.api_key_source])
 
   const refresh = () => queryClient.invalidateQueries({ queryKey: ["cloud-video-providers"] })
   const save = useMutation({
@@ -124,8 +138,9 @@ function CloudVideoProviderCard({ csrfToken, config }: { csrfToken: string; conf
           {
             enabled,
             base_url: baseUrl,
-            api_key: apiKey || null,
+            api_key: usingLlmKey ? null : apiKey || null,
             api_secret: config.requires_secret ? apiSecret || null : null,
+            ...(isDashScope ? { reuse_llm_api_key: usingLlmKey } : {}),
           },
           "PUT",
         ),
@@ -134,6 +149,8 @@ function CloudVideoProviderCard({ csrfToken, config }: { csrfToken: string; conf
       setApiKey("")
       setApiSecret("")
       refresh()
+      void queryClient.invalidateQueries({ queryKey: ["modes"] })
+      void queryClient.invalidateQueries({ queryKey: ["pricing"] })
       message.success(`「${config.label}」配置已保存`)
     },
   })
@@ -142,18 +159,21 @@ function CloudVideoProviderCard({ csrfToken, config }: { csrfToken: string; conf
       requestJson<CloudVideoProviderConfig>(
         `/api/admin/providers/cloud-video/${config.provider_key}/test`,
         jsonMutation(csrfToken, {
-          base_url: baseUrl || null,
-          api_key: apiKey || null,
+          base_url: isDashScope ? baseUrl : baseUrl || null,
+          api_key: usingLlmKey ? null : apiKey || null,
           api_secret: config.requires_secret ? apiSecret || null : null,
+          ...(isDashScope ? { reuse_llm_api_key: usingLlmKey } : {}),
         }),
       ),
     onSuccess: (data) => {
       refresh()
-      if (data.available) message.success(`「${config.label}」连接成功`)
-      else message.warning(`连接失败：${data.unavailable_reason || "未知原因"}`)
+      if (isDashScope) message.info(data.last_test_message || "百炼连接测试已完成")
+      else message.success(`「${config.label}」连接成功`)
     },
+    onError: refresh,
   })
   const error = save.error ?? test.error
+  const testStatus = config.last_test_status === "success" ? (isDashScope ? "已鉴权" : "成功") : "失败"
   const statusClass =
     config.last_test_status === "success" ? "text-emerald-600" : config.last_test_status === "failed" ? "text-red-600" : "text-[#111827]"
 
@@ -176,23 +196,47 @@ function CloudVideoProviderCard({ csrfToken, config }: { csrfToken: string; conf
       <div className="mt-5 grid gap-5 lg:grid-cols-[minmax(0,1fr)_280px]">
         <div className="space-y-4">
           <div>
-            <label className="block text-xs font-medium text-[#4b5563]">服务地址（留空使用官方默认）</label>
+            <label className="block text-xs font-medium text-[#4b5563]" htmlFor={`cloud-video-url-${config.provider_key}`}>
+              服务地址（{usingLlmKey ? "留空匹配已保存的百炼 LLM 地址" : "留空使用官方默认"}）
+            </label>
             <Input
+              id={`cloud-video-url-${config.provider_key}`}
               className="mt-1.5"
               value={baseUrl}
               onChange={(event) => setBaseUrl(event.target.value)}
-              placeholder={config.default_base_url}
+              placeholder={usingLlmKey ? config.effective_base_url : config.default_base_url}
               allowClear
             />
           </div>
+          {isDashScope ? (
+            <label className="flex items-center gap-2 text-xs font-medium text-[var(--studio-text-secondary)]">
+              <Switch checked={reuseLlmKey} onChange={setReuseLlmKey} aria-label="复用 LLM 大模型的 API Key" />
+              复用 LLM 大模型的 API Key
+            </label>
+          ) : null}
           <div>
-            <label className="block text-xs font-medium text-[#4b5563]">{config.api_key_label}</label>
+            <label className="block text-xs font-medium text-[#4b5563]" htmlFor={`cloud-video-key-${config.provider_key}`}>
+              {config.api_key_label}
+            </label>
             <Input.Password
+              id={`cloud-video-key-${config.provider_key}`}
               className="mt-1.5"
               autoComplete="new-password"
-              value={apiKey}
+              readOnly={usingLlmKey}
+              visibilityToggle={!usingLlmKey}
+              value={usingLlmKey ? "" : apiKey}
               onChange={(event) => setApiKey(event.target.value)}
-              placeholder={config.has_api_key ? `已保存（${config.api_key_masked}），留空表示不修改` : `输入${config.api_key_label}`}
+              placeholder={keyPlaceholder}
+              suffix={canCopyKey ? (
+                <CopyFieldButton
+                  label={config.api_key_label}
+                  value={usingLlmKey ? "" : apiKey}
+                  csrfToken={csrfToken}
+                  provider="cloud_video"
+                  field="api_key"
+                  providerKey={config.provider_key}
+                />
+              ) : null}
             />
           </div>
           {config.requires_secret ? (
@@ -204,6 +248,16 @@ function CloudVideoProviderCard({ csrfToken, config }: { csrfToken: string; conf
                 value={apiSecret}
                 onChange={(event) => setApiSecret(event.target.value)}
                 placeholder={config.has_api_secret ? "已保存，留空表示不修改" : `输入${config.api_secret_label}`}
+                suffix={
+                  <CopyFieldButton
+                    label={config.api_secret_label}
+                    value={apiSecret}
+                    csrfToken={csrfToken}
+                    provider="cloud_video"
+                    field="api_secret"
+                    providerKey={config.provider_key}
+                  />
+                }
               />
             </div>
           ) : null}
@@ -234,7 +288,7 @@ function CloudVideoProviderCard({ csrfToken, config }: { csrfToken: string; conf
               <dt className="text-[#6b7280]">最近连通性测试</dt>
               <dd className={`mt-0.5 font-medium ${statusClass}`}>
                 {config.last_test_status
-                  ? `${config.last_test_status === "success" ? "成功" : "失败"} · ${config.last_test_at ? new Date(config.last_test_at).toLocaleString("zh-CN", { hour12: false }) : ""}`
+                  ? `${testStatus} · ${config.last_test_at ? new Date(config.last_test_at).toLocaleString("zh-CN", { hour12: false }) : ""}`
                   : "尚未测试"}
               </dd>
               {config.last_test_message ? (
@@ -244,6 +298,7 @@ function CloudVideoProviderCard({ csrfToken, config }: { csrfToken: string; conf
           </dl>
         </aside>
       </div>
+      {isDashScope ? <DashScopeVideoCatalog csrfToken={csrfToken} providerKey={config.provider_key} available={config.available} /> : null}
     </section>
   )
 }

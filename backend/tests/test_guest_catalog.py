@@ -9,24 +9,34 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from backend.app.auth import AuthStore
+from backend.app.cloud_video_service import CloudVideoService
+from backend.app.credit_service import CreditService
+from backend.app.grs_provider import GrsProviderService
 from backend.app.main import app
 from backend.app.models import UserRole
+from backend.app.storage import JobStore
 from backend.app.workflow_registry import WORKFLOWS
+from backend.tests.app_state_guard import restore_app_state, snapshot_app_state
 
 
 class GuestCatalogTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
-        self.previous_store = getattr(app.state, "auth_store", None)
-        self.store = AuthStore(Path(self.temp.name) / "auth.db")
-        app.state.auth_store = self.store
-        self.user = self.store.create_user("guesttest", "测试员工", "password123456", UserRole.EMPLOYEE, must_change_password=False)
-        self.client = TestClient(app)
+        self.addCleanup(self.temp.cleanup)
+        previous = snapshot_app_state(app, "auth_store", "store", "credits", "grs_provider", "cloud_video")
+        self.addCleanup(restore_app_state, app, previous)
 
-    def tearDown(self) -> None:
-        app.state.auth_store = self.previous_store
-        self.client.close()
-        self.temp.cleanup()
+        db_path = Path(self.temp.name) / "catalog.db"
+        auth_store = AuthStore(db_path)
+        job_store = JobStore(db_path)
+        app.state.auth_store = auth_store
+        app.state.store = job_store
+        app.state.credits = CreditService(job_store)
+        app.state.grs_provider = GrsProviderService(job_store, None)
+        app.state.cloud_video = CloudVideoService.configure(job_store, None, None)
+        auth_store.create_user("guesttest", "测试员工", "password123456", UserRole.EMPLOYEE, must_change_password=False)
+        self.client = TestClient(app)
+        self.addCleanup(self.client.close)
 
     def test_guest_catalog_contains_only_creative_options_and_does_not_mutate_registry(self) -> None:
         before = copy.deepcopy([item.payload() for item in WORKFLOWS])

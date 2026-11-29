@@ -1,11 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { Button, DatePicker, Drawer, Dropdown, Empty, Input, InputNumber, message, Modal, Pagination, Popover, Select, Slider, Switch, Tabs, Tooltip } from "antd"
+import { Button, DatePicker, Drawer, Dropdown, Empty, Input, InputNumber, message, Modal, Pagination, Popover, Segmented, Select, Slider, Switch, Tabs, Tooltip } from "antd"
 import type { TextAreaRef } from "antd/es/input/TextArea"
 import { searchFilterOption } from "./search-match"
 import {
   ArrowUp, ArrowUpDown, AudioLines, Check, CheckCircle2, CircleAlert, Coins, ChevronDown, ChevronLeft, ChevronRight, Clapperboard, Clock3, Frame,
   Download, ExternalLink, Filter, FolderOpen, Gauge, HardDrive, History, ImagePlus, LayoutGrid, Link2, ListChecks, LoaderCircle, Maximize2,
-  Languages, Lightbulb, LockKeyhole, Minus, MoreHorizontal, Music, PanelLeftClose, PanelLeftOpen, Pencil, Pin, Plus, RotateCw, Search, Send, Settings2, SlidersHorizontal, Sparkles, CircleStop, Trash2, UserRound, Video, WalletCards, WandSparkles, X,
+  Languages, Lightbulb, LockKeyhole, KeyRound, Minus, MoreHorizontal, Music, PanelLeftClose, PanelLeftOpen, Pencil, Pin, Plus, RotateCw, Search, Send, Settings2, SlidersHorizontal, Sparkles, CircleStop, Trash2, UserRound, Video, WalletCards, WandSparkles, X,
 } from "lucide-react"
 import { Fragment, FormEvent, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import { NavLink, useLocation, useNavigate } from "react-router-dom"
@@ -94,6 +94,8 @@ type Job = {
   created_at: string; updated_at: string; finished_at?: string | null
   elapsed_ms?: number | null; execution_elapsed_ms?: number | null
   media_type: "image" | "video"; title?: string | null; pinned?: boolean
+  origin?: string
+  billing_channel?: string | null; billing_enterprise_id?: string | null
   rounds: JobRound[]
   source?: { job_id: string; generation_item_id?: string | null; output_index?: number | null } | null
 }
@@ -140,6 +142,8 @@ type OptionDefinition = {
   ui_control?: "select" | "visual-settings" | "duration-slider" | "input-number"; ui_companion?: string; ui_companions?: string[]
   ui_inline_label?: boolean
   ui_options?: { value: string | number; label: string; hint?: string }[]
+  /** 按同一 options schema 中的分辨率值切换离散数值选项。 */
+  ui_options_by_resolution?: Record<string, number[]>
   megapixels_by_quality?: Record<string, number>
   ui_resolution_preview?: { multiple?: number; max_width?: number; max_height?: number }
   ui_visible_when?: Record<string, string | number | boolean>
@@ -388,10 +392,12 @@ function workflowOptionDefinitions(workflow?: Workflow) {
 }
 
 function defaultOptionValues(workflow?: Workflow): Record<string, OptionInputValue> {
-  return Object.fromEntries(Object.entries(workflowOptionDefinitions(workflow)).map(([name, definition]) => [
+  const definitions = workflowOptionDefinitions(workflow)
+  const values = Object.fromEntries(Object.entries(definitions).map(([name, definition]) => [
     name,
     definition.type === "boolean" ? Boolean(definition.default) : String(definition.default),
   ]))
+  return normalizeDependentOptionValues(definitions, values)
 }
 
 function compactSelectWidth(options: { label?: string }[]) {
@@ -402,6 +408,38 @@ function compactSelectWidth(options: { label?: string }[]) {
 function optionVisible(definition: OptionDefinition, values: Record<string, OptionInputValue>) {
   if (!definition.ui_visible_when) return true
   return Object.entries(definition.ui_visible_when).every(([name, expected]) => String(values[name]) === String(expected))
+}
+
+function dependentNumericChoices(
+  definition: OptionDefinition,
+  values: Record<string, OptionInputValue>,
+) {
+  const byResolution = definition.ui_options_by_resolution
+  if (!byResolution) return null
+  const key = String(values.resolution ?? "")
+  const exact = byResolution[key]
+  if (Array.isArray(exact)) return exact
+  const folded = Object.entries(byResolution).find(([candidate]) => candidate.toLocaleLowerCase() === key.toLocaleLowerCase())
+  if (folded) return folded[1]
+  return null
+}
+
+function normalizeDependentOptionValues(
+  definitions: Record<string, OptionDefinition>,
+  values: Record<string, OptionInputValue>,
+) {
+  const next = { ...values }
+  for (const [name, definition] of Object.entries(definitions)) {
+    const choices = dependentNumericChoices(definition, next)
+    if (!choices?.length) continue
+    const normalized = choices.map(Number).filter(Number.isFinite).sort((a, b) => a - b)
+    if (!normalized.length) continue
+    const current = Number(next[name])
+    if (!Number.isFinite(current) || normalized.includes(current)) continue
+    const nearest = normalized.reduce((candidate, item) => Math.abs(item - current) < Math.abs(candidate - current) ? item : candidate, normalized[0])
+    next[name] = String(nearest)
+  }
+  return next
 }
 
 function mediaAspectHint(source?: { options?: Record<string, unknown>; request_parameters?: RequestParameter[] }) {
@@ -458,6 +496,8 @@ function validateOptionValues(
       if (definition.type === "integer" && !Number.isInteger(numericValue)) return `${definition.label}必须为整数`
       if (definition.minimum !== undefined && numericValue < definition.minimum) return `${definition.label}不能小于 ${definition.minimum}`
       if (definition.maximum !== undefined && numericValue > definition.maximum) return `${definition.label}不能大于 ${definition.maximum}`
+      const dependentChoices = dependentNumericChoices(definition, values)
+      if (dependentChoices?.length && !dependentChoices.some((item) => Number(item) === numericValue)) return `${definition.label}不是当前分辨率支持的选项`
     }
   }
   for (const [name, definition] of Object.entries(definitions)) {
@@ -607,8 +647,11 @@ function taskMatchesQuery(job: Job, query: string) {
 }
 
 function TaskRailHistory({
-  jobs, selectedJobId, mediaType, onSelect, onPinToggle, onRename, onDelete, onCancel,
-}: TaskRowHandlers & { jobs: Job[]; selectedJobId?: string; mediaType: "image" | "video" }) {
+  jobs, selectedJobId, mediaType, originFilter, onOriginFilterChange, onSelect, onPinToggle, onRename, onDelete, onCancel,
+}: TaskRowHandlers & {
+  jobs: Job[]; selectedJobId?: string; mediaType: "image" | "video"
+  originFilter: "studio" | "all"; onOriginFilterChange: (value: "studio" | "all") => void
+}) {
   const [query, setQuery] = useState("")
   const [expandedGroups, setExpandedGroups] = useState<string[]>([])
   const [drawerOpen, setDrawerOpen] = useState(false)
@@ -679,7 +722,7 @@ function TaskRailHistory({
         {pinnedJobs.length ? renderGroup("pinned", "置顶", pinnedJobs) : null}
         {pinnedJobs.length ? <div className="mx-2 mb-1 border-t border-black/[0.05]" /> : null}
         {timeGroups.map((group) => renderGroup(group.key, group.label, group.tasks))}
-        {!recentJobs.length && <div className="flex min-h-40 flex-col items-center justify-center px-5 text-center text-xs leading-5 text-[#7c8794]"><ListChecks className="mb-2 text-[#a0a8b2]" size={20} />当前类型还没有任务</div>}
+        {!recentJobs.length && <div className="flex min-h-40 flex-col items-center justify-center px-5 text-center text-xs leading-5 text-[#7c8794]"><ListChecks className="mb-2 text-[#a0a8b2]" size={20} />当前类型还没有创作任务</div>}
       </>}
     </div>
     <div className="border-t border-black/[0.05] px-3 py-2">
@@ -698,7 +741,7 @@ function TaskRailHistory({
       styles={{ body: { display: "flex", flexDirection: "column", minHeight: 0, padding: 0 } }}
       rootClassName="studio-task-drawer"
     >
-      <div className="border-b border-black/[0.05] px-5 py-3">
+      <div className="flex items-center gap-2 border-b border-black/[0.05] px-5 py-3">
         <Input
           allowClear
           value={drawerQuery}
@@ -706,7 +749,16 @@ function TaskRailHistory({
           prefix={<Search size={14} />}
           placeholder="搜索标题或提示词"
           aria-label="搜索全部任务"
-          className="studio-task-search"
+          className="studio-task-search min-w-0 flex-1"
+        />
+        <Segmented
+          size="small"
+          value={originFilter}
+          onChange={(value) => { onOriginFilterChange(value as "studio" | "all"); setDrawerPage(1) }}
+          options={[
+            { value: "studio", label: "创作任务" },
+            { value: "all", label: "全部来源" },
+          ]}
         />
       </div>
       <div className="studio-task-scroll min-h-0 flex-1 overflow-y-auto px-5 py-3">
@@ -788,6 +840,8 @@ export default function App({
   const motionVideoRef = useRef<ReferenceAsset | null>(null)
   const referencesRef = useRef<ReferenceAsset[]>([])
   const [historyOpen, setHistoryOpen] = useState(false)
+  // 任务来源筛选：默认只在任务列表看创作页任务，画布任务留在画布内，「全部来源」可回查。
+  const [originFilter, setOriginFilter] = useState<"studio" | "all">("studio")
   const [taskRailCollapsed, setTaskRailCollapsed] = useState(false)
   const [assetSection, setAssetSection] = useState<"history" | "subject" | "canvas">("history")
   const [assetMediaFilter, setAssetMediaFilter] = useState<AssetMediaFilter>("all")
@@ -887,7 +941,7 @@ export default function App({
   const workflow = workflows.find((item) => item.id === workflowId) ?? workflows.find((item) => item.is_default) ?? workflows[0]
   const promptIdeas = mediaType === "image" ? IMAGE_PROMPT_IDEAS : VIDEO_PROMPT_IDEAS
   const allJobs = user ? jobsQuery.data ?? [] : []
-  const jobs = allJobs.filter((job) => job.media_type === mediaType)
+  const jobs = allJobs.filter((job) => job.media_type === mediaType && (originFilter === "all" || job.origin !== "canvas"))
   const adminUserOptions = useMemo(() => [
     { value: "all", label: "全部用户" },
     ...(adminUsersQuery.data ?? []).map((account) => ({
@@ -2572,7 +2626,7 @@ export default function App({
                 ? <div className="px-4 pb-3"><TaskRow job={selectedJob} selected showTime={false} onSelect={selectJob} onPinToggle={togglePinned} onRename={openRename} onDelete={confirmDelete} onCancel={confirmCancel} /></div>
                 : <p className="px-4 pb-3 text-xs text-[#98a2ad]">{isInspectingOtherUser ? "从最近任务中选择一条查看" : "新对话会从这里开始"}</p>}
             </section>}
-            {user ? <TaskRailHistory jobs={jobs} selectedJobId={selectedJob?.id} mediaType={mediaType} onSelect={selectJob} onPinToggle={togglePinned} onRename={openRename} onDelete={confirmDelete} onCancel={confirmCancel} /> : <section className="studio-guest-history"><h2>创作记录</h2><LockKeyhole size={16} /><p>登录后查看你的创作记录</p><Button type="link" onClick={() => onRequestLogin()}>登录</Button></section>}
+            {user ? <TaskRailHistory jobs={jobs} selectedJobId={selectedJob?.id} mediaType={mediaType} originFilter={originFilter} onOriginFilterChange={setOriginFilter} onSelect={selectJob} onPinToggle={togglePinned} onRename={openRename} onDelete={confirmDelete} onCancel={confirmCancel} /> : <section className="studio-guest-history"><h2>创作记录</h2><LockKeyhole size={16} /><p>登录后查看你的创作记录</p><Button type="link" onClick={() => onRequestLogin()}>登录</Button></section>}
           </div>
           </>}
         </aside>
@@ -3056,6 +3110,11 @@ export default function App({
                       </span>
                     )
                   })()}
+                  {selectedJob.billing_channel === "byok" ? (
+                    <span className="studio-round-credits flex shrink-0 items-center gap-1 text-xs text-[#8a8a94]" title="本条任务使用企业自有 API Key 生成，不消耗平台积分">
+                      <KeyRound size={13} aria-hidden />企业自有 Key
+                    </span>
+                  ) : null}
                 </div>
               </article>
             })}
@@ -3527,9 +3586,23 @@ function OptionControl({
   onChange: (name: string, value: OptionInputValue) => void
   compact?: boolean
 }) {
+  const changeValue = (nextName: string, nextValue: OptionInputValue) => {
+    const nextValues = { ...values, [nextName]: nextValue }
+    onChange(nextName, nextValue)
+    for (const [dependentName, dependentDefinition] of Object.entries(definitions)) {
+      if (dependentName === nextName) continue
+      const choices = dependentNumericChoices(dependentDefinition, nextValues)
+      if (!choices?.length) continue
+      const numericChoices = choices.map(Number).filter(Number.isFinite).sort((a, b) => a - b)
+      const current = Number(nextValues[dependentName])
+      if (!numericChoices.length || !Number.isFinite(current) || numericChoices.includes(current)) continue
+      const nearest = numericChoices.reduce((candidate, item) => Math.abs(item - current) < Math.abs(candidate - current) ? item : candidate, numericChoices[0])
+      onChange(dependentName, String(nearest))
+    }
+  }
   const compactChrome = "flex h-9 min-w-0 items-center rounded-lg border border-[#37373b] bg-[#222226] shadow-[0_6px_16px_rgba(0,0,0,0.12)]"
   if (definition.type === "boolean") {
-    const toggle = <Switch aria-label={definition.label} checked={Boolean(value)} onChange={(checked) => onChange(name, checked)} size="small" />
+    const toggle = <Switch aria-label={definition.label} checked={Boolean(value)} onChange={(checked) => changeValue(name, checked)} size="small" />
     if (compact) {
       return <div title={definition.description} className="studio-control-shell flex h-9 min-w-0 shrink-0 items-center justify-between gap-2.5 whitespace-nowrap rounded-lg border border-[#37373b] bg-[#222226] px-3 text-xs text-[#d8d8df]">
         <span className="min-w-0 leading-4">{definition.label}</span>
@@ -3577,13 +3650,13 @@ function OptionControl({
       value={String(value)}
       options={selectOptions}
       companions={companions}
-      onChange={onChange}
+      onChange={changeValue}
       compact={compact}
       triggerLabel={[ratioLabel, ...companionLabels].filter(Boolean).join(" · ")}
     />
   }
   if (definition.ui_control === "duration-slider" && (definition.type === "number" || definition.type === "integer")) {
-    return <DurationControl name={name} definition={definition} value={Number(value)} onChange={onChange} compact={compact} />
+    return <DurationControl name={name} definition={definition} value={Number(value)} choices={dependentNumericChoices(definition, values)} onChange={changeValue} compact={compact} />
   }
   if (definition.ui_control === "select" || (selectOptions.length && definition.ui_control !== "input-number")) {
     return <div title={definition.description} className={`studio-control-shell ${compact ? `${compactChrome} gap-2 px-3 w-full studio-compact-select` : "min-w-0"}`} style={compact ? { "--studio-compact-select-width": `${compactSelectWidth(selectOptions)}px` } as CSSProperties : undefined}>
@@ -3592,7 +3665,7 @@ function OptionControl({
       <Select
         aria-label={definition.label}
         value={String(value)}
-        onChange={(nextValue) => onChange(name, String(nextValue))}
+        onChange={(nextValue) => changeValue(name, String(nextValue))}
         className="studio-select min-w-0 w-full flex-1"
         popupClassName="studio-select-popup"
         options={selectOptions}
@@ -3603,13 +3676,13 @@ function OptionControl({
     return <div title={definition.description} className={`studio-control-shell ${compact ? `${compactChrome} gap-1 px-2 w-full ${definition.ui_inline_label ? "sm:w-[220px]" : "sm:w-[112px]"}` : "min-w-0"}`}>
       {!compact && <span className="mb-1.5 block text-[11px] text-[#9898a2]">{definition.label}</span>}
       {compact && definition.ui_inline_label ? <span className="studio-toolbar-label">{definition.label}</span> : null}
-      <InputNumber aria-label={definition.label} value={Number(value)} onChange={(nextValue) => { if (nextValue !== null) onChange(name, String(nextValue)) }} min={definition.minimum} max={definition.maximum} step={definition.step} controls className="studio-number min-w-0 w-full flex-1" addonAfter={!compact ? definition.unit : undefined} />
+      <InputNumber aria-label={definition.label} value={Number(value)} onChange={(nextValue) => { if (nextValue !== null) changeValue(name, String(nextValue)) }} min={definition.minimum} max={definition.maximum} step={definition.step} controls className="studio-number min-w-0 w-full flex-1" addonAfter={!compact ? definition.unit : undefined} />
       {compact && definition.unit ? <span className="studio-toolbar-unit shrink-0 pr-0.5 text-xs text-[#85858d]">{definition.unit}</span> : null}
     </div>
   }
   return <div title={definition.description} className={`studio-control-shell ${compact ? `${compactChrome} px-3 w-full sm:w-[172px]` : "min-w-0"}`}>
     {!compact && <span className="mb-1.5 block text-[11px] text-[#9898a2]">{definition.label}</span>}
-    <Input aria-label={definition.label} value={String(value)} onChange={(event) => onChange(name, event.target.value)} className="studio-input" />
+    <Input aria-label={definition.label} value={String(value)} onChange={(event) => changeValue(name, event.target.value)} className="studio-input" />
   </div>
 }
 
@@ -3684,28 +3757,34 @@ function VisualSettingsControl({
 }
 
 function DurationControl({
-  name, definition, value, onChange, compact,
+  name, definition, value, choices, onChange, compact,
 }: {
   name: string
   definition: OptionDefinition
   value: number
+  choices: number[] | null
   onChange: (name: string, value: OptionInputValue) => void
   compact: boolean
 }) {
-  const minimum = definition.minimum ?? 0
-  const maximum = definition.maximum ?? Math.max(minimum + 1, value)
-  const step = definition.step ?? 1
+  const normalizedChoices = choices?.map(Number).filter(Number.isFinite).sort((a, b) => a - b) ?? null
+  const minimum = normalizedChoices?.[0] ?? definition.minimum ?? 0
+  const maximum = normalizedChoices?.[normalizedChoices.length - 1] ?? definition.maximum ?? Math.max(minimum + 1, value)
+  const step = normalizedChoices ? 1 : definition.step ?? 1
   const markValues = Array.from({ length: 5 }, (_, index) => {
     const raw = minimum + ((maximum - minimum) * index) / 4
     return Math.round(raw / step) * step
   })
-  const marks = Object.fromEntries(markValues.map((mark) => [mark, <span key={mark}>{mark}</span>]))
+  const marks = Object.fromEntries((normalizedChoices ?? markValues).map((mark) => [mark, <span key={mark}>{mark}</span>]))
+  const snapValue = (nextValue: number) => {
+    if (!normalizedChoices?.length) return nextValue
+    return normalizedChoices.reduce((nearest, item) => Math.abs(item - nextValue) < Math.abs(nearest - nextValue) ? item : nearest, normalizedChoices[0])
+  }
   const content = <div className="w-[min(360px,calc(100vw-32px))] p-1.5">
     <p className="mb-4 px-1 text-xs font-medium text-[#d8d8df]">选择视频生成{definition.label}</p>
     <div className="flex items-start gap-4 px-1">
-      <Slider aria-label={definition.label} className="studio-duration-slider min-w-0 flex-1" min={minimum} max={maximum} step={step} marks={marks} value={value} onChange={(nextValue) => { if (typeof nextValue === "number") onChange(name, String(nextValue)) }} tooltip={{ formatter: (nextValue) => `${nextValue ?? value}${definition.unit ?? ""}` }} />
+      <Slider aria-label={definition.label} className="studio-duration-slider min-w-0 flex-1" min={minimum} max={maximum} step={normalizedChoices ? null : step} marks={marks} value={snapValue(value)} onChange={(nextValue) => { if (typeof nextValue === "number") onChange(name, String(snapValue(nextValue))) }} tooltip={{ formatter: (nextValue) => `${nextValue ?? value}${definition.unit ?? ""}` }} />
       <div className="flex h-10 w-[100px] shrink-0 items-center rounded-lg bg-white/[0.06] px-1">
-        <InputNumber aria-label={`手动输入${definition.label}`} value={value} min={minimum} max={maximum} step={step} controls onChange={(nextValue) => { if (nextValue !== null) onChange(name, String(nextValue)) }} className="studio-duration-number w-full" />
+        <InputNumber aria-label={`手动输入${definition.label}`} value={snapValue(value)} min={minimum} max={maximum} step={step} controls onChange={(nextValue) => { if (nextValue !== null) onChange(name, String(snapValue(Number(nextValue)))) }} className="studio-duration-number w-full" />
         <span className="pr-1 text-xs text-[#94949e]">{definition.unit}</span>
       </div>
     </div>

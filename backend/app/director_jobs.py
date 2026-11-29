@@ -10,6 +10,7 @@ from typing import Any
 from urllib.error import URLError
 
 from .config import settings
+from .cloud_video_service import CloudVideoService
 from .enterprise_service import ensure_mode_allowed
 from .director_compiler import (
     H3_MAX_REFERENCE_IMAGES,
@@ -38,6 +39,7 @@ from .models import JobStatus
 from .resource_storage import resource_object_url
 from .storage import JobCreditQuote, JobStore
 from .workflow_registry import (
+    dashscope_profile_for_workflow,
     normalize_options,
     validate_option_relationships,
     validate_references,
@@ -462,7 +464,20 @@ def create_queued_job(
     workflow_for(mode)
     # 企业模型访问策略：导演台链路（批量台/镜头渲染/工坊）与浏览器提交共用同一校验。
     ensure_mode_allowed(store, owner_user_id, mode)
+    byok_config = None
     if is_cloud_video_workflow(mode):
+        from .enterprise_byok import default_service as byok_default_service
+
+        byok_service = byok_default_service()
+        if byok_service is not None:
+            # 企业自有 Key 生效：可用性按企业凭据判定，任务不扣积分。
+            byok_config = byok_service.active_for_user(owner_user_id, "video")
+        if dashscope_profile_for_workflow(mode):
+            available, reason = CloudVideoService.instance().workflow_availability(
+                "dashscope", mode, api_key=byok_config.get("api_key") if byok_config else None,
+            )
+            if not available:
+                raise ValueError(reason or "百炼视频工作流不可用。")
         # 导演链路透传 H3 语义参数（quality/speed 等），云端工作流按自身 schema 裁剪档位
         options = clamp_cloud_video_options(mode, options)
     refs = list(references or [])
@@ -470,7 +485,9 @@ def create_queued_job(
     generation_options = normalize_options(mode, options or {})
     validate_option_relationships(mode, generation_options, len(refs))
     job_id = new_job_id()
-    quote = billing(mode, generation_options, len(refs)) if billing is not None else None
+    quote = None
+    if byok_config is None and billing is not None:
+        quote = billing(mode, generation_options, len(refs))
     if refs:
         upload_dir = settings.uploads_dir / owner_user_id / job_id
         upload_dir.mkdir(parents=True, exist_ok=True)
@@ -493,6 +510,8 @@ def create_queued_job(
         owner_user_id=owner_user_id,
         title=title,
         credit_quote=quote,
+        billing_channel="byok" if byok_config else None,
+        billing_enterprise_id=str(byok_config.get("enterprise_id")) if byok_config else None,
     )
 
 

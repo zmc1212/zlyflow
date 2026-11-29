@@ -17,7 +17,7 @@ import base64
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 from ..grs_client import GrsClient, GrsError
 
@@ -35,7 +35,21 @@ class CloudVideoError(RuntimeError):
 
 
 class CloudVideoTemporaryError(CloudVideoError):
-    """临时性错误（429/5xx 等），轮询时可退避重试。"""
+    """临时性错误（429/5xx 等），轮询时可退避重试。
+
+    ``status_code`` / ``retry_after`` are deliberately optional so existing
+    adapters and callers keep the old exception shape while the shared video
+    capacity layer can distinguish a definitely rejected submit (HTTP 429)
+    from an ambiguous upstream failure.
+    """
+
+    def __init__(
+        self, message: str, *, status_code: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after = retry_after
 
 
 class CloudVideoConnectionError(CloudVideoTemporaryError):
@@ -44,6 +58,14 @@ class CloudVideoConnectionError(CloudVideoTemporaryError):
 
 class CloudVideoUncertainSubmitError(CloudVideoError):
     """提交请求可能已到达厂商（读超时等），禁止自动重试；调用方必须提示扣费风险。"""
+
+
+class CloudVideoRemoteTimeout(CloudVideoError):
+    """本地轮询窗口已到，但远端任务可能仍在运行。"""
+
+    def __init__(self, message: str, *, remote_task_id: str) -> None:
+        super().__init__(message)
+        self.remote_task_id = remote_task_id
 
 
 def with_cloud_video_billing_caution(message: str) -> str:
@@ -173,10 +195,16 @@ CLOUD_VIDEO_PROVIDERS: dict[str, CloudVideoProviderSpec] = {
             api_key_label="API Key",
             base_url_hint="官方国内平台 https://api.minimax.cn；API Key 在控制台 platform.minimax.cn「接口密钥」创建，需开通 H3 视频模型按量购买",
         ),
+        CloudVideoProviderSpec(
+            key="dashscope",
+            label="阿里云百炼",
+            default_base_url="https://dashscope.aliyuncs.com/api/v1",
+            base_url_hint="华北2（北京），支持百炼业务空间专属域名；在百炼模型广场开通需要的视频模型",
+        ),
     )
 }
 
-CLOUD_VIDEO_PROVIDER_ORDER: tuple[str, ...] = ("kling", "jimeng", "hailuo", "scnet", "grs", "minimax")
+CLOUD_VIDEO_PROVIDER_ORDER: tuple[str, ...] = tuple(CLOUD_VIDEO_PROVIDERS)
 
 
 def cloud_video_provider_keys() -> tuple[str, ...]:
@@ -268,6 +296,7 @@ class CloudVideoSubmitRequest:
         video_references: list[Path] | None = None,
         options: dict[str, Any] | None = None,
         client_ref: str | None = None,
+        media_url: Callable[[Path], str] | None = None,
     ) -> None:
         self.model = model
         self.prompt = prompt
@@ -279,6 +308,7 @@ class CloudVideoSubmitRequest:
         self.video_references = list(video_references or [])
         self.options = dict(options or {})
         self.client_ref = client_ref
+        self.media_url = media_url
 
 
 class CloudVideoAdapter(Protocol):
@@ -320,6 +350,7 @@ __all__ = [
     "CloudVideoSubmitRequest",
     "CloudVideoTemporaryError",
     "CloudVideoUncertainSubmitError",
+    "CloudVideoRemoteTimeout",
     "cloud_video_provider_defaults",
     "cloud_video_provider_keys",
     "cloud_video_provider_spec",

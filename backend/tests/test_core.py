@@ -885,6 +885,13 @@ class ApiDocumentationTests(unittest.TestCase):
                     JobMode.CLOUD_MINIMAX_H3_I2V.value,
                     JobMode.CLOUD_MINIMAX_H3_FL2V.value,
                     JobMode.CLOUD_MINIMAX_H3_R2V.value,
+                    JobMode.CLOUD_DASHSCOPE_WAN_T2V.value,
+                    JobMode.CLOUD_DASHSCOPE_WAN_I2V.value,
+                    JobMode.CLOUD_DASHSCOPE_WAN_FL2V.value,
+                    JobMode.CLOUD_DASHSCOPE_WAN_R2V.value,
+                    JobMode.CLOUD_DASHSCOPE_WAN_PRIME_I2V.value,
+                    JobMode.CLOUD_DASHSCOPE_WAN_PRIME_FL2V.value,
+                    JobMode.CLOUD_DASHSCOPE_WAN_PRIME_R2V.value,
                 }
                 for workflow in WORKFLOWS
             )

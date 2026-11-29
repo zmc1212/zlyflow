@@ -1,10 +1,11 @@
 import type { Edge, Node } from "@xyflow/react"
 import { normalizeCanvasCover } from "./canvas-cover"
+import { EMPTY_STYLING_DRAFT, readStylingDraft, type StylingDraft } from "./styling/styling-model"
 
 export const CANVAS_SCHEMA_VERSION = 2
 export const LEGACY_CANVAS_SCHEMA_VERSION = 1
 export const UNKNOWN_NODE_TYPE = "unknown"
-export const CANVAS_NODE_TYPES = ["text", "image", "video", "artboard", "generator", "audio", "timeline"] as const
+export const CANVAS_NODE_TYPES = ["text", "image", "video", "artboard", "generator", "audio", "timeline", "styling"] as const
 export type CanvasNodeType = (typeof CANVAS_NODE_TYPES)[number]
 
 const knownNodeTypes = new Set<string>(CANVAS_NODE_TYPES)
@@ -85,6 +86,7 @@ export type CanvasNodeData = {
   instrumental?: boolean
   /** 音频任务进度 0-100（后端未给时为 undefined）。 */
   jobProgress?: number | null
+  styling?: StylingDraft
 }
 
 export type CanvasCoverPatch = Pick<CanvasNodeData, "cover" | "coverSource" | "coverTime">
@@ -373,6 +375,7 @@ function normalizeCanvasNode(node: CanvasNode): CanvasNode {
     data,
   }
   if (knownNodeTypes.has(rawType)) {
+    if (rawType === "styling") data.styling = readStylingDraft(data.styling)
     return { ...normalized, type: rawType }
   }
   return {
@@ -470,6 +473,7 @@ const CANVAS_FALLBACK_NODE_SIZES: Record<string, { width: number; height: number
   generator: { width: 400, height: 290 },
   audio: { width: 320, height: 320 },
   timeline: { width: 880, height: 240 },
+  styling: { width: 360, height: 210 },
   unknown: { width: 260, height: 150 },
 }
 
@@ -497,6 +501,7 @@ export function canvasNodeTypeLabel(type: string | null | undefined): string {
   if (type === "generator") return "生成"
   if (type === "audio") return "音频"
   if (type === "timeline") return "时间线"
+  if (type === "styling") return "造型工作台"
   return "未识别"
 }
 
@@ -929,6 +934,20 @@ export function createTimelineNode(
     position,
     data: { label: name },
     style: { width: 880, height: 240 },
+  }
+}
+
+export function createStylingNode(
+  position: { x: number; y: number },
+  label: string,
+  styling: StylingDraft = EMPTY_STYLING_DRAFT,
+): CanvasNode {
+  return {
+    id: nextNodeId("styling"),
+    type: "styling",
+    position,
+    data: { label, styling },
+    style: { ...CANVAS_FALLBACK_NODE_SIZES.styling },
   }
 }
 

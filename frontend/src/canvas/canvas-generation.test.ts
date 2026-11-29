@@ -464,6 +464,7 @@ describe("canvas job form and result", () => {
     expect(form.get("prompt")).toBe("雨夜街道")
     expect(form.get("options")).toBe(JSON.stringify({ aspect_ratio: "9:16", duration: 5 }))
     expect(form.get("title")).toBe("画布生成")
+    expect(form.get("origin")).toBe("canvas")
     expect(form.getAll("references").map((item) => (item as File).name)).toEqual(["first.png", "second.png"])
   })
 

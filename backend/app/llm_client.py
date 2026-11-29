@@ -28,6 +28,12 @@ from .zhipu_catalog import (
     zhipu_model_free,
     zhipu_requires_thinking,
 )
+from .provider_limits import (
+    ProviderLimitBusy,
+    get_provider_limits,
+    llm_pool_key,
+    parse_retry_after,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -245,12 +251,25 @@ class LlmTemporaryError(LlmError):
     pass
 
 
+class LlmRateLimitError(LlmError):
+    """The local provider gate or upstream rejected this attempt for rate limits."""
+
+    def __init__(self, message: str, *, retry_after: float | None = None, local: bool = False) -> None:
+        super().__init__(message)
+        self.retry_after = max(0.0, float(retry_after)) if retry_after is not None else None
+        self.local = bool(local)
+
+
 class LlmStreamStalled(LlmTemporaryError):
     """The stream stopped delivering content while the connection stayed open."""
 
 
 class LlmBillingError(LlmError):
     """Upstream refused the call because of quota, arrears, or insufficient balance."""
+
+
+class LlmBillingRateLimitError(LlmRateLimitError, LlmBillingError):
+    """A provider returned HTTP 429 with a billing or account quota error."""
 
 
 class LlmAuthError(LlmError):
@@ -434,8 +453,62 @@ def normalize_http_timeout(timeout: float | tuple[float, float]) -> tuple[float,
     return (LLM_CONNECT_TIMEOUT_SECONDS, float(timeout))
 
 
+def _messages_include_media(messages: list[dict[str, Any]]) -> bool:
+    """Detect content whose token estimate depends on the provider's media encoder."""
+    media_types = {"image", "image_url", "input_image", "video", "video_url", "audio", "audio_url", "input_audio", "file"}
+
+    def contains(value: Any) -> bool:
+        if isinstance(value, dict):
+            block_type = str(value.get("type") or "").lower()
+            if block_type in media_types or media_types.intersection(value):
+                return True
+            return any(contains(item) for item in value.values())
+        if isinstance(value, (list, tuple)):
+            return any(contains(item) for item in value)
+        return False
+
+    return any(contains(message.get("content")) for message in messages if isinstance(message, dict))
+
+
+def _estimate_text_tokens(payload: dict[str, Any], max_tokens: int) -> int:
+    """Use the UTF-8 size of the request as an estimate, including tool schemas."""
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    prompt_tokens = len(encoded)
+    return prompt_tokens + max(0, int(max_tokens))
+
+
+def _actual_total_tokens(usage: Any) -> int | None:
+    """Keep an explicit zero distinct from a response that had no usage block."""
+    if not isinstance(usage, dict):
+        return None
+    if "total_tokens" in usage:
+        try:
+            return max(0, int(usage["total_tokens"]))
+        except (TypeError, ValueError):
+            return None
+    if "prompt_tokens" in usage or "completion_tokens" in usage:
+        try:
+            return max(0, int(usage.get("prompt_tokens") or 0)) + max(0, int(usage.get("completion_tokens") or 0))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _response_status_code(response: requests.Response) -> int:
+    value = getattr(response, "status_code", None)
+    if isinstance(value, int):
+        return value
+    return 200 if bool(getattr(response, "ok", False)) else 500
+
+
+def _response_retry_after(response: requests.Response) -> float | None:
+    if _response_status_code(response) != 429:
+        return None
+    return parse_retry_after(getattr(response, "headers", {}).get("Retry-After"))
+
+
 def is_upstream_llm_failure(error: BaseException | str) -> bool:
-    if isinstance(error, (LlmBillingError, LlmTemporaryError, LlmAuthError)):
+    if isinstance(error, (LlmBillingError, LlmTemporaryError, LlmAuthError, LlmRateLimitError)):
         return True
     text = str(error)
     return (
@@ -449,8 +522,21 @@ def is_upstream_llm_failure(error: BaseException | str) -> bool:
     )
 
 
-def raise_llm_http_error(*, action: str, status: int, upstream: str) -> None:
+def raise_llm_http_error(
+    *, action: str, status: int, upstream: str, retry_after: float | None = None,
+) -> None:
     msg = (upstream or "").strip()[:400] or f"HTTP {status}"
+    if status == 429:
+        if looks_like_llm_billing(msg):
+            raise LlmBillingRateLimitError(
+                format_llm_billing_error(upstream=msg, status=status, action=action),
+                retry_after=retry_after,
+            )
+        suffix = f"请在 {retry_after:.1f} 秒后重试。" if retry_after is not None else "请稍后重试。"
+        raise LlmRateLimitError(
+            append_upstream_log(f"大模型服务请求受限（HTTP 429），{suffix}", msg),
+            retry_after=retry_after,
+        )
     if status == 402 or looks_like_llm_billing(msg):
         raise LlmBillingError(format_llm_billing_error(upstream=msg, status=status, action=action))
     if looks_like_llm_content_filter(msg):
@@ -466,7 +552,7 @@ def raise_llm_http_error(*, action: str, status: int, upstream: str) -> None:
         raise LlmAuthError(append_upstream_log(detail, msg))
     if status == 404 or looks_like_llm_model_missing(msg):
         raise LlmError(append_upstream_log(f"大模型服务未找到指定模型（HTTP {status}）。", msg))
-    if status in {408, 425, 429} or status >= 500:
+    if status in {408, 425} or status >= 500:
         raise LlmTemporaryError(append_upstream_log(
             f"大模型服务{action}暂时不可用（HTTP {status}）。", msg,
         ))
@@ -929,6 +1015,9 @@ def normalize_usage(usage: Any) -> dict[str, int]:
     """Flatten OpenAI/DashScope/DeepSeek usage shapes into token counters."""
     if not isinstance(usage, dict):
         return {}
+    usage_keys = {
+        "prompt_tokens", "input_tokens", "completion_tokens", "output_tokens", "total_tokens",
+    }
     prompt = _token_count(usage.get("prompt_tokens", usage.get("input_tokens")))
     completion = _token_count(usage.get("completion_tokens", usage.get("output_tokens")))
     total = _token_count(usage.get("total_tokens")) or prompt + completion
@@ -944,7 +1033,8 @@ def normalize_usage(usage: Any) -> dict[str, int]:
         usage.get("cache_creation_input_tokens")
         or details.get("cache_creation_tokens")
     )
-    if not prompt and not completion and not total:
+    explicit_zero = any(type(usage.get(key)) in {int, float, str} and usage[key] in (0, "0") for key in usage_keys)
+    if not total and not explicit_zero:
         return {}
     return {
         "prompt_tokens": prompt,
@@ -1046,8 +1136,65 @@ class OpenAICompatibleClient:
             "Content-Type": "application/json",
         }
 
+    def _acquire_call_permit(
+        self,
+        payload: dict[str, Any],
+        model: str,
+        max_tokens: int,
+    ) -> tuple[Any, str, Any] | None:
+        manager = get_provider_limits()
+        if manager is None:
+            return None
+        pool = llm_pool_key(self.base_url)
+        # Media requests share the endpoint's RPM/concurrency budget with text,
+        # but their multimodal token accounting is provider-specific and is not
+        # reserved against the text TPM policy.
+        tokens = 0 if _messages_include_media(payload["messages"]) else _estimate_text_tokens(payload, max_tokens)
+        try:
+            permit = manager.acquire(
+                pool,
+                "llm",
+                model,
+                "call",
+                tokens=tokens,
+                timeout=2.0,
+            )
+        except ProviderLimitBusy as error:
+            retry_after = max(0.0, float(error.retry_after))
+            raise LlmRateLimitError(
+                f"大模型请求暂时达到本地限流上限（{error.reason}），请稍后重试。",
+                retry_after=retry_after,
+                local=True,
+            ) from error
+        return manager, pool, permit
+
+    @staticmethod
+    def _finish_call_permit(
+        context: tuple[Any, str, Any] | None,
+        *,
+        model: str,
+        actual_tokens: int | None,
+        outcome: str,
+        retry_after: float | None = None,
+    ) -> None:
+        if context is None:
+            return
+        manager, pool, permit = context
+        try:
+            manager.note_result(
+                pool,
+                "llm",
+                model,
+                "call",
+                outcome=outcome,
+                retry_after=retry_after,
+            )
+        finally:
+            permit.finish(actual_tokens)
+
     def _json(self, response: requests.Response, action: str) -> dict[str, Any]:
-        if response.status_code >= 400:
+        status = _response_status_code(response)
+        if status >= 400:
             payload: dict[str, Any] | None = None
             try:
                 parsed = response.json()
@@ -1055,7 +1202,13 @@ class OpenAICompatibleClient:
             except Exception:
                 payload = None
             msg = _payload_error_text(payload) or (response.text or "").strip()[:400] or f"HTTP {response.status_code}"
-            raise_llm_http_error(action=action, status=response.status_code, upstream=msg)
+            retry_after = _response_retry_after(response)
+            raise_llm_http_error(
+                action=action,
+                status=status,
+                upstream=msg,
+                retry_after=retry_after,
+            )
         try:
             payload = response.json()
         except ValueError as error:
@@ -1092,7 +1245,12 @@ class OpenAICompatibleClient:
             except Exception:
                 payload = None
             msg = _payload_error_text(payload) or (response.text or "").strip()[:400] or f"HTTP {response.status_code}"
-            raise_llm_http_error(action="拉取模型目录", status=response.status_code, upstream=msg)
+            raise_llm_http_error(
+                action="拉取模型目录",
+                status=_response_status_code(response),
+                upstream=msg,
+                retry_after=_response_retry_after(response),
+            )
         try:
             payload = response.json()
         except ValueError as error:
@@ -1248,74 +1406,99 @@ class OpenAICompatibleClient:
             )
             if enabled
         }
+        permit_context = self._acquire_call_permit(payload, model, max_tokens)
+        response: requests.Response | None = None
+        actual_tokens: int | None = None
+        outcome = "error"
+        retry_after: float | None = None
         try:
-            response = self.session.post(
-                url,
-                headers=self.headers,
-                json=payload,
-                timeout=(connect_timeout, read_timeout),
-                stream=stream,
-            )
-        except requests.exceptions.ConnectTimeout as exc:
-            raise LlmTemporaryError(
-                f"无法在 {connect_timeout:.0f} 秒内连上大模型服务 {self.base_url}。"
-            ) from exc
-        except requests.exceptions.Timeout as exc:
-            raise LlmTemporaryError(
-                f"请求大模型服务超时（等待 {read_timeout:.0f} 秒仍无响应）。"
-                "模型可能仍在生成或首次装入显存，请稍后重试。"
-            ) from exc
-        except requests.exceptions.ConnectionError as exc:
-            raise LlmTemporaryError(f"无法连接大模型服务 {self.base_url}：{exc}") from exc
-        except requests.exceptions.RequestException as exc:
-            raise LlmTemporaryError(f"请求大模型服务异常：{exc}") from exc
-
-        if response.status_code >= 400 and optional_fields:
             try:
-                upstream = (response.text or "").strip()[:400]
-            except Exception:
-                upstream = ""
-            field_name = capability_rejection_field(response.status_code, upstream, optional_fields)
-            if field_name:
-                raise LlmCapabilityError(
-                    field_name,
-                    append_upstream_log(
-                        f"大模型拒绝了可选能力 {field_name}（HTTP {response.status_code}）。",
-                        upstream,
-                    ),
+                response = self.session.post(
+                    url,
+                    headers=self.headers,
+                    json=payload,
+                    timeout=(connect_timeout, read_timeout),
+                    stream=stream,
                 )
+            except requests.exceptions.ConnectTimeout as exc:
+                raise LlmTemporaryError(
+                    f"无法在 {connect_timeout:.0f} 秒内连上大模型服务 {self.base_url}。"
+                ) from exc
+            except requests.exceptions.Timeout as exc:
+                raise LlmTemporaryError(
+                    f"请求大模型服务超时（等待 {read_timeout:.0f} 秒仍无响应）。"
+                    "模型可能仍在生成或首次装入显存，请稍后重试。"
+                ) from exc
+            except requests.exceptions.ConnectionError as exc:
+                raise LlmTemporaryError(f"无法连接大模型服务 {self.base_url}：{exc}") from exc
+            except requests.exceptions.RequestException as exc:
+                raise LlmTemporaryError(f"请求大模型服务异常：{exc}") from exc
 
-        try:
-            if stream:
-                result = self._read_chat_completion_result(
-                    response,
-                    stream=True,
-                    on_chunk=on_chunk,
-                    on_delta=on_delta or _LLM_STREAM_DELTA.get(),
-                    read_timeout=read_timeout,
-                    stream_idle_timeout=stream_idle_timeout,
-                    stream_total_timeout=stream_total_timeout,
-                    include_usage=include_usage,
-                )
-            else:
-                result = self._extract_chat_result(self._json(response, "对话推理"))
-        except LlmError as error:
-            err_text = str(error)
-            if "has no provider supported" in err_text or "not found" in err_text.lower():
-                available_models = self.list_models()
-                if available_models:
-                    top_models = ", ".join(available_models[:6])
-                    raise LlmError(
-                        f"模型 '{model}' 当前平台未开放或不支持直接推理。平台当前开放可用模型推荐：{top_models}"
-                    ) from error
+            response_status = _response_status_code(response)
+            if response_status >= 400 and optional_fields:
+                try:
+                    upstream = (response.text or "").strip()[:400]
+                except Exception:
+                    upstream = ""
+                field_name = capability_rejection_field(response_status, upstream, optional_fields)
+                if field_name:
+                    raise LlmCapabilityError(
+                        field_name,
+                        append_upstream_log(
+                            f"大模型拒绝了可选能力 {field_name}（HTTP {response_status}）。",
+                            upstream,
+                        ),
+                    )
+
+            try:
+                if stream:
+                    result = self._read_chat_completion_result(
+                        response,
+                        stream=True,
+                        on_chunk=on_chunk,
+                        on_delta=on_delta or _LLM_STREAM_DELTA.get(),
+                        read_timeout=read_timeout,
+                        stream_idle_timeout=stream_idle_timeout,
+                        stream_total_timeout=stream_total_timeout,
+                        include_usage=include_usage,
+                    )
+                else:
+                    result = self._extract_chat_result(self._json(response, "对话推理"))
+            except LlmError as error:
+                err_text = str(error)
+                if "has no provider supported" in err_text or "not found" in err_text.lower():
+                    available_models = self.list_models()
+                    if available_models:
+                        top_models = ", ".join(available_models[:6])
+                        raise LlmError(
+                            f"模型 '{model}' 当前平台未开放或不支持直接推理。平台当前开放可用模型推荐：{top_models}"
+                        ) from error
+                raise
+
+            result.content = self._strip_thinking(result.content)
+            result.mode = "native" if tools else "legacy"
+            actual_tokens = _actual_total_tokens(result.usage)
+            record_llm_usage(result.usage)
+            if not result.content and not result.tool_calls:
+                raise LlmError("大模型返回的内容为空")
+            outcome = "ok"
+            return result
+        except LlmRateLimitError as error:
+            retry_after = error.retry_after
+            outcome = "rate_limited"
             raise
-
-        result.content = self._strip_thinking(result.content)
-        result.mode = "native" if tools else "legacy"
-        record_llm_usage(result.usage)
-        if not result.content and not result.tool_calls:
-            raise LlmError("大模型返回的内容为空")
-        return result
+        finally:
+            try:
+                if response is not None:
+                    response.close()
+            finally:
+                self._finish_call_permit(
+                    permit_context,
+                    model=model,
+                    actual_tokens=actual_tokens,
+                    outcome=outcome,
+                    retry_after=retry_after,
+                )
 
     def _read_chat_completion_result(
         self,
@@ -1329,9 +1512,9 @@ class OpenAICompatibleClient:
         stream_total_timeout: float | None = None,
         include_usage: bool = False,
     ) -> ChatResult:
-        if response.status_code >= 400:
+        if _response_status_code(response) >= 400:
             return self._extract_chat_result(self._json(response, "对话推理"))
-        content_type = (response.headers.get("Content-Type") or "").lower()
+        content_type = str(response.headers.get("Content-Type") or "").lower()
         if stream and "json" in content_type and "event-stream" not in content_type:
             return self._extract_chat_result(self._json(response, "对话推理"))
         if stream:
@@ -1845,7 +2028,12 @@ class OpenAICompatibleClient:
             except Exception:
                 payload = None
             msg = _payload_error_text(payload) or (response.text or "").strip()[:400] or f"HTTP {response.status_code}"
-            raise_llm_http_error(action="语音合成", status=response.status_code, upstream=msg)
+            raise_llm_http_error(
+                action="语音合成",
+                status=_response_status_code(response),
+                upstream=msg,
+                retry_after=_response_retry_after(response),
+            )
         body = response.content or b""
         if not body:
             raise LlmError("语音合成返回了空音频")
@@ -1887,7 +2075,12 @@ class OpenAICompatibleClient:
             except Exception:
                 upstream = None
             msg = _payload_error_text(upstream) or (response.text or "").strip()[:400] or f"HTTP {response.status_code}"
-            raise_llm_http_error(action="语音合成", status=response.status_code, upstream=msg)
+            raise_llm_http_error(
+                action="语音合成",
+                status=_response_status_code(response),
+                upstream=msg,
+                retry_after=_response_retry_after(response),
+            )
         try:
             data = response.json()
         except ValueError as error:
@@ -1951,7 +2144,12 @@ class OpenAICompatibleClient:
             except Exception:
                 parsed = None
             msg = _payload_error_text(parsed) or (response.text or "").strip()[:400] or f"HTTP {response.status_code}"
-            raise_llm_http_error(action="语音转写", status=response.status_code, upstream=msg)
+            raise_llm_http_error(
+                action="语音转写",
+                status=_response_status_code(response),
+                upstream=msg,
+                retry_after=_response_retry_after(response),
+            )
         try:
             payload = response.json()
         except Exception as exc:

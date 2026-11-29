@@ -333,6 +333,22 @@ class CreditBillingTests(unittest.TestCase):
         account = self.store.get_or_create_credit_account(self.user_id)
         self.assertEqual(account["balance"], 1000)
 
+    def test_external_job_refund_inherits_unambiguous_price_key(self) -> None:
+        job_id = f"external-refund-{_unique_id()}"
+        self.store.deduct_credits(
+            self.user_id, 200, price_key="cloud:cloud-kling-t2v",
+            ref_type="job", ref_id=job_id,
+        )
+        self.store.refund_credits(
+            self.user_id, 200, ref_type="job", ref_id=job_id,
+        )
+        refunds = [
+            row for row in self.store.list_credit_transactions(user_id=self.user_id)
+            if row["type"] == "refund" and row["ref_id"] == job_id
+        ]
+        self.assertEqual(len(refunds), 1)
+        self.assertEqual(refunds[0]["price_key"], "cloud:cloud-kling-t2v")
+
     def test_succeeded_generation_item_keeps_deduction(self) -> None:
         job_id, item_id = self._create_billable_job()
         self.store.deduct_credits(self.user_id, 200, ref_type="job", ref_id=job_id)
@@ -547,13 +563,13 @@ class CreditEndpointTests(unittest.TestCase):
         self.assertEqual(res.json()["input_image_credits"], 0)
 
     def test_pricing_catalog_endpoint(self) -> None:
-        """价格页数据：档位结构来自注册表，单价来自价格表，只暴露 GRS（H3 / Agnes / Wan）与 MiniMax 官方。"""
+        """价格页数据：档位结构来自注册表，单价来自积分价格表。"""
         res = self.client.get("/api/pricing")
         self.assertEqual(res.status_code, 200)
         body = res.json()
         self.assertEqual(body["credits_per_yuan"], 100)
         providers = {item["key"]: item for item in body["providers"]}
-        self.assertEqual(set(providers), {"grs", "grs-agnes", "grs-wan", "minimax"})
+        self.assertEqual(set(providers), {"grs", "grs-agnes", "grs-wan", "minimax", "dashscope-wan", "dashscope-wan-prime"})
 
         grs = providers["grs"]
         self.assertEqual(len(grs["models"]), 1)
@@ -601,6 +617,117 @@ class CreditEndpointTests(unittest.TestCase):
         self.assertEqual(h3["input_image_credits"], 20)
         self.assertEqual(h3["resolutions"][1]["credits_per_second"], 80)
         self.assertEqual(len(minimax["workflow_ids"]), 4)
+
+        dashscope = providers["dashscope-wan"]
+        self.assertEqual(len(dashscope["workflow_ids"]), 4)
+        self.assertEqual(dashscope["max_reference_images"], 10)
+        self.assertEqual(dashscope["models"][0]["key"], "wan3.0-video")
+        self.assertEqual([item["credits_per_second"] for item in dashscope["models"][0]["resolutions"]], [30, 60, 120])
+
+    def test_dashscope_wan_estimate_charges_only_for_output_seconds(self) -> None:
+        self.login_as(self.employee_token)
+        res = self.client.post("/api/credits/estimate", json={
+            "mode": "cloud-dashscope-wan-r2v",
+            "options": {"duration": 5, "resolution": "720p"},
+            "reference_count": 10,
+        })
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["credits"], 300)
+        self.assertEqual(res.json()["input_image_credits"], 0)
+
+    def test_dashscope_prime_price_uses_its_own_resolution_rate(self) -> None:
+        pricing = self.client.get("/api/pricing").json()["providers"]
+        prime = next(provider for provider in pricing if provider["key"] == "dashscope-wan-prime")
+        self.assertEqual(prime["models"][0]["key"], "wan3.0-video-prime")
+        self.assertEqual([row["credits_per_second"] for row in prime["models"][0]["resolutions"]], [45, 90, 180])
+        self.assertEqual(prime["max_reference_images"], 10)
+        self.login_as(self.employee_token)
+        for kind, reference_count in (("i2v", 1), ("fl2v", 2), ("r2v", 10)):
+            with self.subTest(kind=kind):
+                result = self.client.post("/api/credits/estimate", json={
+                    "mode": f"cloud-dashscope-wan-prime-{kind}",
+                    "options": {"duration": 5, "resolution": "720p"},
+                    "reference_count": reference_count,
+                })
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(result.json()["credits"], 450)
+                self.assertEqual(result.json()["input_image_credits"], 0)
+
+    def test_discovered_pixverse_workflow_exposes_valid_options_and_distinct_audio_prices(self) -> None:
+        from backend.app.cloud_video.dashscope_pixverse import PIXVERSE_V56_I2V
+        from backend.app.cloud_video_service import CloudVideoService
+        from backend.app.workflow_registry import (
+            dashscope_video_workflows_for_model,
+            normalize_options,
+            set_dashscope_models_lookup,
+        )
+
+        (workflow,) = dashscope_video_workflows_for_model(PIXVERSE_V56_I2V)
+        prices = [{
+            "range_name": "Default",
+            "prices": [
+                {"type": price_type, "price": price, "price_unit": "每秒"}
+                for resolution, with_audio, silent in (
+                    ("360p", "0.47", "0.21"), ("540p", "0.47", "0.21"),
+                    ("720p", "0.53", "0.27"), ("1080p", "0.70", "0.44"),
+                )
+                for price_type, price in (
+                    (f"video_ratio_{resolution}", with_audio), (f"{resolution.upper()}_no_audio", silent),
+                )
+            ],
+        }]
+        self.addCleanup(set_dashscope_models_lookup, None)
+        self.assertNotIn(workflow.id, {item["id"] for item in self.client.get("/api/modes").json()["modes"]})
+        service = CloudVideoService(self.store, Fernet.generate_key().decode(), None)
+        service.update_provider("dashscope", {"enabled": True, "api_key": "synthetic-key"})
+        instance = patch.object(CloudVideoService, "_instance", service)
+        instance.start()
+        self.addCleanup(instance.stop)
+        app.state.cloud_video = CloudVideoService
+        set_dashscope_models_lookup(service.enabled_dashscope_video_models)
+
+        self.login_as(self.super_admin_token)
+        headers = {"X-CSRF-Token": csrf_token(self.super_admin_token)}
+        catalog_url = "/api/admin/providers/cloud-video/dashscope/models"
+        upstream = {
+            "models": {PIXVERSE_V56_I2V: {"model": PIXVERSE_V56_I2V, "prices": prices}},
+            "permissions": {},
+            "workspace_key": service._dashscope_catalog._effective_workspace(),
+        }
+        with patch.object(service._dashscope_catalog, "fetch_remote", return_value=upstream):
+            synced = self.client.post(catalog_url + "/sync", headers=headers, json={})
+        self.assertEqual(synced.status_code, 200, synced.text)
+        self.assertFalse(synced.json()["models"][0]["enabled"])
+        enabled = self.client.put(catalog_url, headers=headers, json={"model_id": PIXVERSE_V56_I2V, "enabled": True})
+        self.assertEqual(enabled.status_code, 200, enabled.text)
+
+        modes = self.client.get("/api/modes").json()["modes"]
+        item = next(item for item in modes if item["id"] == workflow.id)
+        self.assertEqual(item["reference_labels"], ["首帧"])
+        properties = next(p for p in item["parameters"] if p["name"] == "options")["schema"]["properties"]
+        self.assertEqual(properties["resolution"]["ui_group"], "primary")
+        self.assertEqual(properties["generate_audio"]["ui_group"], "advanced")
+        self.assertFalse(properties["generate_audio"]["default"])
+        self.assertEqual(properties["duration"]["ui_options_by_resolution"]["1080p"], [5, 8])
+        with self.assertRaisesRegex(ValueError, "当前分辨率不支持"):
+            normalize_options(workflow.id, {"resolution": "1080p", "duration": 10})
+
+        self.login_as(self.employee_token)
+        for audio, expected in ((False, 135), (True, 265)):
+            result = self.client.post("/api/credits/estimate", json={
+                "mode": workflow.id, "reference_count": 1,
+                "options": {"duration": 5, "resolution": "720p", "generate_audio": audio},
+            })
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.json()["credits"], expected)
+        pricing = self.client.get("/api/pricing").json()["providers"]
+        provider = next(provider for provider in pricing if provider["key"] == workflow.id)
+        self.assertEqual([model["label"] for model in provider["models"]], ["无声视频", "有声视频"])
+        self.assertIsNone(provider["models"][0]["resolutions"][-1]["credits_10s"])
+        self.login_as(self.super_admin_token)
+        disabled = self.client.put(catalog_url, headers=headers, json={"model_id": PIXVERSE_V56_I2V, "enabled": False})
+        self.assertEqual(disabled.status_code, 200, disabled.text)
+        self.assertNotIn(workflow.id, {item["id"] for item in self.client.get("/api/modes").json()["modes"]})
 
     def test_pricing_catalog_includes_image_and_ai_call_prices(self) -> None:
         """价格页新增生图与 AI 大模型价格：条目来自目录/价格表，单价与实际扣费口径一致。"""
@@ -810,6 +937,46 @@ class CreditEndpointTests(unittest.TestCase):
             "/api/admin/credits/usage-report", params={"start": "2026-11-20", "end": "2026-11-01"},
         )
         self.assertEqual(invalid.status_code, 422)
+
+    def test_usage_report_backfills_generation_refund_price_key(self) -> None:
+        """终态退款旧流水没有 price_key 时仍归回原任务价格条目。"""
+        user_id = self.employee["id"]
+        self.store.adjust_credit(user_id, 500, type="admin_recharge", reason="退款归组测试")
+        quote = self.credits.quote_job(
+            {"id": user_id}, "cloud-kling-t2v", {"duration": 5, "kling_mode": "std"},
+        )
+        job_id = f"report-refund-{_unique_id()}"
+        self.store.create(
+            job_id, "cloud-kling-t2v", "退款归组", "", None, [],
+            {"duration": 5, "kling_mode": "std"}, owner_user_id=user_id, credit_quote=quote,
+        )
+        item_id = self.store.get(job_id)["rounds"][-1]["generation_items"][0]["id"]
+        self.store.update_generation(item_id, status=JobStatus.FAILED, error="上游失败")
+        current_refund = next(
+            row for row in self.store.list_credit_transactions(user_id=user_id)
+            if row["type"] == "refund" and row["ref_id"] == item_id
+        )
+        self.assertEqual(current_refund["price_key"], "cloud:cloud-kling-t2v")
+        # Simulate a pre-price-key historical refund row.
+        with self.store.connection() as connection:
+            connection.execute(
+                "UPDATE credit_transactions SET price_key = NULL WHERE id = ?",
+                (current_refund["id"],),
+            )
+        historical = next(
+            row for row in self.store.list_credit_transactions(user_id=user_id)
+            if row["type"] == "refund" and row["ref_id"] == item_id
+        )
+        self.assertIsNone(historical["price_key"])
+
+        self.login_as(self.admin_token)
+        result = self.client.get(
+            "/api/admin/credits/usage-report", params={"group_by": "price_key", "scope": "all"},
+        )
+        self.assertEqual(result.status_code, 200, result.text)
+        rows = {row["key"]: row for row in result.json()["rows"]}
+        self.assertEqual(rows["cloud:cloud-kling-t2v"]["refunds"], 1)
+        self.assertEqual(rows["cloud:cloud-kling-t2v"]["refunded_credits"], 200)
 
     def test_provider_price_sync_writes_llm_rules(self) -> None:
         """拉取失败时回退内置官方价，按 1.5 系数换算并切 per_token。"""

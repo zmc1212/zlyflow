@@ -28,9 +28,9 @@ import { Clock3,
   AlignHorizontalSpaceBetween, AlignStartHorizontal, AlignStartVertical, AlignVerticalSpaceBetween,
   Check, ChevronDown, ChevronLeft, CircleOff, CopyPlus, Download, GitBranch, Hand, History, Image as ImageIcon, ImagePlus, Images, Info, Keyboard,
   Focus, Link2, LoaderCircle, Map as MapIcon, Minus, MoreHorizontal, MousePointer2, MoveDown, MoveRight, Pencil, Plus, Redo2, RefreshCw,
-  AudioLines, PanelRight, Search, Settings, SlidersHorizontal, Sparkles, Square, Trash2, Type, Undo2, Upload, Video, Waypoints,
+  AudioLines, PanelRight, Search, Settings, Shirt, SlidersHorizontal, Sparkles, Square, Trash2, Type, Undo2, Upload, Video, Waypoints,
 } from "lucide-react"
-import { useCallback, useEffect, useMemo, useRef, useState,
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState,
   type ChangeEvent,
   type DragEvent as ReactDragEvent,
   type MouseEvent as ReactMouseEvent,
@@ -70,6 +70,7 @@ import {
   restoreCanvasVersion,
   saveCanvasDraft,
   uploadCanvasMedia,
+  type CanvasMediaUpload,
 } from "./canvas-api"
 import {
   alignCanvasNodes,
@@ -88,6 +89,7 @@ import {
   createGeneratorNode,
   createImageNode,
   createLibraryNode,
+  createStylingNode,
   createTextNode,
   createTimelineNode,
   createVideoNode,
@@ -162,6 +164,8 @@ import {
   canvasModeAcceptsReferenceKind,
   canvasReferenceFile,
   canvasReferenceKind,
+  canvasReferenceLabel,
+  canvasReferencePreviewUrl,
   canvasReferenceUrl,
   canvasResultHistory,
   canvasResultProvenance,
@@ -218,8 +222,16 @@ import {
   type CanvasMediaPreview,
   type CanvasNodeActions,
 } from "./CanvasNodes"
-import { baseNodeTypes } from "./node-registry"
-import { canvasPortGeometry } from "./node-primitives"
+import { buildNodeTypes } from "./node-registry"
+import { canvasPortGeometry, type CanvasReferenceSource } from "./node-primitives"
+import { StylingCanvasNode, StylingNodeContext } from "./styling/StylingCanvasNode"
+import type { StylingCanvasImage } from "./styling/StylingWorkbench"
+import type { StylingCatalogSelection } from "./styling/reference-catalog"
+import { EMPTY_STYLING_DRAFT, newStylingReferenceId, STYLING_ROLES, type StylingDraft } from "./styling/styling-model"
+
+const StylingWorkbench = lazy(() => import("./styling/StylingWorkbench"))
+const StylingReferencePicker = lazy(() => import("./styling/StylingReferencePicker"))
+const canvasNodeTypes = buildNodeTypes({ styling: StylingCanvasNode })
 
 const saveStateLabels: Record<CanvasSaveState, string> = {
   saved: "已保存",
@@ -239,6 +251,7 @@ const CANVAS_NODE_TOOLS = [
   { kind: "audio", label: "音频", actionLabel: "添加音频", icon: AudioLines },
   { kind: "generator", label: "生成节点", actionLabel: "添加生成节点", icon: Sparkles },
   { kind: "timeline", label: "时间线", actionLabel: "添加时间线", icon: Clock3 },
+  { kind: "styling", label: "造型工作台", actionLabel: "添加造型工作台", icon: Shirt },
   { kind: "artboard", label: "画板", actionLabel: "新建画板", icon: Square },
 ] as const
 
@@ -246,6 +259,19 @@ const CANVAS_LOCAL_IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp",
 const CANVAS_LOCAL_VIDEO_EXTENSIONS = new Set([".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi"])
 
 type CanvasNodeTool = (typeof CANVAS_NODE_TOOLS)[number]["kind"]
+type CanvasReferenceTarget = { generatorId: string; sourceId: string | null; kind: CanvasReferenceKind }
+
+function canvasStylingImage(node: CanvasNode): StylingCanvasImage | null {
+  if (canvasReferenceKind(node) !== "image") return null
+  const url = canvasReferenceUrl(node, "image")
+  if (!url) return null
+  return {
+    id: node.id,
+    label: canvasReferenceLabel(node, 1),
+    url,
+    previewUrl: canvasReferencePreviewUrl(node, "image") ?? undefined,
+  }
+}
 
 const canvasNodeFactories = {
   text: createTextNode,
@@ -494,6 +520,8 @@ function CanvasEditorInner({ project, csrfToken, account, onBack }: CanvasEditor
   const [accountOverlay, setAccountOverlay] = useState<CanvasAccountOverlay>(null)
   // 无限画布「时间线」节点：当前全屏编辑的节点 id。
   const [timelineEditorNodeId, setTimelineEditorNodeId] = useState<string | null>(null)
+  const [stylingNodeId, setStylingNodeId] = useState<string | null>(null)
+  const [galleryTarget, setGalleryTarget] = useState<CanvasReferenceTarget | null>(null)
   const [saveState, setSaveState] = useState<CanvasSaveState>(recovery.conflict ? "conflict" : recovery.restored ? "dirty" : "saved")
   const [retryAttempt, setRetryAttempt] = useState(0)
   const [retryDelayMs, setRetryDelayMs] = useState(0)
@@ -570,7 +598,7 @@ function CanvasEditorInner({ project, csrfToken, account, onBack }: CanvasEditor
   const pasteCountRef = useRef(0)
   const pendingAddPointRef = useRef<{ x: number; y: number } | null>(null)
   const pendingUploadPointRef = useRef<{ x: number; y: number } | null>(null)
-  const pendingReferenceSourceRef = useRef<{ generatorId: string; sourceId: string | null; kind: CanvasReferenceKind } | null>(null)
+  const pendingReferenceSourceRef = useRef<CanvasReferenceTarget | null>(null)
   const autoInsertedJobsRef = useRef<Set<string>>(new Set())
   const consumedInsertAssetRef = useRef<string | null>(null)
   const nodesRef = useRef(nodes)
@@ -683,6 +711,12 @@ function CanvasEditorInner({ project, csrfToken, account, onBack }: CanvasEditor
     () => canvasWorkflowList(modesQuery.data?.modes ?? []),
     [modesQuery.data],
   )
+  const stylingNode = stylingNodeId ? nodes.find((node) => node.id === stylingNodeId && node.type === "styling") : undefined
+  const stylingImages = useMemo(() => stylingNodeId ? panelNodes.flatMap((node) => {
+    const image = canvasStylingImage(node)
+    return image ? [image] : []
+  }) : [], [panelNodes, stylingNodeId])
+  const stylingNodeContext = useMemo(() => ({ open: setStylingNodeId, liveJobs }), [liveJobs])
   const progressEntries = useMemo(
     () => canvasProgressEntries(
       nodes,
@@ -1201,6 +1235,22 @@ function CanvasEditorInner({ project, csrfToken, account, onBack }: CanvasEditor
     void queryClient.invalidateQueries({ queryKey: ["credits-transactions"] })
   }, [queryClient])
 
+  const updateStylingDraft = useCallback((id: string, change: (draft: StylingDraft) => StylingDraft) => {
+    setNodes((current) => current.map((node) => node.id === id && node.type === "styling"
+      ? { ...node, data: { ...node.data, styling: change(node.data.styling ?? EMPTY_STYLING_DRAFT) } } : node))
+  }, [setNodes])
+
+  const updateStylingJob = useCallback((job: CanvasJob) => {
+    setLiveJobs((current) => ({
+      ...current,
+      [job.id]: {
+        jobId: job.id, status: job.status, stage: job.stage, progress: job.progress, error: job.error,
+        result: canvasJobResult(job), ...canvasJobLiveDetails(job), updatedAt: Date.now(),
+      },
+    }))
+    refreshCredits()
+  }, [refreshCredits])
+
   const applyGeneratorJobSnapshot = useCallback((jobId: string, job: CanvasJob) => {
     if (isCanvasJobActive(job.status) && job.status !== "awaiting_refine") return
     const matchingNodes = nodesRef.current.filter((item) => item.type === "generator" && item.data.jobId === jobId)
@@ -1278,6 +1328,11 @@ function CanvasEditorInner({ project, csrfToken, account, onBack }: CanvasEditor
   const generatorJobPollKey = useMemo(() => {
     const jobIds = new Set<string>()
     for (const node of nodesRef.current) {
+      if (node.type === "styling") {
+        for (const { id } of node.data.styling?.jobs ?? []) {
+          if (!liveJobs[id] || isCanvasJobActive(liveJobs[id].status)) jobIds.add(id)
+        }
+      }
       if (node.type !== "generator" || !node.data.jobId) continue
       const status = liveJobs[node.data.jobId]?.status ?? node.data.jobStatus
       // Hydrate finished jobs once after opening a draft, including partial counts.
@@ -1569,6 +1624,21 @@ function CanvasEditorInner({ project, csrfToken, account, onBack }: CanvasEditor
     })
   }, [screenToFlowPosition, stageVisibleBounds])
 
+  const addStylingWorkbench = useCallback((point?: { x: number; y: number }, from?: CanvasNode) => {
+    const image = from ? canvasStylingImage(from) : null
+    const center = stageCenter()
+    const position = point ?? (from ? nextCanvasBranchSlot(from, "right", nodesRef.current) : { x: center.x - 180, y: center.y - 105 })
+    const draft: StylingDraft = image ? {
+      ...EMPTY_STYLING_DRAFT,
+      mode: "try-on",
+      references: [{ ...image, id: newStylingReferenceId(), role: "person" }],
+    } : EMPTY_STYLING_DRAFT
+    const node = createStylingNode(position, "造型工作台", draft)
+    if (!point) node.position = findCanvasFreePosition(position, canvasNodeSize(node), nodesRef.current)
+    appendNodes([node])
+    setStylingNodeId(node.id)
+  }, [appendNodes, stageCenter])
+
   const revealAddedNode = useCallback((node: CanvasNode) => {
     const stage = stageRef.current
     if (!stage) return
@@ -1593,7 +1663,7 @@ function CanvasEditorInner({ project, csrfToken, account, onBack }: CanvasEditor
   }, [getViewport, setViewport, stageVisibleBounds])
 
   const addCanvasNode = useCallback((
-    kind: CanvasNodeTool,
+    kind: Exclude<CanvasNodeTool, "styling">,
     point?: { x: number; y: number },
     preferredMediaKind?: CanvasMediaKind,
   ) => {
@@ -1642,6 +1712,7 @@ function CanvasEditorInner({ project, csrfToken, account, onBack }: CanvasEditor
         globalPrompt: () => settingsRef.current.globalPrompt,
         submitGenerator: (nodeId: string) => submitGenerator(nodeId),
         saveNow: () => saveDraft(true),
+        openStylingWorkbench: (nodeId: string) => setStylingNodeId(nodeId),
       })
       const added = nodesRef.current.filter((node) => !before.has(node.id))
       if (added.length) spawnGridRipples(added)
@@ -1679,7 +1750,7 @@ function CanvasEditorInner({ project, csrfToken, account, onBack }: CanvasEditor
           && top + size.height * viewport.zoom > bounds.top
       }).map(node => node.id)
     },
-  }), [nodesRef, edgesRef, setNodes, setEdges, stageCenter, generationModes, getViewport, stageVisibleBounds, submitGenerator, saveDraft, spawnGridRipples])
+  }), [nodesRef, edgesRef, setNodes, setEdges, stageCenter, generationModes, getViewport, stageVisibleBounds, submitGenerator, saveDraft, spawnGridRipples, setStylingNodeId])
 
   const branchGenerate = useCallback((nodeId: string, direction: CanvasBranchDirection) => {
     const source = nodesRef.current.find((node) => node.id === nodeId)
@@ -1963,7 +2034,11 @@ function CanvasEditorInner({ project, csrfToken, account, onBack }: CanvasEditor
   }, [])
 
   /** 参考图入口：上传、资产库、从画布选择三种方式共用；sourceId 为空时新增参考。 */
-  const chooseReferenceSource = useCallback((nodeId: string, kind: CanvasReferenceKind, sourceId: string | null, method: "upload" | "library" | "canvas") => {
+  const chooseReferenceSource = useCallback((nodeId: string, kind: CanvasReferenceKind, sourceId: string | null, method: CanvasReferenceSource) => {
+    if (method === "gallery") {
+      if (kind === "image") setGalleryTarget({ generatorId: nodeId, sourceId, kind })
+      return
+    }
     if (method === "library") {
       openReferenceLibrary(nodeId, kind, sourceId ?? undefined)
       return
@@ -2168,6 +2243,55 @@ function CanvasEditorInner({ project, csrfToken, account, onBack }: CanvasEditor
     localMediaInputRef.current?.click()
   }, [])
 
+  const insertUploadedReference = useCallback((
+    uploaded: Pick<CanvasMediaUpload, "url" | "kind" | "label">,
+    target: CanvasReferenceTarget,
+  ) => {
+    const generator = nodesRef.current.find((node) => node.id === target.generatorId && node.type === "generator")
+    if (!generator) return false
+    const references = incomingGeneratorReferenceNodes(nodesRef.current, edgesRef.current, generator.id)
+    const mode = generationModes.find((item) => item.id === generator.data.workflowId)
+    if (!target.sourceId && (!mode || !canvasCanAddReference(mode, uploaded.kind, references))) {
+      message.warning("当前工作流没有对应的参考素材槽位")
+      return false
+    }
+    const position = { x: generator.position.x - 420, y: generator.position.y + references.length * 48 }
+    const node = uploaded.kind === "video"
+      ? createVideoNode(position, uploaded.url, uploaded.label)
+      : createImageNode(position, uploaded.url, uploaded.label)
+    node.position = findCanvasFreePosition(position, canvasNodeSize(node), nodesRef.current.filter((item) => item.type !== "artboard"))
+    const edge = canvasConnectEdge(node.id, generator.id)
+    appendNodes([node])
+    setEdges((current) => {
+      if (!target.sourceId) return [...current, edge]
+      const matched = current.some((item) => item.target === generator.id && item.source === target.sourceId)
+      const next = current.map((item) => item.target === generator.id && item.source === target.sourceId ? edge : item)
+      return matched ? next : [...current, edge]
+    })
+    selectOnlyNode(generator.id)
+    revealAddedNode(node)
+    message.success(target.sourceId ? "参考素材已替换" : "参考素材已添加")
+    return true
+  }, [appendNodes, generationModes, revealAddedNode, selectOnlyNode, setEdges])
+
+  const importGalleryReference = useCallback(async (choices: StylingCatalogSelection[]) => {
+    const choice = choices[0]
+    if (!choice || !galleryTarget) return
+    const node = nodesRef.current.find((item) => item.id === galleryTarget.generatorId && item.type === "generator")
+    const mode = generationModes.find((item) => item.id === node?.data.workflowId)
+    const references = incomingGeneratorReferenceNodes(nodesRef.current, edgesRef.current, galleryTarget.generatorId)
+      .filter((item) => item.id !== galleryTarget.sourceId)
+    if (!node || !mode || !canvasCanAddReference(mode, "image", references)) {
+      throw new Error("当前工作流没有可用的图片参考位")
+    }
+    const { importStylingCatalogReference } = await import("./styling/reference-catalog")
+    const reference = await importStylingCatalogReference(csrfToken, choice)
+    const label = [reference.label, reference.angle].filter(Boolean).join(" · ")
+    if (!insertUploadedReference({ url: reference.url, kind: "image", label }, galleryTarget)) {
+      throw new Error("当前生成节点已变化，请重新选择参考位")
+    }
+  }, [csrfToken, galleryTarget, generationModes, insertUploadedReference])
+
   const handleLocalMediaUpload = useCallback(async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0]
     event.target.value = ""
@@ -2189,30 +2313,7 @@ function CanvasEditorInner({ project, csrfToken, account, onBack }: CanvasEditor
     try {
       const uploaded = await uploadCanvasMedia(csrfToken, file)
       if (pendingReference) {
-        const generator = nodesRef.current.find((node) => node.id === pendingReference.generatorId && node.type === "generator")
-        if (!generator) return
-        const references = incomingGeneratorReferenceNodes(nodesRef.current, edgesRef.current, generator.id)
-        const mode = generationModes.find((item) => item.id === generator.data.workflowId) ?? null
-        if (!pendingReference.sourceId && (!mode || !canvasCanAddReference(mode, fileKind, references))) {
-          message.warning("当前工作流没有对应的参考素材槽位")
-          return
-        }
-        const position = { x: generator.position.x - 420, y: generator.position.y + references.length * 48 }
-        const node = uploaded.kind === "video"
-          ? createVideoNode(position, uploaded.url, uploaded.label)
-          : createImageNode(position, uploaded.url, uploaded.label)
-        node.position = findCanvasFreePosition(position, canvasNodeSize(node), nodesRef.current.filter((item) => item.type !== "artboard"))
-        const edge = canvasConnectEdge(node.id, generator.id)
-        appendNodes([node])
-        setEdges((current) => {
-          if (!pendingReference.sourceId) return [...current, edge]
-          const matched = current.some((item) => item.target === generator.id && item.source === pendingReference.sourceId)
-          const next = current.map((item) => item.target === generator.id && item.source === pendingReference.sourceId ? edge : item)
-          return matched ? next : [...current, edge]
-        })
-        selectOnlyNode(generator.id)
-        revealAddedNode(node)
-        message.success(pendingReference.sourceId ? "参考素材已替换" : "参考素材已添加")
+        insertUploadedReference(uploaded, pendingReference)
         return
       }
       const center = stageCenter()
@@ -2234,7 +2335,7 @@ function CanvasEditorInner({ project, csrfToken, account, onBack }: CanvasEditor
     } finally {
       dismiss()
     }
-  }, [appendNodes, csrfToken, generationModes, revealAddedNode, selectOnlyNode, setEdges, stageCenter])
+  }, [appendNodes, csrfToken, insertUploadedReference, revealAddedNode, stageCenter])
 
   const onConnect = useCallback((connection: Connection) => {
     if (!connection.source || !connection.target) return
@@ -2285,7 +2386,10 @@ function CanvasEditorInner({ project, csrfToken, account, onBack }: CanvasEditor
       const mode = generationModes.find((item) => item.id === targetNode.data.workflowId)
       return !!mode && canvasCanAddReference(mode, kind, incomingGeneratorReferenceNodes(nodesRef.current, edgesRef.current, target))
     }
-    if (targetNode.type === "image" || targetNode.type === "video") return sourceNode.type === "generator"
+    // 造型工作台 → 图片/视频：与结果回填（styling→image）一致，允许手动拖拽连线。
+    if (targetNode.type === "image" || targetNode.type === "video") {
+      return sourceNode.type === "generator" || sourceNode.type === "styling"
+    }
     if (targetNode.type === "timeline") return ["image", "video", "audio", "generator", "text"].includes(sourceNode.type ?? "")
     return false
   }, [generationModes])
@@ -2526,7 +2630,7 @@ function CanvasEditorInner({ project, csrfToken, account, onBack }: CanvasEditor
         return
       }
       if (event.defaultPrevented || isTypingTarget(event.target)) return
-      if (addImageOpen || exportOpen || projectInfoOpen || assetOpen || preview || pendingImport || connectMenu || contextMenu) return
+      if (addImageOpen || exportOpen || projectInfoOpen || assetOpen || preview || pendingImport || connectMenu || contextMenu || stylingNodeId || galleryTarget) return
       const modifier = event.ctrlKey || event.metaKey
       const key = event.key.toLowerCase()
 
@@ -2602,7 +2706,7 @@ function CanvasEditorInner({ project, csrfToken, account, onBack }: CanvasEditor
     return () => window.removeEventListener("keydown", onKeyDown)
   }, [
     accountOverlay, addCanvasNode, addImageOpen, assetOpen, connectMenu, contextMenu, copySelected, exportOpen, jumpViewpoint, pasteClipboard, patchSettings, pendingImport, preview, projectInfoOpen, redo,
-    referencePick, saveDraft, saveViewpoint, selectAllNodes, selectedNodeIds, setEdges, setNodes, undo,
+    referencePick, saveDraft, saveViewpoint, selectAllNodes, selectedNodeIds, setEdges, setNodes, stylingNodeId, galleryTarget, undo,
   ])
 
   const commitTitle = useCallback(() => {
@@ -2898,6 +3002,7 @@ function CanvasEditorInner({ project, csrfToken, account, onBack }: CanvasEditor
 
   const addNodeFromTool = (kind: CanvasNodeTool, point?: { x: number; y: number }) => {
     if (kind === "image") openAddImageDialog(point)
+    else if (kind === "styling") addStylingWorkbench(point)
     else addCanvasNode(kind, point)
   }
 
@@ -2908,6 +3013,7 @@ function CanvasEditorInner({ project, csrfToken, account, onBack }: CanvasEditor
     { key: "video-generator", icon: <Video size={15} />, label: "视频" },
     { key: "audio", icon: <AudioLines size={15} />, label: "音频" },
     { key: "timeline", icon: <Clock3 size={15} />, label: "时间线" },
+    { key: "styling", icon: <Shirt size={15} />, label: "造型工作台" },
     { key: "artboard", icon: <Square size={15} />, label: "画板" },
     { type: "divider" },
     { key: "library-image", icon: <Images size={15} />, label: "从作品库插入" },
@@ -2999,6 +3105,12 @@ function CanvasEditorInner({ project, csrfToken, account, onBack }: CanvasEditor
     const items: NonNullable<MenuProps["items"]> = [
       { key: "properties", icon: <SlidersHorizontal size={15} />, label: "节点属性" },
     ]
+    if (canvasStylingImage(contextNode)) {
+      items.push({ key: "styling-person", icon: <Shirt size={15} />, label: "用作造型人物" })
+    }
+    if (contextNode.type === "styling") {
+      items.push({ key: "styling-open", icon: <Shirt size={15} />, label: "打开工作台" })
+    }
     if (contextNode.type === "generator") {
       items.push(
         isCanvasJobActive(contextNodeStatus)
@@ -3034,6 +3146,8 @@ function CanvasEditorInner({ project, csrfToken, account, onBack }: CanvasEditor
     setContextMenu(null)
     if (!node) return
     if (key === "properties") openProperties(node.id)
+    else if (key === "styling-person") addStylingWorkbench(undefined, node)
+    else if (key === "styling-open") setStylingNodeId(node.id)
     else if (key === "submit") void submitGenerator(node.id)
     else if (key === "cancel") void cancelGenerator(node.id)
     else if (key === "branch-right") branchGenerate(node.id, "right")
@@ -3495,12 +3609,13 @@ function CanvasEditorInner({ project, csrfToken, account, onBack }: CanvasEditor
 
           <CanvasNodeActionsContext.Provider value={nodeActions}>
           <EditingNodeContext.Provider value={editingNodeContext}>
+          <StylingNodeContext.Provider value={stylingNodeContext}>
           <CanvasGeneratorContext.Provider value={generatorContextValue}>
           <CanvasMediaPreviewContext.Provider value={openMediaPreview}>
             <ReactFlow
               nodes={nodes}
               edges={visibleEdges}
-              nodeTypes={baseNodeTypes}
+              nodeTypes={canvasNodeTypes}
               edgeTypes={canvasEdgeTypes}
               connectionLineComponent={CanvasConnectionLine}
               style={canvasFlowStyle}
@@ -3601,6 +3716,7 @@ function CanvasEditorInner({ project, csrfToken, account, onBack }: CanvasEditor
             <CanvasGridRipples ripples={gridRipples} onDone={removeGridRipple} />
           </CanvasMediaPreviewContext.Provider>
           </CanvasGeneratorContext.Provider>
+          </StylingNodeContext.Provider>
           </EditingNodeContext.Provider>
           </CanvasNodeActionsContext.Provider>
 
@@ -4075,6 +4191,39 @@ function CanvasEditorInner({ project, csrfToken, account, onBack }: CanvasEditor
           onClose={() => setTimelineEditorNodeId(null)}
         />
       )}
+
+      {stylingNode && <Suspense fallback={<Spin fullscreen />}>
+        <StylingWorkbench
+          key={stylingNode.id}
+          title={stylingNode.data.label || "造型工作台"}
+          draft={stylingNode.data.styling ?? EMPTY_STYLING_DRAFT}
+          update={(change) => updateStylingDraft(stylingNode.id, change)}
+          csrfToken={csrfToken}
+          modes={generationModes}
+          modesLoading={modesQuery.isLoading}
+          liveJobs={liveJobs}
+          images={stylingImages}
+          onJobSubmitted={(job, label) => {
+            updateStylingJob(job)
+            updateStylingDraft(stylingNode.id, (draft) => ({
+              ...draft,
+              jobs: [{ id: job.id, label }, ...draft.jobs.filter((item) => item.id !== job.id)],
+            }))
+            void queryClient.invalidateQueries({ queryKey: ["canvas-library"] })
+          }}
+          onJobUpdate={updateStylingJob}
+          onInsertResult={(result, jobId) => {
+            const image = appendResultNode(stylingNode, result, jobId, "right")
+            setStylingNodeId(null)
+            revealAddedNode(image)
+          }}
+          onClose={() => setStylingNodeId(null)}
+        />
+      </Suspense>}
+      {galleryTarget && <Suspense fallback={<Spin fullscreen />}>
+        <StylingReferencePicker roles={STYLING_ROLES} multiple={false}
+          onConfirm={importGalleryReference} onClose={() => setGalleryTarget(null)} />
+      </Suspense>}
 
       <CanvasExportDialog
         open={exportOpen}

@@ -1,17 +1,21 @@
 import { useEffect, useMemo, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
-  Button, Checkbox, Drawer, Input, Modal, Segmented, Select, Switch, Table, Tabs, Tag, Tooltip, TreeSelect, message,
+  Alert, Button, Checkbox, Drawer, Input, Modal, Segmented, Select, Switch, Table, Tabs, Tag, Tooltip, TreeSelect, message,
 } from "antd"
 import { Building2, RefreshCw } from "lucide-react"
 import { apiErrorMessage, jsonMutation, requestJson, type User } from "../api"
 import {
   type Enterprise,
+  type EnterpriseByokChannel,
+  type EnterpriseByokChannelUpdate,
+  type EnterpriseByokSettings,
   type EnterpriseCreditTransaction,
   type EnterpriseDetail,
   type EnterpriseMember,
   type EnterpriseModelKind,
   type EnterprisePolicyItem,
+  ENTERPRISE_BYOK_CHANNEL_LABELS,
   ENTERPRISE_KIND_LABELS,
   ENTERPRISE_POLICY_MODE_LABELS,
   formatCredits,
@@ -34,6 +38,24 @@ import {
 } from "./enterprise-tree"
 
 const MODEL_KINDS: EnterpriseModelKind[] = ["video", "image", "llm", "vlm"]
+
+const BYOK_CHANNELS: EnterpriseByokChannel[] = ["video", "llm"]
+
+type ByokDraft = Record<EnterpriseByokChannel, EnterpriseByokChannelUpdate>
+
+function normalizeByok(settings: EnterpriseByokSettings | undefined | null): ByokDraft {
+  const draft = {} as ByokDraft
+  for (const channel of BYOK_CHANNELS) {
+    const configured = settings?.channels?.[channel] ?? null
+    draft[channel] = {
+      enabled: configured?.enabled ?? false,
+      base_url: configured?.base_url ?? "",
+      model: configured?.model ?? "",
+      api_key: "",
+    }
+  }
+  return draft
+}
 
 const KIND_HINTS: Record<EnterpriseModelKind, string> = {
   video: "文生视频 / 图生视频 / 多参考视频与视频工具工作流，按工作流 ID 勾选。",
@@ -104,6 +126,10 @@ export default function EnterpriseAdminSettings({ csrfToken }: { csrfToken: stri
   const [policyDrafts, setPolicyDrafts] = useState<PolicyDraft | null>(null)
   const [transactionType, setTransactionType] = useState("")
 
+  // BYOK（企业自有 Key）
+  const [byokDrafts, setByokDrafts] = useState<ByokDraft | null>(null)
+  const [byokTestId, setByokTestId] = useState<EnterpriseByokChannel | null>(null)
+
   const enterprisesQuery = useQuery({
     queryKey: ["admin-enterprises"],
     queryFn: () => requestJson<Enterprise[]>("/api/admin/enterprises"),
@@ -128,6 +154,11 @@ export default function EnterpriseAdminSettings({ csrfToken }: { csrfToken: stri
       `/api/admin/enterprises/${detailId}/credits/transactions?limit=100${transactionType ? `&type=${transactionType}` : ""}`,
     ),
     enabled: detailId !== null && drawerTab === "credits",
+  })
+  const byokQuery = useQuery({
+    queryKey: ["admin-enterprise-byok", detailId],
+    queryFn: () => requestJson<EnterpriseByokSettings>(`/api/admin/enterprises/${detailId}/byok`),
+    enabled: detailId !== null && drawerTab === "byok",
   })
 
   const enterprises = useMemo(() => enterprisesQuery.data ?? [], [enterprisesQuery.data])
@@ -191,6 +222,10 @@ export default function EnterpriseAdminSettings({ csrfToken }: { csrfToken: stri
     setEditNotes(detail.enterprise.notes ?? "")
     setEditStatus(detail.enterprise.status === "active")
   }, [detailQuery.data])
+
+  useEffect(() => {
+    if (byokQuery.data) setByokDrafts(normalizeByok(byokQuery.data))
+  }, [byokQuery.data])
 
   const refreshAll = () => {
     queryClient.invalidateQueries({ queryKey: ["admin-enterprises"] })
@@ -299,6 +334,58 @@ export default function EnterpriseAdminSettings({ csrfToken }: { csrfToken: stri
     onError: (error: Error) => message.error(apiErrorMessage(null, error.message)),
   })
 
+  const byokMutation = useMutation({
+    mutationFn: () => {
+      if (!byokDrafts) throw new Error("自有 Key 配置尚未加载")
+      const channels: Partial<Record<EnterpriseByokChannel, EnterpriseByokChannelUpdate>> = {}
+      for (const channel of BYOK_CHANNELS) {
+        const draft = byokDrafts[channel]
+        channels[channel] = {
+          enabled: draft.enabled,
+          base_url: channel === "llm" ? (draft.base_url || null) : null,
+          model: channel === "llm" ? (draft.model || null) : null,
+          api_key: draft.api_key ? draft.api_key : undefined,
+        }
+      }
+      return requestJson<EnterpriseByokSettings>(
+        `/api/admin/enterprises/${detailId}/byok`,
+        jsonMutation(csrfToken, { channels }, "PUT"),
+      )
+    },
+    onSuccess: (settings) => {
+      message.success("企业自有 Key 已保存")
+      setByokDrafts(normalizeByok(settings))
+      queryClient.invalidateQueries({ queryKey: ["admin-enterprise-byok", detailId] })
+    },
+    onError: (error: Error) => message.error(apiErrorMessage(null, error.message)),
+  })
+
+  const byokTestMutation = useMutation({
+    mutationFn: (channel: EnterpriseByokChannel) => {
+      if (!byokDrafts) throw new Error("自有 Key 配置尚未加载")
+      const draft = byokDrafts[channel]
+      return requestJson<{ ok: boolean; message?: string | null }>(
+        `/api/admin/enterprises/${detailId}/byok/${channel}/test`,
+        jsonMutation(csrfToken, {
+          api_key: draft.api_key || undefined,
+          base_url: channel === "llm" ? (draft.base_url || undefined) : undefined,
+          model: channel === "llm" ? (draft.model || undefined) : undefined,
+        }, "POST"),
+      )
+    },
+    onMutate: (channel) => setByokTestId(channel),
+    onSuccess: (result) => {
+      if (result.ok) {
+        message.success(result.message || "连接成功")
+      } else {
+        message.error(result.message || "连接失败")
+      }
+      queryClient.invalidateQueries({ queryKey: ["admin-enterprise-byok", detailId] })
+    },
+    onError: (error: Error) => message.error(apiErrorMessage(null, error.message)),
+    onSettled: () => setByokTestId(null),
+  })
+
   const memberIds = useMemo(
     () => new Set((membersQuery.data ?? []).map((item) => item.id)),
     [membersQuery.data],
@@ -319,6 +406,19 @@ export default function EnterpriseAdminSettings({ csrfToken }: { csrfToken: stri
       return a.mode !== b.mode || a.models.length !== b.models.length || a.models.some((key) => !b.models.includes(key))
     })
   }, [policyDrafts, detailQuery.data])
+
+  const dirtyByok = useMemo(() => {
+    if (!byokDrafts) return false
+    const configured = normalizeByok(byokQuery.data)
+    return BYOK_CHANNELS.some((channel) => {
+      const a = byokDrafts[channel]
+      const b = configured[channel]
+      return a.enabled !== b.enabled
+        || (a.base_url || "") !== (b.base_url || "")
+        || (a.model || "") !== (b.model || "")
+        || !!a.api_key
+    })
+  }, [byokDrafts, byokQuery.data])
 
   const enterpriseColumns = [
     {
@@ -586,6 +686,7 @@ export default function EnterpriseAdminSettings({ csrfToken }: { csrfToken: stri
               { key: "members", label: "成员与用量" },
               { key: "credits", label: "积分与流水" },
               { key: "policies", label: "模型权限" },
+              { key: "byok", label: "自有 Key" },
               { key: "profile", label: "基本信息" },
             ]}
           />
@@ -739,6 +840,127 @@ export default function EnterpriseAdminSettings({ csrfToken }: { csrfToken: stri
               </Button>
               {dirtyPolicies ? <span className="text-xs text-amber-600">有未保存的修改</span> : <span className="text-xs text-[#6b7280]">与当前生效配置一致</span>}
               <Button type="text" disabled={!dirtyPolicies} onClick={() => setPolicyDrafts(normalizePolicies(detailQuery.data!.policies))}>放弃修改</Button>
+            </div>
+          </div>
+        ) : null}
+
+        {detailQuery.data && drawerTab === "byok" && byokDrafts ? (
+          <div className="mt-4">
+            <Alert
+              className="!mb-4"
+              type="info"
+              showIcon
+              message="企业自有 Key（BYOK）"
+              description="启用后，该企业成员的对应渠道调用将改用企业自己的 API Key，且不再消耗平台积分。Key 加密存储、仅掩码回显；Key 失效时任务会直接失败并提示重新配置，不会回退平台 Key。"
+            />
+            <div className="space-y-4">
+              {BYOK_CHANNELS.map((channel) => {
+                const draft = byokDrafts[channel]
+                const config = byokQuery.data?.channels?.[channel] ?? null
+                const testing = byokTestId === channel
+                return (
+                  <section key={channel} className="rounded-xl border border-black/[0.06] p-4">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <h3 className="text-sm font-semibold text-[#111827]">{ENTERPRISE_BYOK_CHANNEL_LABELS[channel]}</h3>
+                      <Switch
+                        checked={draft.enabled}
+                        onChange={(checked) => setByokDrafts((current) => current && ({
+                          ...current,
+                          [channel]: { ...current[channel], enabled: checked },
+                        }))}
+                        aria-label={`启用${ENTERPRISE_BYOK_CHANNEL_LABELS[channel]}自有 Key`}
+                      />
+                      <span className="text-xs text-[#6b7280]">
+                        {channel === "llm"
+                          ? "剧本、提示词优化、导演台对话等大模型调用"
+                          : "云端视频（百炼 / MiniMax 等云厂商）任务"}
+                      </span>
+                      {config?.api_key_masked ? (
+                        <Tag className="!m-0" bordered={false}>已存 Key：{config.api_key_masked}</Tag>
+                      ) : (
+                        <Tag className="!m-0" bordered={false} color="warning">未保存 Key</Tag>
+                      )}
+                    </div>
+                    {channel === "llm" ? (
+                      <div className="mt-3 grid gap-3 md:grid-cols-2">
+                        <label className="block text-xs font-medium text-[#4b5563]">
+                          自定义端点（可选）
+                          <Input
+                            value={draft.base_url ?? ""}
+                            onChange={(event) => setByokDrafts((current) => current && ({
+                              ...current,
+                              [channel]: { ...current[channel], base_url: event.target.value },
+                            }))}
+                            placeholder="留空沿用平台端点，例如 https://api.deepseek.com/v1"
+                            className="mt-1.5"
+                          />
+                        </label>
+                        <label className="block text-xs font-medium text-[#4b5563]">
+                          模型名（可选）
+                          <Input
+                            value={draft.model ?? ""}
+                            onChange={(event) => setByokDrafts((current) => current && ({
+                              ...current,
+                              [channel]: { ...current[channel], model: event.target.value },
+                            }))}
+                            placeholder="留空沿用平台模型，例如 deepseek-chat"
+                            className="mt-1.5"
+                          />
+                        </label>
+                      </div>
+                    ) : null}
+                    <label className="mt-3 block text-xs font-medium text-[#4b5563]">
+                      API Key
+                      <Input.Password
+                        value={draft.api_key ?? ""}
+                        onChange={(event) => setByokDrafts((current) => current && ({
+                          ...current,
+                          [channel]: { ...current[channel], api_key: event.target.value },
+                        }))}
+                        placeholder={config?.api_key_masked ? `已保存（${config.api_key_masked}），留空表示不修改` : "粘贴企业自有的 API Key"}
+                        autoComplete="new-password"
+                        className="mt-1.5"
+                      />
+                    </label>
+                    {config?.last_test_status ? (
+                      <Alert
+                        className="!mt-3"
+                        type={config.last_test_status === "ok" ? "success" : "error"}
+                        showIcon
+                        message={
+                          config.last_test_at
+                            ? `最近测试（${config.last_test_at}）：${config.last_test_message || (config.last_test_status === "ok" ? "通过" : "失败")}`
+                            : config.last_test_message || (config.last_test_status === "ok" ? "最近测试：通过" : "最近测试：失败")
+                        }
+                      />
+                    ) : null}
+                    <div className="mt-3">
+                      <Button
+                        disabled={!config?.has_api_key && !draft.api_key}
+                        loading={testing}
+                        onClick={() => byokTestMutation.mutate(channel)}
+                      >
+                        测试连接
+                      </Button>
+                      <span className="ml-2 text-xs text-[#6b7280]">
+                        {config?.last_test_status === "ok" ? "当前配置最近一次连接成功" : "使用下方输入的新 Key（或已保存 Key）发起一次真实连通请求"}
+                      </span>
+                    </div>
+                  </section>
+                )
+              })}
+            </div>
+            <div className="mt-4 flex items-center gap-3">
+              <Button
+                type="primary"
+                loading={byokMutation.isPending}
+                disabled={!dirtyByok}
+                onClick={() => byokMutation.mutate()}
+              >
+                保存自有 Key 配置
+              </Button>
+              {dirtyByok ? <span className="text-xs text-amber-600">有未保存的修改</span> : <span className="text-xs text-[#6b7280]">与当前生效配置一致</span>}
+              <Button type="text" disabled={!dirtyByok} onClick={() => setByokDrafts(normalizeByok(byokQuery.data))}>放弃修改</Button>
             </div>
           </div>
         ) : null}

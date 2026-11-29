@@ -23,6 +23,7 @@ from .grs_catalog import (
     workflow_id_for,
 )
 from .cloud_video.base import cloud_video_provider_defaults
+from .cloud_video.dashscope import DASHSCOPE_WAN_MAX_REFERENCES
 from .config import settings
 from .db import Database, DbConnection, IntegrityError, Row, open_database
 from .models import MAX_CREDIT_AMOUNT, JobMode, JobStatus
@@ -53,7 +54,19 @@ ACTIVE_STATUSES = {
     JobStatus.RUNNING.value,
 }
 
+CLOUD_VIDEO_RECOVERY_STAGE = "远端任务仍在生成，等待后台恢复查询"
+
 RETRYABLE_GENERATION_STATUSES = {JobStatus.FAILED.value, JobStatus.INTERRUPTED.value, JobStatus.CANCELLED.value}
+
+# 任务来源界面：生成菜单默认只展示 studio，画布任务留在画布自己的任务面板里。
+JOB_ORIGIN_STUDIO = "studio"
+JOB_ORIGIN_CANVAS = "canvas"
+JOB_ORIGINS = {JOB_ORIGIN_STUDIO, JOB_ORIGIN_CANVAS, "director_canvas", "tools", "mcp"}
+
+
+def normalize_job_origin(origin: str | None) -> str:
+    value = (origin or "").strip()
+    return value if value in JOB_ORIGINS else JOB_ORIGIN_STUDIO
 
 
 @dataclass(frozen=True)
@@ -176,6 +189,7 @@ class JobStore:
         with self.connection() as connection:
             if self._db.dialect == "mysql":
                 self._db.apply_mysql_schema(connection)
+                self._ensure_column(connection, "jobs", "origin", "VARCHAR(32) NOT NULL DEFAULT 'studio'")
                 self._ensure_column(connection, "canvas_projects", "tags_json", "VARCHAR(512) NOT NULL DEFAULT '[]'")
                 self._ensure_column(connection, "canvas_projects", "is_favorite", "INTEGER NOT NULL DEFAULT 0")
                 self._ensure_column(connection, "canvas_projects", "deleted_at", "VARCHAR(64) NULL")
@@ -201,6 +215,8 @@ class JobStore:
                 self._ensure_column(connection, "credit_transactions", "meta_json", "LONGTEXT NULL")
                 self._ensure_column(connection, "enterprise_credit_transactions", "meta_json", "LONGTEXT NULL")
                 self._ensure_column(connection, "enterprises", "parent_id", "VARCHAR(64) NULL")
+                self._ensure_column(connection, "jobs", "billing_channel", "VARCHAR(16) NULL")
+                self._ensure_column(connection, "jobs", "billing_enterprise_id", "VARCHAR(64) NULL")
                 self._seed_runtime_defaults(connection, migrate_legacy=False)
                 return
             connection.execute(
@@ -246,6 +262,9 @@ class JobStore:
                 "source_generation_item_id": "TEXT",
                 "source_output_index": "INTEGER",
                 "legacy_read_only": "INTEGER NOT NULL DEFAULT 0",
+                "origin": "TEXT NOT NULL DEFAULT 'studio'",
+                "billing_channel": "TEXT",
+                "billing_enterprise_id": "TEXT",
             }
             for name, declaration in additions.items():
                 self._ensure_column(connection, "jobs", name, declaration)
@@ -742,6 +761,20 @@ class JobStore:
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (enterprise_id, user_id)
                 );
+
+                CREATE TABLE IF NOT EXISTS enterprise_byok_settings (
+                    enterprise_id TEXT NOT NULL,
+                    channel TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    base_url TEXT,
+                    model TEXT,
+                    api_key_encrypted TEXT,
+                    last_test_status TEXT,
+                    last_test_message TEXT,
+                    last_test_at TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (enterprise_id, channel)
+                );
                 """
             )
             self._ensure_column(connection, "canvas_projects", "tags_json", "TEXT NOT NULL DEFAULT '[]'")
@@ -891,6 +924,11 @@ class JobStore:
             "GRS Wan 3.0 成本直换（上游 ¥0.135/0.27/0.54 每秒 = 2700/5400/10800 积分 ÷ 20000 积分每元）；"
             "参考图前 5 张免费（官方未公布图片价，管理端可改）；加差价直接改供应商系数或分档单价"
         )
+        dashscope_wan_native = native_config({"480p": 0.30, "720p": 0.60, "1080p": 1.20})
+        dashscope_wan_native["input_image_free_quota"] = DASHSCOPE_WAN_MAX_REFERENCES
+        dashscope_wan_note = "百炼万相 3.0 标准版（北京）按成片秒数计费，基准采用官网原价，参考图不单独收费。"
+        dashscope_prime_native = native_config({"480p": 0.45, "720p": 0.90, "1080p": 1.80})
+        dashscope_prime_native["input_image_free_quota"] = DASHSCOPE_WAN_MAX_REFERENCES
         cloud_rules = [
             ("cloud-kling-t2v", {"std": 40, "pro": 80}, None, None),
             ("cloud-kling-i2v", {"std": 40, "pro": 80}, None, None),
@@ -938,6 +976,20 @@ class JobStore:
                     grs_wan_native,
                 )
                 for kind in ("t2v", "i2v", "fl2v", "r2v")
+            ),
+            *(
+                (f"cloud-dashscope-wan-{kind}", {"480p": 30, "720p": 60, "1080p": 120},
+                 dashscope_wan_note, dashscope_wan_native)
+                for kind in ("t2v", "i2v", "fl2v", "r2v")
+            ),
+            *(
+                (
+                    f"cloud-dashscope-wan-prime-{kind}",
+                    {"480p": 45, "720p": 90, "1080p": 180},
+                    "百炼万相 3.0 Prime（北京）按成片秒数计费，图片不单独收费。",
+                    dashscope_prime_native,
+                )
+                for kind in ("i2v", "fl2v", "r2v")
             ),
         ]
         # MiniMax 官方平台（platform.minimax.cn）：积分按「模型档位:分辨率」分档，官方成本直换。
@@ -1350,12 +1402,16 @@ class JobStore:
         display_prompt: str | None = None,
         credits_per_item: int | None = None,
         credit_quote: JobCreditQuote | None = None,
+        origin: str | None = None,
+        billing_channel: str | None = None,
+        billing_enterprise_id: str | None = None,
     ) -> dict:
         mode_value = self._mode_value(mode)
         media_type = self._media_for_mode(mode_value)
         timestamp = now()
         round_id = str(uuid.uuid4())
         source = source or {}
+        origin_value = normalize_job_origin(origin)
         with self.connection() as connection:
             connection.execute(
                 """INSERT INTO jobs (
@@ -1363,15 +1419,15 @@ class JobStore:
                     source_job_id, source_generation_item_id, source_output_index,
                     status, stage, progress, prompt, negative_prompt, image_size,
                     options_json, submitted_options_json, options_submitted, references_json,
-                    outputs_json, error, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', NULL, ?, ?)""",
+                    outputs_json, error, created_at, updated_at, origin
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', NULL, ?, ?, ?)""",
                 (
                     job_id, owner_user_id, mode_value, media_type, title, round_id,
                     source.get("job_id"), source.get("generation_item_id"), source.get("output_index"),
                     JobStatus.QUEUED.value, "等待排队", 0, prompt, negative_prompt, image_size,
                     json.dumps(options or {}, ensure_ascii=False),
                     json.dumps(submitted_options or {}, ensure_ascii=False), int(submitted_options is not None),
-                    json.dumps(references, ensure_ascii=False), timestamp, timestamp,
+                    json.dumps(references, ensure_ascii=False), timestamp, timestamp, origin_value,
                 ),
             )
             self._insert_round(
@@ -1379,6 +1435,7 @@ class JobStore:
                 image_size, references, options or {}, submitted_options, display_prompt,
                 credits_per_item=credits_per_item,
                 credit_quote=credit_quote, owner_user_id=owner_user_id,
+                billing_channel=billing_channel, billing_enterprise_id=billing_enterprise_id,
             )
         self._bump_content_epoch()
         return self.get(job_id)
@@ -1390,6 +1447,7 @@ class JobStore:
         submitted_options: dict | None, display_prompt: str | None = None,
         credits_per_item: int | None = None,
         credit_quote: JobCreditQuote | None = None, owner_user_id: str | None = None,
+        billing_channel: str | None = None, billing_enterprise_id: str | None = None,
     ) -> None:
         timestamp = now()
         mode_value = self._mode_value(mode)
@@ -1416,6 +1474,12 @@ class JobStore:
             )
             credits_per_item = credit_quote.per_item
             wallet_enterprise_id = account.get("enterprise_id", "")
+        if billing_channel:
+            # BYOK 计费快照：记录该轮提交时的计费口径，供执行链与任务详情回显。
+            connection.execute(
+                "UPDATE jobs SET billing_channel = ?, billing_enterprise_id = ? WHERE id = ?",
+                (billing_channel, billing_enterprise_id, job_id),
+            )
         for index in range(1, count + 1):
             connection.execute(
                 """INSERT INTO generation_items
@@ -1436,6 +1500,7 @@ class JobStore:
         submitted_options: dict | None = None, display_prompt: str | None = None,
         credits_per_item: int | None = None,
         credit_quote: JobCreditQuote | None = None,
+        billing_channel: str | None = None, billing_enterprise_id: str | None = None,
     ) -> dict:
         job = self.get(job_id, include_references=True)
         if job.get("legacy_read_only"):
@@ -1452,6 +1517,7 @@ class JobStore:
                     negative_prompt, image_size, refs, effective_options, submitted_options, display_prompt,
                     credits_per_item=credits_per_item,
                     credit_quote=credit_quote, owner_user_id=job.get("owner_user_id"),
+                    billing_channel=billing_channel, billing_enterprise_id=billing_enterprise_id,
                 )
             except IntegrityError as error:
                 # UNIQUE(job_id, sequence): a concurrent request created the
@@ -1485,16 +1551,18 @@ class JobStore:
         comfy_phase: str | None = None, clear_execution: bool = False,
         cancel_requested: bool | None = None,
         refine_state: dict | None = None, clear_refine_state: bool = False,
+        recovering_remote_task_id: str | None = None,
     ) -> dict:
         incoming_status = status.value if isinstance(status, JobStatus) else status
         updates: dict[str, Any] = {"updated_at": now()}
         with self.connection() as connection:
             refund_terminal = incoming_status in {JobStatus.FAILED.value, JobStatus.CANCELLED.value}
-            if refund_terminal:
+            if refund_terminal or recovering_remote_task_id is not None:
                 connection.execute("BEGIN IMMEDIATE")
                 connection.execute("SELECT id FROM generation_items WHERE id = ?", (generation_item_id,), for_update=True).fetchone()
             row = connection.execute(
                 """SELECT r.job_id, i.round_id, i.status, i.cancel_requested, i.finished_at,
+                i.executor, i.remote_task_id, i.stage,
                 i.credits_billed, i.credits_settled, i.credits_wallet_enterprise_id, j.owner_user_id
                 FROM generation_items i
                 JOIN job_rounds r ON r.id = i.round_id
@@ -1502,6 +1570,12 @@ class JobStore:
                 WHERE i.id = ?""",
                 (generation_item_id,),
             ).fetchone()
+            if recovering_remote_task_id is not None and (
+                row is None or row["executor"] != "cloud_video" or row["status"] != JobStatus.INTERRUPTED.value
+                or row["cancel_requested"] or row["remote_task_id"] != recovering_remote_task_id
+                or row["stage"] != CLOUD_VIDEO_RECOVERY_STAGE
+            ):
+                return {}
             if row is None:
                 raise KeyError(generation_item_id)
             cancelled = row["status"] == JobStatus.CANCELLED.value or bool(row["cancel_requested"])
@@ -1522,7 +1596,7 @@ class JobStore:
                 if incoming_status is not None:
                     updates["status"] = incoming_status
                     if incoming_status in FINISHED_STATUSES:
-                        if not row["finished_at"]:
+                        if recovering_remote_task_id is not None or not row["finished_at"]:
                             updates["finished_at"] = now()
                     elif incoming_status in ACTIVE_STATUSES:
                         updates["finished_at"] = None
@@ -1561,9 +1635,13 @@ class JobStore:
                 wallet_enterprise_id = row["credits_wallet_enterprise_id"]
                 if wallet_enterprise_id is None:
                     wallet_enterprise_id = self._legacy_job_credit_wallet(connection, row["owner_user_id"], row["job_id"])
+                refund_price_key = self._job_refund_price_key(
+                    connection, row["owner_user_id"], row["job_id"], wallet_enterprise_id,
+                )
                 self._route_credit_delta(
                     connection, row["owner_user_id"], refund_credits, type="refund",
-                    reason="任务失败，积分退回", ref_type="generation_item", ref_id=generation_item_id,
+                    reason="任务失败，积分退回", price_key=refund_price_key,
+                    ref_type="generation_item", ref_id=generation_item_id,
                     wallet_enterprise_id=wallet_enterprise_id,
                 )
             self._refresh_round(connection, row["round_id"])
@@ -1935,6 +2013,45 @@ class JobStore:
         ).fetchall()
         return str(wallets[0]["wallet"]) if len(wallets) == 1 else None
 
+    @staticmethod
+    def _job_refund_price_key(
+        connection: DbConnection, user_id: str | None, job_id: str,
+        wallet_enterprise_id: str | None,
+    ) -> str | None:
+        """Return a job charge key only when the historical link is unambiguous."""
+        if not user_id or not job_id:
+            return None
+        if wallet_enterprise_id:
+            rows = connection.execute(
+                """SELECT price_key FROM enterprise_credit_transactions
+                   WHERE enterprise_id = ? AND user_id = ? AND type = 'consume'
+                     AND ref_type = 'job' AND ref_id = ? AND price_key IS NOT NULL""",
+                (wallet_enterprise_id, user_id, job_id),
+            ).fetchall()
+        elif wallet_enterprise_id == "":
+            rows = connection.execute(
+                """SELECT price_key FROM credit_transactions
+                   WHERE user_id = ? AND type = 'consume'
+                     AND ref_type = 'job' AND ref_id = ? AND price_key IS NOT NULL""",
+                (user_id, job_id),
+            ).fetchall()
+        else:
+            personal = connection.execute(
+                """SELECT price_key FROM credit_transactions
+                   WHERE user_id = ? AND type = 'consume'
+                     AND ref_type = 'job' AND ref_id = ? AND price_key IS NOT NULL""",
+                (user_id, job_id),
+            ).fetchall()
+            enterprise = connection.execute(
+                """SELECT price_key FROM enterprise_credit_transactions
+                   WHERE user_id = ? AND type = 'consume'
+                     AND ref_type = 'job' AND ref_id = ? AND price_key IS NOT NULL""",
+                (user_id, job_id),
+            ).fetchall()
+            rows = (*personal, *enterprise)
+        keys = {str(row["price_key"]).strip() for row in rows if str(row["price_key"] or "").strip()}
+        return next(iter(keys)) if len(keys) == 1 else None
+
     def refund_credits(
         self, user_id: str, amount: int, *, reason: str | None = None,
         price_key: str | None = None, ref_type: str | None = None, ref_id: str | None = None,
@@ -1950,6 +2067,10 @@ class JobStore:
                 wallet_enterprise_id = self._legacy_job_credit_wallet(connection, user_id, ref_id)
             if wallet_enterprise_id is None:
                 wallet_enterprise_id = self.get_user_enterprise_id(user_id, connection=connection) or ""
+            if not price_key and ref_type == "job" and ref_id:
+                price_key = self._job_refund_price_key(
+                    connection, user_id, ref_id, wallet_enterprise_id,
+                )
             if once and ref_id:
                 if wallet_enterprise_id:
                     table, column, wallet_id = "enterprise_credit", "enterprise_id", wallet_enterprise_id
@@ -2619,6 +2740,122 @@ class JobStore:
                 data["meta"] = None
             decoded.append(data)
         return decoded
+
+    def _backfill_usage_refund_price_keys(
+        self, connection: DbConnection, rows: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Recover the price key for refunds written by older job paths.
+
+        ``update_generation`` historically wrote ``generation_item`` refunds
+        without a price key, while the original charge is attached to the job.
+        Resolve that link at read time so reports remain useful for old rows and
+        for refunds whose charge happened outside the selected date range.
+        Existing explicit keys always win; ambiguous legacy links stay
+        unclassified instead of being assigned to the wrong model.
+        """
+        refunds = [
+            row for row in rows
+            if row.get("type") == "refund"
+            and not str(row.get("price_key") or "").strip()
+            and row.get("ref_id")
+            and row.get("ref_type") in {"job", "generation_item"}
+        ]
+        if not refunds:
+            return rows
+
+        def chunks(values: list[str], size: int = 500):
+            for start in range(0, len(values), size):
+                yield values[start:start + size]
+
+        item_jobs: dict[str, str] = {}
+        item_ids = [str(row["ref_id"]) for row in refunds if row.get("ref_type") == "generation_item"]
+        if item_ids and self._db.table_exists(connection, "generation_items") and self._db.table_exists(connection, "job_rounds"):
+            for batch in chunks(item_ids):
+                placeholders = ",".join("?" for _ in batch)
+                item_rows = connection.execute(
+                    f"""SELECT i.id, r.job_id
+                        FROM generation_items i
+                        JOIN job_rounds r ON r.id = i.round_id
+                        WHERE i.id IN ({placeholders})""",
+                    tuple(batch),
+                ).fetchall()
+                item_jobs.update({str(row["id"]): str(row["job_id"]) for row in item_rows})
+
+        job_ids: set[str] = set()
+        refund_jobs: dict[int, str] = {}
+        for index, refund in enumerate(refunds):
+            ref_type = str(refund.get("ref_type") or "")
+            ref_id = str(refund.get("ref_id") or "")
+            if ref_type == "job":
+                job_id = ref_id
+            else:
+                job_id = item_jobs.get(ref_id)
+                if not job_id:
+                    continue
+            if not job_id:
+                continue
+            job_ids.add(job_id)
+            refund_jobs[index] = job_id
+        if not job_ids:
+            return rows
+
+        candidate_index: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
+        for batch in chunks(sorted(job_ids)):
+            placeholders = ",".join("?" for _ in batch)
+            personal = connection.execute(
+                f"""SELECT user_id, price_key, ref_id, created_at
+                    FROM credit_transactions
+                    WHERE type = 'consume' AND ref_type = 'job'
+                      AND ref_id IN ({placeholders}) AND price_key IS NOT NULL""",
+                tuple(batch),
+            ).fetchall()
+            enterprise = connection.execute(
+                f"""SELECT enterprise_id, user_id, price_key, ref_id, created_at
+                    FROM enterprise_credit_transactions
+                    WHERE type = 'consume' AND ref_type = 'job'
+                      AND ref_id IN ({placeholders}) AND price_key IS NOT NULL""",
+                tuple(batch),
+            ).fetchall()
+            for row in personal:
+                candidate = {
+                    "scope": "user", "enterprise_id": None, "user_id": row["user_id"],
+                    "price_key": row["price_key"], "ref_id": row["ref_id"],
+                    "created_at": row["created_at"],
+                }
+                key = ("user", "", str(row["user_id"] or ""), str(row["ref_id"] or ""))
+                candidate_index.setdefault(key, []).append(candidate)
+            for row in enterprise:
+                candidate = {
+                    "scope": "enterprise", "enterprise_id": row["enterprise_id"], "user_id": row["user_id"],
+                    "price_key": row["price_key"], "ref_id": row["ref_id"],
+                    "created_at": row["created_at"],
+                }
+                key = (
+                    "enterprise", str(row["enterprise_id"] or ""),
+                    str(row["user_id"] or ""), str(row["ref_id"] or ""),
+                )
+                candidate_index.setdefault(key, []).append(candidate)
+
+        for index, job_id in refund_jobs.items():
+            refund = refunds[index]
+            key = (
+                str(refund.get("scope") or "user"),
+                str(refund.get("enterprise_id") or ""),
+                str(refund.get("user_id") or ""), job_id,
+            )
+            matching = [
+                candidate for candidate in candidate_index.get(key, [])
+                if not refund.get("created_at")
+                or str(candidate.get("created_at") or "") <= str(refund["created_at"])
+            ]
+            if not matching:
+                continue
+            keys = {str(item["price_key"]).strip() for item in matching if str(item["price_key"] or "").strip()}
+            if len(keys) == 1:
+                refund["price_key"] = next(iter(keys))
+        return rows
+
+    def enterprise_member_usage(self, enterprise_id: str) -> list[dict[str, Any]]:
         """企业下每个成员的积分用量统计：总消耗（含退款回冲口径见 refunded / net_consumed）。"""
         with self.connection() as connection:
             has_users = self._db.table_exists(connection, "users")
@@ -2721,6 +2958,84 @@ class JobStore:
                 )
         return self.get_enterprise_model_policies(enterprise_id)
 
+    # ------------------------------------------------------------------
+    # 企业 BYOK（自带 API Key）
+    # ------------------------------------------------------------------
+
+    def get_enterprise_byok_settings(self, enterprise_id: str) -> dict[str, dict[str, Any]]:
+        """企业 BYOK 配置：{channel: 配置行}；未配置渠道不在结果中。密文原样返回，由服务层解密。"""
+        with self.connection() as connection:
+            rows = connection.execute(
+                """SELECT channel, enabled, base_url, model, api_key_encrypted,
+                last_test_status, last_test_message, last_test_at, updated_at
+                FROM enterprise_byok_settings WHERE enterprise_id = ?""",
+                (enterprise_id,),
+            ).fetchall()
+        settings: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            settings[str(row["channel"])] = {
+                "channel": str(row["channel"]),
+                "enabled": bool(row["enabled"]),
+                "base_url": row["base_url"],
+                "model": row["model"],
+                "api_key_encrypted": row["api_key_encrypted"],
+                "last_test_status": row["last_test_status"],
+                "last_test_message": row["last_test_message"],
+                "last_test_at": row["last_test_at"],
+                "updated_at": row["updated_at"],
+            }
+        return settings
+
+    def set_enterprise_byok_channel(
+        self, enterprise_id: str, channel: str, *, enabled: bool, base_url: str | None,
+        model: str | None, api_key_encrypted: str | None = "__keep__",
+    ) -> dict[str, Any]:
+        """保存单渠道 BYOK 配置；api_key_encrypted="__keep__" 保留旧值，None 清空。"""
+        from .enterprise_byok import BYOK_CHANNELS
+
+        if channel not in BYOK_CHANNELS:
+            raise ValueError(f"未知的 BYOK 渠道：{channel or '(空)'}")
+        timestamp = now()
+        with self.connection() as connection:
+            existing = connection.execute(
+                "SELECT api_key_encrypted FROM enterprise_byok_settings WHERE enterprise_id = ? AND channel = ?",
+                (enterprise_id, channel),
+            ).fetchone()
+            if api_key_encrypted == "__keep__":
+                stored = existing["api_key_encrypted"] if existing else None
+            else:
+                stored = api_key_encrypted
+            updated = connection.execute(
+                """UPDATE enterprise_byok_settings
+                SET enabled = ?, base_url = ?, model = ?, api_key_encrypted = ?, updated_at = ?
+                WHERE enterprise_id = ? AND channel = ?""",
+                (int(bool(enabled)), base_url, model, stored, timestamp, enterprise_id, channel),
+            ).rowcount
+            if not updated:
+                connection.execute(
+                    """INSERT INTO enterprise_byok_settings
+                    (enterprise_id, channel, enabled, base_url, model, api_key_encrypted, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (enterprise_id, channel, int(bool(enabled)), base_url, model, stored, timestamp),
+                )
+        return self.get_enterprise_byok_settings(enterprise_id).get(channel) or {}
+
+    def set_enterprise_byok_test_result(
+        self, enterprise_id: str, channel: str, *, status: str, message: str | None,
+    ) -> None:
+        from .enterprise_byok import BYOK_CHANNELS
+
+        if channel not in BYOK_CHANNELS:
+            raise ValueError(f"未知的 BYOK 渠道：{channel or '(空)'}")
+        timestamp = now()
+        with self.connection() as connection:
+            connection.execute(
+                """UPDATE enterprise_byok_settings
+                SET last_test_status = ?, last_test_message = ?, last_test_at = ?, updated_at = ?
+                WHERE enterprise_id = ? AND channel = ?""",
+                (status, (message or "")[:512] or None, timestamp, timestamp, enterprise_id, channel),
+            )
+
     def list_credit_accounts(self, query: str | None = None, limit: int = 500, offset: int = 0) -> list[dict[str, Any]]:
         with self.connection() as connection:
             has_users = self._db.table_exists(connection, "users")
@@ -2786,7 +3101,8 @@ class JobStore:
                 params.extend([start_at, end_at])
             sql = " UNION ALL ".join(sources) + " ORDER BY 9 ASC, 1 ASC"
             rows = connection.execute(sql, tuple(params)).fetchall()
-        return self._decode_credit_transaction_rows(rows)
+            decoded = self._decode_credit_transaction_rows(rows)
+            return self._backfill_usage_refund_price_keys(connection, decoded)
 
     def list_credit_transactions(
         self, *, user_id: str | None = None, type: str | None = None,
@@ -2944,6 +3260,27 @@ class JobStore:
                     self._refresh_job(connection, row["job_id"])
         return claimed
 
+    def requeue_cloud_video_after_rejection(self, generation_item_id: str, *, stage: str, error: str) -> bool:
+        """Return an unsubmitted video to the queue without changing its credit deduction."""
+        with self.connection() as connection:
+            updated = connection.execute(
+                """UPDATE generation_items SET status = ?, stage = ?, progress = 0, error = ?,
+                   updated_at = ?, finished_at = NULL, execution_elapsed_ms = NULL
+                   WHERE id = ? AND executor = 'cloud_video' AND status = ? AND cancel_requested = 0
+                   AND (remote_task_id IS NULL OR remote_task_id = '')""",
+                (JobStatus.QUEUED.value, stage, error, now(), generation_item_id, JobStatus.RUNNING.value),
+            ).rowcount
+            if not updated:
+                return False
+            row = connection.execute(
+                """SELECT i.round_id, r.job_id FROM generation_items i
+                   JOIN job_rounds r ON r.id = i.round_id WHERE i.id = ?""",
+                (generation_item_id,),
+            ).fetchone()
+            self._refresh_round(connection, row["round_id"])
+            self._refresh_job(connection, row["job_id"])
+        return True
+
     def with_statuses(self, *statuses: JobStatus) -> list[dict]:
         if not statuses:
             return []
@@ -2963,6 +3300,16 @@ class JobStore:
                 (executor, JobStatus.QUEUED.value, JobStatus.RUNNING.value),
             ).fetchall()
         return [self._decode_generation(row) for row in rows]
+
+    def detached_cloud_video_ids(self, *, before: str, limit: int) -> list[str]:
+        with self.connection() as connection:
+            rows = connection.execute(
+                """SELECT id FROM generation_items WHERE executor = 'cloud_video' AND status = ?
+                AND stage = ? AND cancel_requested = 0 AND remote_task_id <> '' AND updated_at <= ?
+                ORDER BY updated_at, id LIMIT ?""",
+                (JobStatus.INTERRUPTED.value, CLOUD_VIDEO_RECOVERY_STAGE, before, limit),
+            ).fetchall()
+        return [row["id"] for row in rows]
 
     @staticmethod
     def _decode_outputs(value: Any) -> list[dict]:
@@ -3113,7 +3460,8 @@ class JobStore:
         with self.connection() as connection:
             row = connection.execute(
                 """SELECT i.*, r.job_id, r.mode, r.media_type, r.prompt, r.negative_prompt,
-                r.image_size, r.options_json, r.references_json, j.owner_user_id
+                r.image_size, r.options_json, r.references_json, j.owner_user_id,
+                j.billing_channel, j.billing_enterprise_id
                 FROM generation_items i JOIN job_rounds r ON r.id = i.round_id
                 JOIN jobs j ON j.id = r.job_id WHERE i.id = ?""",
                 (generation_item_id,),
@@ -3138,19 +3486,22 @@ class JobStore:
 
     def list_jobs(
         self, user_id: str | None = None, limit: int = 100, *, include_refine_state: bool = False,
+        origin: str | None = None,
     ) -> list[dict]:
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        if user_id is not None:
+            clauses.append("owner_user_id = ?")
+            parameters.append(user_id)
+        if origin:
+            clauses.append("origin = ?")
+            parameters.append(normalize_job_origin(origin))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self.connection() as connection:
-            if user_id is not None:
-                id_rows = connection.execute(
-                    """SELECT id FROM jobs WHERE owner_user_id = ?
-                    ORDER BY pinned DESC, created_at DESC LIMIT ?""",
-                    (user_id, limit),
-                ).fetchall()
-            else:
-                id_rows = connection.execute(
-                    "SELECT id FROM jobs ORDER BY pinned DESC, created_at DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
+            id_rows = connection.execute(
+                f"SELECT id FROM jobs {where} ORDER BY pinned DESC, created_at DESC LIMIT ?",
+                (*parameters, limit),
+            ).fetchall()
             job_ids = [str(row["id"]) for row in id_rows]
             return self._hydrate_job_rows(
                 connection,

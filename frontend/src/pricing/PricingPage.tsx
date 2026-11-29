@@ -22,6 +22,7 @@ import { formatCredits } from "../credits/credits"
 import { PATHS } from "../paths"
 import {
   creditsToYuan,
+  durationChoices,
   durationBounds,
   quotePricing,
   type PricingAiCall,
@@ -57,7 +58,7 @@ function InputImageNote({ provider, model }: { provider: PricingProvider; model:
   return (
     <p className="mt-3 flex items-start gap-2 text-xs leading-5 text-[var(--studio-text-muted)]">
       <ImagePlus size={14} className="mt-0.5 shrink-0" aria-hidden />
-      输入图片：每任务前 {provider.input_image_free_quota} 张免费，当前不额外收费。
+      参考图不额外收费。
     </p>
   )
 }
@@ -99,14 +100,29 @@ function ModelCard({
       dataIndex: "credits_5s",
       key: "credits_5s",
       align: "right" as const,
-      render: (value: number) => <span className="tabular-nums">{formatCredits(value)} 积分</span>,
+      render: (value: number | null) => <span className="tabular-nums">{typeof value === "number" ? `${formatCredits(value)} 积分` : "—"}</span>,
     },
     {
       title: "10 秒",
       dataIndex: "credits_10s",
       key: "credits_10s",
       align: "right" as const,
-      render: (value: number) => <span className="tabular-nums">{formatCredits(value)} 积分</span>,
+      render: (value: number | null) => <span className="tabular-nums">{typeof value === "number" ? `${formatCredits(value)} 积分` : "—"}</span>,
+    },
+    {
+      title: "支持时长",
+      key: "duration",
+      width: 110,
+      render: (_: unknown, row: PricingResolution) => {
+        const choices = durationChoices(row)
+        if (choices) return <span className="tabular-nums">{choices.join(" / ")} 秒</span>
+        if (row.duration_min !== null && row.duration_min !== undefined || row.duration_max !== null && row.duration_max !== undefined) {
+          const min = row.duration_min ?? row.duration_max
+          const max = row.duration_max ?? row.duration_min
+          return <span className="tabular-nums">{min === max ? `${min} 秒` : `${min}–${max} 秒`}</span>
+        }
+        return <span className="text-[var(--studio-text-muted)]">—</span>
+      },
     },
     {
       title: "官方价",
@@ -193,7 +209,9 @@ function PricingCalculator({
   onResolutionChange: (value: string) => void
 }) {
   const navigate = useNavigate()
-  const bounds = durationBounds(provider.key, model.key, resolution.value)
+  const bounds = durationBounds(provider.key, model.key, resolution.value, resolution)
+  const choices = durationChoices(resolution)
+  const marks = choices ? Object.fromEntries(choices.map((value) => [value, `${value}s`])) : undefined
   const quote = quotePricing(
     model,
     resolution,
@@ -244,7 +262,8 @@ function PricingCalculator({
           <Slider
             min={bounds.min}
             max={bounds.max}
-            step={1}
+            step={choices ? null : 1}
+            marks={marks}
             value={duration}
             onChange={(value) => onDurationChange(Number(value))}
             tooltip={{ formatter: (value) => `${value} 秒` }}
@@ -253,11 +272,13 @@ function PricingCalculator({
         <label className="grid gap-1.5">
           <span className="flex items-center justify-between text-xs text-[var(--studio-text-secondary)]">
             <span>参考图</span>
-            <span className="text-[var(--studio-text-muted)]">每任务前 {provider.input_image_free_quota} 张免费</span>
+            <span className="text-[var(--studio-text-muted)]">
+              {model.input_image_credits > 0 ? `每任务前 ${provider.input_image_free_quota} 张免费` : "不额外收费"}
+            </span>
           </span>
           <InputNumber
             min={0}
-            max={9}
+            max={provider.max_reference_images ?? 9}
             value={referenceCount}
             onChange={(value) => onReferenceChange(Number(value ?? 0))}
             className="w-full"
@@ -513,12 +534,16 @@ export default function PricingPage() {
   const model = provider?.models.find((item) => item.key === modelKey) ?? provider?.models[0]
   const resolution = model?.resolutions.find((item) => item.value === resolutionValue) ?? model?.resolutions[0]
   const bounds = provider && model && resolution
-    ? durationBounds(provider.key, model.key, resolution.value)
+    ? durationBounds(provider.key, model.key, resolution.value, resolution)
     : { min: 1, max: 15 }
+  const choices = resolution ? durationChoices(resolution) : null
 
   useEffect(() => {
-    setDuration((current) => Math.min(bounds.max, Math.max(bounds.min, current)))
-  }, [bounds.min, bounds.max])
+    setDuration((current) => {
+      if (choices?.length) return choices.reduce((nearest, value) => Math.abs(value - current) < Math.abs(nearest - current) ? value : nearest, choices[0])
+      return Math.min(bounds.max, Math.max(bounds.min, current))
+    })
+  }, [bounds.min, bounds.max, choices?.join(",")])
 
   const policyCards = useMemo(() => {
     if (!catalog) return []
@@ -615,29 +640,33 @@ export default function PricingPage() {
               按「模型档位 × 分辨率 × 秒数」计费，参考图在免费额度之外按张加收。
             </p>
           </div>
-          <Tag color="purple" className="!m-0">GRS（H3 / Agnes 2.5 / Wan 3.0）与 MiniMax 官方</Tag>
+          <Tag color="purple" className="!m-0">共 {catalog.providers.length} 家云端视频模型</Tag>
         </div>
-        <Segmented
-          block
-          className="mt-4"
-          value={provider.key}
-          onChange={(value) => {
-            setProviderKey(String(value))
-            setModelKey("")
-            setResolutionValue("")
-            setReferenceCount(0)
-          }}
-          options={catalog.providers.map((item) => ({
-            value: item.key,
-            label: (
-              <span className="inline-flex items-center gap-2">
-                <span className="size-2 rounded-full" style={{ background: providerAccent(item.key) }} aria-hidden />
-                {item.label}
-                <span className="text-xs opacity-70">{item.subtitle}</span>
-              </span>
-            ),
-          }))}
-        />
+        {/* 供应商会随云端接入持续增加，用可换行的 chip 行代替单行 Segmented，避免挤压截断。 */}
+        <div className="mt-4 flex flex-wrap items-center gap-2" role="group" aria-label="云端视频模型切换">
+          {catalog.providers.map((item) => {
+            const active = item.key === provider.key
+            return (
+              <Tooltip key={item.key} title={`${item.label} · ${item.subtitle}`}>
+                <button
+                  type="button"
+                  aria-pressed={active}
+                  className={`pricing-provider-chip${active ? " is-active" : ""}`}
+                  style={{ "--pricing-accent": providerAccent(item.key) } as CSSProperties}
+                  onClick={() => {
+                    setProviderKey(item.key)
+                    setModelKey("")
+                    setResolutionValue("")
+                    setReferenceCount(0)
+                  }}
+                >
+                  <span className="size-2 shrink-0 rounded-full" style={{ background: providerAccent(item.key) }} aria-hidden />
+                  <span className="max-w-[260px] truncate">{item.label}</span>
+                </button>
+              </Tooltip>
+            )
+          })}
+        </div>
       </section>
 
       <section className="mt-5 flex flex-wrap items-start justify-between gap-3">
@@ -689,7 +718,9 @@ export default function PricingPage() {
           <section className="rounded-2xl border border-[var(--studio-border)] bg-[var(--studio-surface)] p-5">
             <h3 className="text-sm font-semibold text-[var(--studio-text)]">输入图片费</h3>
             <p className="mt-1 text-xs leading-5 text-[var(--studio-text-muted)]">
-              每个任务前 {provider.input_image_free_quota} 张参考图免费，超出部分按模型档位加收：
+              {provider.models.some((item) => item.input_image_credits > 0)
+                ? `每个任务前 ${provider.input_image_free_quota} 张参考图免费，超出部分按模型档位加收。`
+                : "参考图不额外收费。"}
             </p>
             <div className="mt-3 grid gap-2 sm:grid-cols-2">
               {provider.models.map((item) => (
@@ -716,7 +747,7 @@ export default function PricingPage() {
           model={model}
           resolution={resolution}
           duration={duration}
-          referenceCount={referenceCount}
+          referenceCount={Math.min(referenceCount, provider.max_reference_images ?? 9)}
           onDurationChange={setDuration}
           onReferenceChange={setReferenceCount}
           onModelChange={(value) => {

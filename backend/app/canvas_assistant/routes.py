@@ -15,6 +15,8 @@ from fastapi.responses import StreamingResponse
 from .protocol import MessageCreate, SessionCreate
 from .repository import AssistantConflict, AssistantNotFound
 from .service import TERMINAL, CanvasAssistantService
+from ..enterprise_service import EnterpriseModelForbiddenError
+from ..storage import CreditInsufficientError
 
 
 def register_canvas_assistant_routes(app: Any, *, current_user: Callable, mutating_user: Callable):
@@ -30,6 +32,10 @@ def register_canvas_assistant_routes(app: Any, *, current_user: Callable, mutati
             raise HTTPException(404, str(exc)) from exc
         except AssistantConflict as exc:
             raise HTTPException(409, str(exc)) from exc
+        except EnterpriseModelForbiddenError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except CreditInsufficientError as exc:
+            raise HTTPException(402, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 

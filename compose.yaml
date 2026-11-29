@@ -50,6 +50,11 @@ services:
       ZLY_MYSQL_PASSWORD: ${ZLY_MYSQL_PASSWORD:-123456}
     volumes:
       - zly-ai-video-studio-data:/var/lib/zly-ai-video-studio
+      # PoseWear 素材留在宿主机（约 8.1GB，不进镜像）。容器内后端默认
+      # styling_assets_dir = WORKSPACE_DIR/downloads = /app/downloads，正好落在
+      # 这个只读挂载上；宿主机素材在别处时用 .env 的
+      # ZLY_AI_VIDEO_STUDIO_STYLING_ASSETS_DIR 覆盖挂载源。
+      - ${ZLY_AI_VIDEO_STUDIO_STYLING_ASSETS_DIR:-./downloads}:/app/downloads:ro
 volumes:
   zly-ai-video-studio-data:
   zly-ai-video-studio-mysql-data:

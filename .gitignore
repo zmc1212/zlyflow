@@ -23,6 +23,7 @@ backend/app/director_catalog/previews/*.jpg.part
 # ==========================================
 *.log
 logs/
+/packages/
 *.tar
 *.tar.gz
 *.zip
@@ -111,6 +112,7 @@ docs/design-ref-director/*
 !docs/design-ref-director/featured-20261104/
 !docs/design-ref-director/featured-20261106/
 !docs/design-ref-director/gap-fill-20261105/
+!docs/design-ref-director/workflow-dashscope-20261123/
 !docs/design-ref-director/26-project-info-light.png
 !docs/design-ref-director/27-project-info-dark.png
 !docs/design-ref-director/28-assistant-question-light.png
@@ -147,6 +149,12 @@ docs/导演台设计图/
 !docs/design-ref-director/home-workspace-20261025/
 submit_*.py
 backend/tests/test_*.py
+!backend/tests/test_provider_limits.py
+!backend/tests/test_provider_video_capacity.py
+!backend/tests/test_llm_client_limits.py
+!backend/tests/test_dashscope_video_catalog.py
+!backend/tests/test_dashscope_profiles.py
+!backend/tests/test_dashscope_pixverse.py
 !backend/tests/test_canvas_media_upload.py
 !backend/tests/test_session_cookie.py
 !backend/tests/test_llm_request_policy.py
@@ -192,9 +200,11 @@ backend/tests/test_*.py
 !backend/tests/test_skill_packs.py
 !backend/tests/test_director_project_info.py
 !backend/tests/test_director_assistant.py
+!backend/tests/test_director_stream.py
 !backend/tests/test_standard_script_parser.py
 !backend/tests/test_smart_edit.py
 !backend/tests/test_editing_assistant.py
+!backend/tests/test_media_understanding.py
 !backend/tests/test_canvas_store.py
 !backend/tests/test_media_studio_schema.py
 !backend/tests/test_zhipu_provider.py
@@ -269,3 +279,13 @@ tools/perspective-illusion-b/out/
 # ==========================================
 剧本/**/*.mp4
 剧本/**/*.png
+
+# ==========================================
+# 13. 本地图库素材(2026-11-27,体积大不入库;可用 ZLY_AI_VIDEO_STUDIO_STYLING_ASSETS_DIR 改路径)
+# ==========================================
+/downloads/
+!backend/tests/test_styling_assets.py
+
+# 本地工具记忆与创作素材（体积大且非代码,永不入库）
+.workbuddy/
+剧本/

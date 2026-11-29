@@ -3,6 +3,7 @@ import { Input, Modal, Select, TreeSelect, message } from "antd"
 import { useMemo, useState } from "react"
 import { apiErrorMessage, jsonMutation, requestJson, type User, type UserRole } from "../api"
 import { PASSWORD_MIN_LENGTH } from "../auth/AuthScreens"
+import { optionalEmailError } from "../lib/email-validation"
 import type { Enterprise } from "../credits/credits"
 import { buildEnterpriseSelectTree, ENTERPRISE_SELECT_POPUP_CLASS } from "./enterprise-tree"
 
@@ -30,6 +31,9 @@ export default function CreateAccountModal({
   const [password, setPassword] = useState("")
   const [role, setRole] = useState<UserRole>("employee")
   const [enterpriseId, setEnterpriseId] = useState<string | undefined>(defaultEnterpriseId)
+  // 找回邮箱为可选字段：失焦或提交后才显示格式错误，输入过程不打扰；一旦显示则实时跟随修正。
+  const [emailTouched, setEmailTouched] = useState(false)
+  const emailError = emailTouched ? optionalEmailError(email) : null
   const enterpriseTree = useMemo(() => buildEnterpriseSelectTree(enterprises), [enterprises])
   const roleOptions = useMemo(
     () => [
@@ -63,6 +67,10 @@ export default function CreateAccountModal({
   })
 
   const submit = () => {
+    if (optionalEmailError(email)) {
+      setEmailTouched(true)
+      return
+    }
     if (!canSubmit || createMutation.isPending) return
     createMutation.mutate()
   }
@@ -110,10 +118,13 @@ export default function CreateAccountModal({
           autoComplete="off"
           maxLength={255}
           value={email}
+          status={emailError ? "error" : undefined}
           placeholder="用于忘记密码时接收验证码"
           onChange={(event) => setEmail(event.target.value)}
+          onBlur={() => setEmailTouched(true)}
           onPressEnter={submit}
         />
+        {emailError ? <span className="text-xs text-[var(--studio-danger)]" role="alert">{emailError}</span> : null}
       </label>
       <label className="grid gap-1.5">
         <span className="text-sm text-[#374151]">初始密码</span>

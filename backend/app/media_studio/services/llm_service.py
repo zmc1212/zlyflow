@@ -10,6 +10,7 @@ import requests
 from ..provider_bridge import credential_manager, llm_row, vlm_row
 from ...llm_client import (
     LlmError,
+    LlmRateLimitError,
     LlmTemporaryError,
     OpenAICompatibleClient,
     emit_llm_stream_status,
@@ -176,42 +177,47 @@ class LlmService:
         if len(brief) > 1000:
             raise ValueError("角色需求不能超过 1000 个字符。")
         base_url, model, api_key = cls._runtime_config()
-        response = requests.post(
-            f"{base_url}/chat/completions",
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json={
-                "model": model,
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": (
-                            "你是影视角色视觉设定师。根据用户的简洁需求生成可直接用于角色资产库的中文内容。"
-                            "description 必须清楚描述性别、年龄感、脸型五官、肤色、发型、身形、气质，以及服装款式、"
-                            "内外层次、颜色、面料、鞋履、配饰和时代特征；不得混入互相冲突的时代、年龄或服装。"
-                            "visual_prompt 必须是单人全身角色设定图提示词，完整复述关键容貌与服装，要求从头到脚、"
-                            "自然站姿、中性纯色背景、五官清晰、服装细节清晰、无文字、无拼图、无其他人物。"
-                            "只返回 JSON 对象，格式严格为："
-                            '{"description":"...","visual_prompt":"..."}'
-                        ),
-                    },
-                    {
-                        "role": "user",
-                        "content": (
-                            f"角色名称：{str(name or '').strip() or '未命名'}\n"
-                            f"角色定位：{str(role or '').strip() or '未指定'}\n"
-                            f"简洁需求：{brief}"
-                        ),
-                    },
-                ],
-                "temperature": 0.4,
-                "max_tokens": 1200,
-                "response_format": {"type": "json_object"},
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "你是影视角色视觉设定师。根据用户的简洁需求生成可直接用于角色资产库的中文内容。"
+                    "description 必须清楚描述性别、年龄感、脸型五官、肤色、发型、身形、气质，以及服装款式、"
+                    "内外层次、颜色、面料、鞋履、配饰和时代特征；不得混入互相冲突的时代、年龄或服装。"
+                    "visual_prompt 必须是单人全身角色设定图提示词，完整复述关键容貌与服装，要求从头到脚、"
+                    "自然站姿、中性纯色背景、五官清晰、服装细节清晰、无文字、无拼图、无其他人物。"
+                    "只返回 JSON 对象，格式严格为："
+                    '{"description":"...","visual_prompt":"..."}'
+                ),
             },
-            timeout=120,
-        )
-        if not response.ok:
-            raise RuntimeError(f"AI 生成角色内容失败，HTTP {response.status_code}: {response.text[:300]}")
-        content = response.json().get("choices", [{}])[0].get("message", {}).get("content", "")
+            {
+                "role": "user",
+                "content": (
+                    f"角色名称：{str(name or '').strip() or '未命名'}\n"
+                    f"角色定位：{str(role or '').strip() or '未指定'}\n"
+                    f"简洁需求：{brief}"
+                ),
+            },
+        ]
+        try:
+            # Keep the legacy requests module as the injected session so existing
+            # callers/tests retain the same transport seam while the shared client
+            # applies the provider gate and typed upstream errors.
+            client = OpenAICompatibleClient(base_url=base_url, api_key=api_key, session=requests)
+            result = client.chat_completion_result(
+                messages,
+                model=model,
+                temperature=0.4,
+                max_tokens=1200,
+                timeout=120,
+                stream=False,
+                response_format={"type": "json_object"},
+            )
+        except LlmRateLimitError:
+            raise
+        except LlmError as error:
+            raise RuntimeError(f"AI 生成角色内容失败：{error}") from error
+        content = result.content
         parsed = cls._parse_json_object(content)
         description = str(parsed.get("description") or "").strip()
         visual_prompt = str(parsed.get("visual_prompt") or "").strip()
@@ -286,6 +292,8 @@ class LlmService:
                 if attempt == 0 and (is_llm_timeout_error(err) or "网关超时" in str(err)):
                     continue
                 raise RuntimeError(str(err)) from err
+            except LlmRateLimitError:
+                raise
             except LlmError as err:
                 raise RuntimeError(str(err)) from err
             if not text:

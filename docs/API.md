@@ -1,5 +1,17 @@
 # ZLY AI Video Studio API 文档
 
+## 2026-11-24 百炼视频模型目录
+
+- `GET /api/admin/providers/cloud-video/dashscope/models` 读取已保存的目录。模型项含 `model_id`、适配能力、授权状态、启用状态及 `source.prices`。需要超级管理员。
+- `POST /api/admin/providers/cloud-video/dashscope/models/sync` 以已保存的连接同步百炼目录和授权状态。需要超级管理员和 CSRF。
+- `PUT /api/admin/providers/cloud-video/dashscope/models` 接收 `{"model_id": "...", "enabled": true}`，需要超级管理员和 CSRF。首次启用时按目录中的分档价初始化积分规则。工作流进入 `GET /api/modes`，分档价进入 `GET /api/pricing`。
+
+## 2026-11-24 供应商限流
+
+- `GET /api/admin/providers/limits` 需要超级管理员会话，返回 `pools`、`policies` 和 `runtime`。每条规则以 `pool`、`kind`（`video` 或 `llm`）和 `model` 标识。空模型 ID 代表全池。运行指标按同一维度汇总。
+- `PATCH /api/admin/providers/limits` 需要超级管理员会话和 CSRF。请求发送完整的单条规则，包含 `enabled`。视频字段为 `submit_rpm`、`submit_rps`、`max_inflight`、`poll_rps`、`poll_interval_seconds`。LLM 字段为 `rpm`、`tpm`、`max_concurrency`。字段使用正整数或 `null`，省略视为未设置。成功返回更新后的配置与指标，同时写入审计。
+- 同步 LLM 请求达到本地或上游额度时返回 `429`。已知等待时间通过 `Retry-After` 以整秒表示。视频请求沿用任务排队和状态查询。
+
 ## 2026-11-23 供应商 LLM/VLM 价目拉取与积分换算
 
 - `GET /api/admin/credits/provider-prices`：管理员（`admin_user`）。Query：`scope=llm|vlm`（默认 `llm`）、`margin`（加价系数，0–20，默认 1.5）、`usd_cny`（美元价折算汇率，默认 7.2，仅影响 USD 计价条目）、`refresh`（是否实时拉取供应商 `/models`，默认 `true`）。返回 `{scope,provider,base_url,model,margin,matched,entries[],message}`。
@@ -654,7 +666,7 @@ MCP 服务地址为 `<对外 origin>/api/mcp`，使用无状态 Streamable HTTP�
 
 ### `GET /api/pricing`
 
-公开价格页数据，无需登录。档位结构来自工作流注册表，单价来自积分价格表；当前返回四张厂商卡：GRS 三条产线（MiniMax-H3 / Agnes 2.5 / Wan 3.0）与 MiniMax 官方。
+无需登录即可查询公开价格。档位结构来自工作流注册表，单价来自积分价格表。当前目录包括 GRS 三条产线（MiniMax-H3、Agnes 2.5、Wan 3.0）、MiniMax 官方和阿里云百炼万相 3.0。
 
 ```json
 {
@@ -671,6 +683,7 @@ MCP 服务地址为 `<对外 origin>/api/mcp`，使用无状态 Streamable HTTP�
       "subtitle": "性价比优先",
       "available": true,
       "workflow_ids": ["cloud-grs-h3-t2v", "cloud-grs-h3-r2v", "cloud-grs-h3-fl2v"],
+      "max_reference_images": 9,
       "modes": ["文生视频", "参考图生视频", "首尾帧"],
       "input_image_free_quota": 5,
       "models": [
@@ -723,9 +736,18 @@ MCP 服务地址为 `<对外 origin>/api/mcp`，使用无状态 Streamable HTTP�
 - `credits_per_second` / `credits_5s` / `credits_10s` 均为平台积分；`native_price_per_second` 为上游原生价（元/秒），仅展示。
 - `input_image_credits` 为超出每任务免费额度后的图片积分单价；0 表示该模型暂不额外收费。
 - `available` 跟随管理端云端视频供应商启用状态与 API Key 配置。
+- `max_reference_images` 为该模型族在工作台支持的最多参考图张数，用于价格试算的数量上限。
 - `image_generation.models`：图片服务目录中已启用的生图模型（与创作页生图下拉同源，顺序由管理端目录排序决定）。`credits_per_image` 取 `grs_image:global` 的实际生效平台积分（已含换算系数与按模型覆盖），与提交实扣一致；`is_default` 标记创作页预选模型，不代表列表首位。复合图片工作流（局部重绘 / 消除笔 / 扩图）不额外计费，因此不在此列出；0 积分表示当前配置为免费口径。
 - `ai_calls.items`：来自价格表的 `llm:*` / `vlm:*` 条目，按固定种类顺序返回。`billing_mode=per_call` 时 `unit_credits` 为按次单价；`billing_mode=per_token` 时为按典型用量估算的积分（管理与实际扣费仍按 token 结算）。`label` 取价格表说明中的功能名，`description` 保留完整说明。按 token 条目另下发 `input_per_mtok` / `cached_input_per_mtok` / `output_per_mtok`（上游单价，元/百万 tokens）、`billing_margin` 与 `price_source`（`provider_catalog` / `manual`）。价格页 tooltip 只展示 tokens 单价，`billing_margin` 保留给管理端/诊断，不对 C 端展示。
 - 两个字段均为附加字段：未配置图片服务目录或价格条目缺失时返回空列表，旧客户端可忽略。
+
+### 阿里云百炼视频供应商配置
+
+Prime 图生视频使用 `POST /api/jobs`。`cloud-dashscope-wan-prime-i2v` 接收 1 张首帧，`cloud-dashscope-wan-prime-fl2v` 按首帧、尾帧顺序接收 2 张，`cloud-dashscope-wan-prime-r2v` 接收 1–10 张可用「图1」「图2」引用的图片。三者通过重复的 multipart `references` 字段传图，`options` 由注册表约束。平台以 `wan3.0-video-prime` 提交，价格从 `/api/pricing` 的 `dashscope-wan-prime` 读取。
+
+`GET /api/admin/providers/cloud-video` 返回 `dashscope` 配置。超级管理员可通过 `PUT /api/admin/providers/cloud-video/dashscope` 设置 `enabled`、`base_url`、`reuse_llm_api_key`，关闭复用时可传入 `api_key`。响应的 `api_key_source` 表示有效凭据来自 `llm` 或 `cloud_video`，常规配置只回显掩码。
+
+`POST /api/admin/providers/cloud-video/dashscope/test` 使用相同的地址和 Key 参数执行只读授权查询。`last_test_message` 显示鉴权结果和万相 3.0 授权查询结果。
 
 ### `GET /api/modes/{mode_id}`
 

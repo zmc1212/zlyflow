@@ -2,13 +2,27 @@ from __future__ import annotations
 
 import math
 import json
+import logging
 import re
 import secrets
 from copy import deepcopy
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from pathlib import Path
 from typing import Any, Callable
 
+from .cloud_video.dashscope import (
+    DASHSCOPE_WAN_MAX_DURATION,
+    DASHSCOPE_WAN_MAX_REFERENCES,
+    DASHSCOPE_WAN_MIN_DURATION,
+    DASHSCOPE_WAN_MODEL,
+    DASHSCOPE_WAN_PRIME_MODEL,
+    DASHSCOPE_WAN_RATIOS,
+    DASHSCOPE_WAN_RESOLUTIONS,
+)
+from .cloud_video.dashscope_pixverse import PIXVERSE_I2V_MODELS, PIXVERSE_V56_I2V
+from .cloud_video.dashscope_profiles import DASHSCOPE_VIDEO_PROFILES, DashScopeVideoProfile
 from .grs_catalog import (
     GRS_PROFILE_GPT_IMAGE_2,
     GRS_PROFILE_GPT_IMAGE_2_VIP,
@@ -449,6 +463,7 @@ GRS_WAN_BILLING_NOTICE = (
     "GRS Wan 3.0 按秒计费，480p/720p/1080p 档位单价不同（单价见选项标注与提交预估）；"
     "参考视频按输入秒数同价计费；单条 2-30 秒，任务失败自动全额退回积分。"
 )
+DASHSCOPE_WAN_BILLING_NOTICE = "阿里云百炼按成片秒数和分辨率计费，参考图不单独收费；任务失败退回积分。"
 
 # MiniMax 官方平台（platform.minimax.cn）：H3 系列 v2 API，按秒计费，原生价（元/秒）
 # 经供应商系数换算为平台积分；积分单价按「模型档位 × 分辨率」分档，见 storage._seed_credit_price_rules。
@@ -503,6 +518,268 @@ def _cloud_duration_slider(minimum: int, maximum: int, default: int) -> dict[str
         "时长", "integer", default, group="primary", minimum=minimum, maximum=maximum, step=1,
         unit="秒", ui_control="duration-slider",
     )
+
+
+DASHSCOPE_DYNAMIC_WORKFLOW_PREFIX = "cloud-dashscope-video-"
+_DASHSCOPE_ROUTE_LABELS = {
+    "t2v": "文生视频", "i2v": "图生视频", "fl2v": "首尾帧", "r2v": "参考图生视频",
+}
+_DASHSCOPE_REFERENCE_SLOTS = {
+    "t2v": ("none", 0, ()),
+    "i2v": ("keyframes", 1, ("首帧",)),
+    "fl2v": ("keyframes", 2, ("首帧", "尾帧")),
+    "r2v": ("collection", 1, ()),
+}
+_DASHSCOPE_FAMILY_LABELS = {
+    "happyhorse-1.1": "HappyHorse 1.1",
+    "wan-2.7": "万相 2.7",
+    "pixverse-c1": "PixVerse C1",
+    "pixverse-v6-max": "PixVerse V6 Max",
+    "pixverse-v5.6": "PixVerse V5.6",
+}
+
+
+def dashscope_video_durations(
+    profile: DashScopeVideoProfile, resolution: str | None = None,
+) -> tuple[int, ...]:
+    if profile.model_id == PIXVERSE_V56_I2V:
+        return (5, 8) if resolution == "1080p" else (5, 8, 10)
+    return tuple(range(profile.duration_min, profile.duration_max + 1))
+
+
+def _dashscope_video_workflow_id(model_id: str, route: str) -> str:
+    return f"{DASHSCOPE_DYNAMIC_WORKFLOW_PREFIX}{model_id.replace('/', '~')}:{route}"
+
+
+def dashscope_profile_for_workflow(mode: JobMode | str) -> DashScopeVideoProfile | None:
+    key = mode_key(mode)
+    if not key.startswith(DASHSCOPE_DYNAMIC_WORKFLOW_PREFIX):
+        return None
+    encoded_model, _, route = key[len(DASHSCOPE_DYNAMIC_WORKFLOW_PREFIX):].rpartition(":")
+    profile = DASHSCOPE_VIDEO_PROFILES.get(encoded_model.replace("~", "/"))
+    if profile is None or route not in _dashscope_profile_routes(profile):
+        return None
+    return profile
+
+
+def _dashscope_profile_routes(profile: DashScopeVideoProfile) -> tuple[str, ...]:
+    if profile.task == "i2v" and "last_frame" in profile.media_types:
+        return ("fl2v", "i2v")
+    return (profile.task,) if profile.task in _DASHSCOPE_ROUTE_LABELS else ()
+
+
+def _dashscope_family(profile: DashScopeVideoProfile) -> str:
+    snapshot = re.search(r"-\d{4}-\d{2}-\d{2}$", profile.model_id)
+    return f"dashscope-{profile.family}{snapshot.group() if snapshot else ''}"
+
+
+def _dashscope_workflow(profile: DashScopeVideoProfile, route: str) -> WorkflowDefinition:
+    reference_mode, minimum, labels = _DASHSCOPE_REFERENCE_SLOTS[route]
+    maximum = profile.max_reference_images if route == "r2v" else minimum
+    resolutions = [value.lower() for value in profile.resolutions]
+    properties: dict[str, dict[str, Any]] = {}
+    if profile.ratios and route in {"t2v", "r2v"}:
+        properties["aspect_ratio"] = _cloud_aspect_ratio_option(list(profile.ratios))
+    durations = dashscope_video_durations(profile)
+    if profile.model_id == PIXVERSE_V56_I2V:
+        properties["duration"] = option(
+            "时长", "integer", profile.duration_default, group="primary",
+            enum=list(durations), ui_control="duration-slider", unit="秒",
+            ui_options_by_resolution={
+                resolution: list(dashscope_video_durations(profile, resolution)) for resolution in resolutions
+            },
+            description="1080p 支持 5 秒和 8 秒。",
+        )
+    else:
+        properties["duration"] = _cloud_duration_slider(
+            profile.duration_min, profile.duration_max, profile.duration_default,
+        )
+    properties["resolution"] = option(
+        "分辨率", "string", "720p" if "720p" in resolutions else resolutions[0],
+        group="primary", enum=resolutions, ui_control="select",
+    )
+    if profile.supports_audio_toggle:
+        properties["generate_audio"] = option(
+            "生成声音", "boolean", False, group="advanced",
+            description="开启后生成与画面同步的声音，按有声档位计费。",
+        )
+    if profile.supports_seed:
+        properties["seed"] = option(
+            "随机种子", "integer", 0, group="advanced", minimum=0, maximum=2147483647,
+            randomize_when_zero=True, description="0 表示为本次任务随机选取种子。",
+        )
+    family_label = _DASHSCOPE_FAMILY_LABELS.get(profile.family, profile.display_name)
+    snapshot = re.search(r"\d{4}-\d{2}-\d{2}$", profile.model_id)
+    edition = f"（{snapshot.group()} 快照）" if snapshot else ""
+    descriptions = {
+        "t2v": "根据提示词生成视频。",
+        "i2v": "上传一张图片作为视频首帧。",
+        "fl2v": "上传两张图片，分别指定首帧和尾帧。",
+        "r2v": f"按上传顺序使用 1–{maximum} 张参考图。",
+    }
+    return WorkflowDefinition(
+        _dashscope_video_workflow_id(profile.model_id, route),
+        f"百炼 {family_label}{edition} · {_DASHSCOPE_ROUTE_LABELS[route]}",
+        descriptions[route], reference_mode, minimum, maximum, labels,
+        option_schema={"type": "object", "properties": properties},
+        executor="cloud_video", cloud_provider="dashscope", cloud_model=profile.model_id,
+        cloud_family=_dashscope_family(profile), catalog_group=CATALOG_GROUP_CLOUD_VIDEO,
+        billing_notice="按所选档位和视频时长预扣积分。",
+    )
+
+
+def dashscope_video_workflows_for_model(model_id: str) -> tuple[WorkflowDefinition, ...]:
+    profile = DASHSCOPE_VIDEO_PROFILES.get(model_id)
+    if profile is None:
+        return ()
+    return tuple(_dashscope_workflow(profile, route) for route in _dashscope_profile_routes(profile))
+
+
+_dashscope_models_lookup: Callable[[], list[str]] | None = None
+_log = logging.getLogger(__name__)
+
+
+def set_dashscope_models_lookup(lookup: Callable[[], list[str]] | None) -> None:
+    global _dashscope_models_lookup
+    _dashscope_models_lookup = lookup
+
+
+def enabled_dashscope_video_workflows() -> tuple[WorkflowDefinition, ...]:
+    if _dashscope_models_lookup is None:
+        return ()
+    try:
+        model_ids = _dashscope_models_lookup()
+    except Exception:
+        _log.exception("读取百炼视频目录失败")
+        return ()
+    return tuple(
+        definition
+        for model_id in model_ids
+        for definition in dashscope_video_workflows_for_model(model_id)
+    )
+
+
+def _dashscope_pricing_variants(profile: DashScopeVideoProfile) -> dict[str, str]:
+    variants: dict[str, str] = {}
+    for raw_resolution in profile.resolutions:
+        resolution = raw_resolution.lower()
+        if profile.model_id in PIXVERSE_I2V_MODELS:
+            variants[f"{resolution}:audio"] = f"video_ratio_{resolution}"
+            variants[f"{resolution}:silent"] = f"{resolution}_no_audio"
+        else:
+            variants[resolution] = f"video_ratio_{resolution}"
+    return variants
+
+
+def dashscope_video_price_rules(model_id: str, prices: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    definitions = dashscope_video_workflows_for_model(model_id)
+    if not definitions:
+        raise ValueError("该百炼模型目前没有可启用的工作流。")
+    profile = DASHSCOPE_VIDEO_PROFILES[model_id]
+    price_by_type: dict[str, Decimal] = {}
+    for group in prices:
+        if group.get("range_name") not in {None, "", "Default"}:
+            continue
+        for item in group.get("prices") or []:
+            if item.get("price_unit") not in {"每秒", "元/秒"} or item.get("time_band") not in {None, "", "standard"}:
+                continue
+            try:
+                price = Decimal(str(item.get("price")))
+            except InvalidOperation:
+                continue
+            if price.is_finite() and price > 0:
+                price_type = str(item.get("type") or "").lower()
+                existing = price_by_type.get(price_type)
+                if existing is not None and price != existing:
+                    raise ValueError("百炼目录返回了有冲突的分档价格，请重新同步后再启用。")
+                price_by_type[price_type] = price
+    variants = _dashscope_pricing_variants(profile)
+    if not all(price_type in price_by_type for price_type in variants.values()):
+        raise ValueError("百炼目录暂未提供完整的按秒分档价格，请重新同步后再启用。")
+    native_prices = {variant: price_by_type[price_type] for variant, price_type in variants.items()}
+    return [
+        {
+            "rule_key": f"cloud:{definition.id}",
+            "variants": {
+                variant: int((price * 100).to_integral_value(rounding=ROUND_CEILING))
+                for variant, price in native_prices.items()
+            },
+            "extra_config": {
+                "native_unit": "rmb_per_second",
+                "native_variant_prices": {key: float(value) for key, value in native_prices.items()},
+                "credits_per_native_unit": 100,
+                "provider_coefficient": 1.0,
+                "price_source": "native",
+            },
+            "note": f"{definition.name}（北京）按成片秒数计费。原价来自启用时的百炼目录。",
+        }
+        for definition in definitions
+    ]
+
+
+def ensure_dashscope_video_price_rules(connection, model_id: str, prices: list[dict[str, Any]]) -> None:
+    from .credit_service import resolve_price_rule_units
+
+    timestamp = datetime.now(timezone.utc).isoformat()
+    for rule in dashscope_video_price_rules(model_id, prices):
+        connection.execute(
+            """INSERT OR IGNORE INTO credit_price_rules
+            (rule_key, scope, pricing_kind, unit_credits, unit_by_variant, extra_config, enabled, note, updated_at)
+            VALUES (?, 'cloud_video', 'per_second', 0, ?, ?, 1, ?, ?)""",
+            (rule["rule_key"], json.dumps(rule["variants"]), json.dumps(rule["extra_config"]), rule["note"], timestamp),
+        )
+        stored = connection.execute(
+            "SELECT enabled, unit_by_variant, extra_config FROM credit_price_rules WHERE rule_key = ?",
+            (rule["rule_key"],),
+        ).fetchone()
+        effective = resolve_price_rule_units({
+            "unit_by_variant": json.loads(stored["unit_by_variant"] or "{}"),
+            "extra_config": json.loads(stored["extra_config"] or "{}"),
+        })
+        if not stored["enabled"] or any(effective.get(key, 0) <= 0 for key in rule["variants"]):
+            raise ValueError("请在积分管理中启用并补齐该百炼模型的分档价格。")
+
+
+def dashscope_workflow_pricing_ready(mode: JobMode | str, billing: dict[str, Any] | None) -> bool:
+    profile = dashscope_profile_for_workflow(mode)
+    if profile is None:
+        return True
+    units = (billing or {}).get("resolved_unit_by_variant") or {}
+    return bool((billing or {}).get("enabled")) and all(
+        units.get(variant, 0) > 0 for variant in _dashscope_pricing_variants(profile)
+    )
+
+
+def dashscope_video_pricing_specs(
+    definitions: tuple[WorkflowDefinition, ...],
+) -> list[dict[str, Any]]:
+    specs = []
+    for definition in definitions:
+        profile = dashscope_profile_for_workflow(definition.id)
+        route = definition.id.rsplit(":", 1)[1]
+        by_audio = profile.model_id in PIXVERSE_I2V_MODELS
+        specs.append({
+            "key": definition.id,
+            "provider_key": "dashscope",
+            "workflow_id": definition.id,
+            "label": definition.name,
+            "subtitle": profile.model_id,
+            "description": definition.description,
+            "modes": [_DASHSCOPE_ROUTE_LABELS[route]],
+            "notes": ["使用启用时的百炼北京刊例价作为默认计价基准。"],
+            "models": [
+                {
+                    "key": f"{profile.model_id}:{audio}" if audio else profile.model_id,
+                    "label": label,
+                    "tagline": _DASHSCOPE_ROUTE_LABELS[route],
+                    "description": definition.description,
+                    "resolutions": [resolution.lower() for resolution in profile.resolutions],
+                    "audio_price_suffix": audio,
+                }
+                for audio, label in ((("silent", "无声视频"), ("audio", "有声视频")) if by_audio else (("", "标准生成"),))
+            ],
+        })
+    return specs
 
 
 def cloud_video_option_schema(mode_id: str) -> dict[str, Any]:
@@ -634,6 +911,23 @@ def cloud_video_option_schema(mode_id: str) -> dict[str, Any]:
         properties["seed"] = option(
             "随机种子", "integer", 0, group="advanced", minimum=0, maximum=2147483647,
             description="0 表示随机。",
+        )
+    elif mode_id.startswith("cloud-dashscope-wan"):
+        ratios = list(DASHSCOPE_WAN_RATIOS)
+        if mode_id.endswith(("-i2v", "-fl2v")):
+            ratios.remove("adaptive")
+            ratios.insert(0, "adaptive")
+        properties["aspect_ratio"] = _cloud_aspect_ratio_option(ratios)
+        properties["duration"] = _cloud_duration_slider(DASHSCOPE_WAN_MIN_DURATION, DASHSCOPE_WAN_MAX_DURATION, 5)
+        properties["resolution"] = option(
+            "分辨率", "string", "720p", group="primary", enum=list(DASHSCOPE_WAN_RESOLUTIONS), ui_control="select",
+        )
+        properties["generate_audio"] = option(
+            "生成声音", "boolean", True, group="advanced", description="开启后生成与画面同步的声音。",
+        )
+        properties["seed"] = option(
+            "随机种子", "integer", 0, group="advanced", minimum=0, maximum=2147483647,
+            randomize_when_zero=True, description="0 表示为本次任务随机选取种子。",
         )
     elif mode_id.startswith("cloud-minimax-h3"):
         # MiniMax 官方 H3：文生视频 ratio 必填非 adaptive；图生/首尾帧宽高比恒随输入，不下发；
@@ -3349,6 +3643,82 @@ WORKFLOWS: tuple[WorkflowDefinition, ...] = (
         catalog_group=CATALOG_GROUP_CLOUD_VIDEO,
         billing_notice=MINIMAX_BILLING_NOTICE,
     ),
+    # 单首帧的 i2v 放在首尾帧之后，供导演台的图生路由使用。
+    *(
+        WorkflowDefinition(
+            mode.value,
+            f"百炼万相 3.0 · {label}",
+            description,
+            reference_mode,
+            minimum,
+            maximum,
+            reference_labels,
+            option_schema=cloud_video_option_schema(mode.value),
+            executor="cloud_video",
+            cloud_provider="dashscope",
+            cloud_model=DASHSCOPE_WAN_MODEL,
+            cloud_family="dashscope-wan",
+            catalog_group=CATALOG_GROUP_CLOUD_VIDEO,
+            billing_notice=DASHSCOPE_WAN_BILLING_NOTICE,
+        )
+        for mode, label, description, reference_mode, minimum, maximum, reference_labels in (
+            (JobMode.CLOUD_DASHSCOPE_WAN_T2V, "文生视频", "用文字生成 2–30 秒视频，支持声音与画面同步。", "none", 0, 0, ()),
+            (JobMode.CLOUD_DASHSCOPE_WAN_R2V, "参考图生视频", "按顺序添加参考图，用「图1」「图2」指定参考主体。",
+             "collection", 1, DASHSCOPE_WAN_MAX_REFERENCES, ()),
+            (JobMode.CLOUD_DASHSCOPE_WAN_FL2V, "首尾帧", "用两张图片指定视频的首帧和尾帧。",
+             "keyframes", 2, 2, ("首帧", "尾帧")),
+            (JobMode.CLOUD_DASHSCOPE_WAN_I2V, "图生视频", "以一张首帧图片生成视频，默认随图片选择画面比例。",
+             "keyframes", 1, 1, ("首帧",)),
+        )
+    ),
+    WorkflowDefinition(
+        JobMode.CLOUD_DASHSCOPE_WAN_PRIME_R2V.value,
+        "百炼万相 3.0 Prime · 参考图生视频",
+        "按顺序添加最多 10 张参考图，用「图1」「图2」指代素材。",
+        "collection",
+        1,
+        DASHSCOPE_WAN_MAX_REFERENCES,
+        (),
+        option_schema=cloud_video_option_schema(JobMode.CLOUD_DASHSCOPE_WAN_PRIME_R2V.value),
+        executor="cloud_video",
+        cloud_provider="dashscope",
+        cloud_model=DASHSCOPE_WAN_PRIME_MODEL,
+        cloud_family="dashscope-wan-prime",
+        catalog_group=CATALOG_GROUP_CLOUD_VIDEO,
+        billing_notice=DASHSCOPE_WAN_BILLING_NOTICE,
+    ),
+    WorkflowDefinition(
+        JobMode.CLOUD_DASHSCOPE_WAN_PRIME_FL2V.value,
+        "百炼万相 3.0 Prime · 首尾帧",
+        "用两张图片指定视频的首帧和尾帧。",
+        "keyframes",
+        2,
+        2,
+        ("首帧", "尾帧"),
+        option_schema=cloud_video_option_schema(JobMode.CLOUD_DASHSCOPE_WAN_PRIME_FL2V.value),
+        executor="cloud_video",
+        cloud_provider="dashscope",
+        cloud_model=DASHSCOPE_WAN_PRIME_MODEL,
+        cloud_family="dashscope-wan-prime",
+        catalog_group=CATALOG_GROUP_CLOUD_VIDEO,
+        billing_notice=DASHSCOPE_WAN_BILLING_NOTICE,
+    ),
+    WorkflowDefinition(
+        JobMode.CLOUD_DASHSCOPE_WAN_PRIME_I2V.value,
+        "百炼万相 3.0 Prime · 图生视频",
+        "使用万相 3.0 Prime，以一张首帧图片生成 2–30 秒视频。",
+        "keyframes",
+        1,
+        1,
+        ("首帧",),
+        option_schema=cloud_video_option_schema(JobMode.CLOUD_DASHSCOPE_WAN_PRIME_I2V.value),
+        executor="cloud_video",
+        cloud_provider="dashscope",
+        cloud_model=DASHSCOPE_WAN_PRIME_MODEL,
+        cloud_family="dashscope-wan-prime",
+        catalog_group=CATALOG_GROUP_CLOUD_VIDEO,
+        billing_notice=DASHSCOPE_WAN_BILLING_NOTICE,
+    ),
 )
 
 WORKFLOW_BY_ID = {definition.id: definition for definition in WORKFLOWS}
@@ -3421,7 +3791,7 @@ def director_route_key(definition: WorkflowDefinition) -> str | None:
 def director_workflow_families() -> list[dict[str, Any]]:
     grouped: dict[str, dict[str, Any]] = {}
     standalones: list[dict[str, Any]] = []
-    for definition in WORKFLOWS:
+    for definition in (*WORKFLOWS, *enabled_dashscope_video_workflows()):
         route = director_route_key(definition)
         if route is None:
             continue
@@ -3441,6 +3811,8 @@ def director_workflow_families() -> list[dict[str, Any]]:
             family_key = definition.cloud_family or definition.cloud_provider
             group_id = f"{definition.catalog_group}:{family_key}"
             family_label = CLOUD_DIRECTOR_FAMILY_LABELS.get(family_key)
+            if dashscope_profile_for_workflow(definition.id):
+                family_label = f"云端 · {definition.name.rsplit(' · ', 1)[0]}"
             group_meta = {
                 "label": family_label or (
                     f"云端 · {CLOUD_PROVIDER_DIRECTOR_LABELS.get(definition.cloud_provider, definition.cloud_provider)}"
@@ -3462,7 +3834,18 @@ def director_workflow_families() -> list[dict[str, Any]]:
 def resolve_director_workflow(family: str | None, route: str) -> str:
     wanted = route if route in {"t2v", "i2v", "r2v"} else "t2v"
     families = {item["id"]: item for item in director_workflow_families()}
-    chosen = families.get(str(family or "").strip()) or families.get(DEFAULT_DIRECTOR_WORKFLOW_FAMILY)
+    family_id = str(family or "").strip()
+    if family_id.startswith("cloud_video:dashscope-"):
+        historical = {
+            route_key: _dashscope_video_workflow_id(profile.model_id, route_key)
+            for profile in DASHSCOPE_VIDEO_PROFILES.values()
+            if family_id == f"cloud_video:{_dashscope_family(profile)}"
+            for route_key in _dashscope_profile_routes(profile)
+        }
+        if historical:
+            routes = families.get(family_id, {}).get("routes", {})
+            return routes.get(wanted) or historical.get(wanted) or next(iter((routes or historical).values()))
+    chosen = families.get(family_id) or families.get(DEFAULT_DIRECTOR_WORKFLOW_FAMILY)
     routes = (chosen or {}).get("routes") or {}
     return str(routes.get(wanted) or routes.get("t2v") or JobMode.MINIMAX_H3_T2V.value)
 H3_WORKFLOW_IDS = {item.value for item in H3_WORKFLOWS}
@@ -3544,12 +3927,19 @@ CLOUD_VIDEO_WORKFLOW_IDS = {
     JobMode.CLOUD_MINIMAX_H3_I2V.value,
     JobMode.CLOUD_MINIMAX_H3_FL2V.value,
     JobMode.CLOUD_MINIMAX_H3_R2V.value,
+    JobMode.CLOUD_DASHSCOPE_WAN_T2V.value,
+    JobMode.CLOUD_DASHSCOPE_WAN_I2V.value,
+    JobMode.CLOUD_DASHSCOPE_WAN_PRIME_I2V.value,
+    JobMode.CLOUD_DASHSCOPE_WAN_PRIME_FL2V.value,
+    JobMode.CLOUD_DASHSCOPE_WAN_PRIME_R2V.value,
+    JobMode.CLOUD_DASHSCOPE_WAN_FL2V.value,
+    JobMode.CLOUD_DASHSCOPE_WAN_R2V.value,
 }
 
 
 def is_cloud_video_workflow(mode: JobMode | str) -> bool:
     """云端视频模型工作流（executor=cloud_video）：提交/轮询走厂商 API，由云端视频并发执行器处理。"""
-    return mode_key(mode) in CLOUD_VIDEO_WORKFLOW_IDS
+    return mode_key(mode) in CLOUD_VIDEO_WORKFLOW_IDS or dashscope_profile_for_workflow(mode) is not None
 
 
 def cloud_model_for(mode: JobMode | str, options: dict[str, Any] | None = None) -> str | None:
@@ -3560,12 +3950,14 @@ def cloud_model_for(mode: JobMode | str, options: dict[str, Any] | None = None) 
         return None
     if not is_cloud_video_workflow(definition.id):
         return None
+    if dashscope_profile_for_workflow(definition.id):
+        return definition.cloud_model
     chosen = str((options or {}).get("model") or "").strip()
     return chosen or definition.cloud_model
 
 
 def cloud_provider_for(mode: JobMode | str) -> str | None:
-    """云端视频工作流对应的供应商 key（kling / jimeng / hailuo / scnet / grs / minimax）；非云端返回 None。"""
+    """返回云端视频工作流对应的供应商 key。"""
     try:
         definition = workflow_for(mode)
     except KeyError:
@@ -3589,10 +3981,11 @@ CLOUD_DIRECTOR_FAMILY_LABELS = {
     "grs-agnes": "云端 · GRS Agnes 2.5",
     "grs-wan": "云端 · GRS Wan 3.0",
     "minimax-h3": "云端 · MiniMax 官方 H3",
+    "dashscope-wan": "云端 · 百炼万相 3.0",
+    "dashscope-wan-prime": "云端 · 百炼万相 3.0 Prime",
 }
 
 # 价格页展示目录：只声明能力/档位结构，不含任何金额；金额由 credit_price_rules 动态解析。
-# 当前仅开放 GRS 与 MiniMax 官方两条云端视频产线。
 CLOUD_PRICING_PROVIDERS: tuple[dict[str, Any], ...] = (
     {
         "key": "grs",
@@ -3717,6 +4110,51 @@ CLOUD_PRICING_PROVIDERS: tuple[dict[str, Any], ...] = (
             "任务失败自动全额退回积分。",
         ),
     },
+    {
+        "key": "dashscope-wan",
+        "provider_key": "dashscope",
+        "family": "dashscope-wan",
+        "variant_by": "resolution",
+        "label": "阿里云百炼 · 万相 3.0",
+        "subtitle": "华北2（北京）官方直连",
+        "description": "万相 3.0 标准版，支持文生视频、单首帧、首尾帧和参考图，单条最长 30 秒。",
+        "workflow_id": JobMode.CLOUD_DASHSCOPE_WAN_T2V.value,
+        "modes": ("文生视频", "图生视频", "参考图生视频", "首尾帧"),
+        "models": (
+            {
+                "key": DASHSCOPE_WAN_MODEL,
+                "label": "万相 3.0 标准版",
+                "tagline": "30 秒长镜头",
+                "description": "支持原生音画同步和最多 10 张参考图。",
+                "resolutions": DASHSCOPE_WAN_RESOLUTIONS,
+            },
+        ),
+        "notes": (
+            "默认积分按华北2（北京）官方原价换算。",
+            "图片参考不单独计费，按成片时长和分辨率结算。",
+        ),
+    },
+    {
+        "key": "dashscope-wan-prime",
+        "provider_key": "dashscope",
+        "family": "dashscope-wan-prime",
+        "variant_by": "resolution",
+        "label": "阿里云百炼 · 万相 3.0 Prime",
+        "subtitle": "华北2（北京）官方直连",
+        "description": "万相 3.0 Prime，支持单首帧、首尾帧和最多 10 张参考图，单条最长 30 秒。",
+        "workflow_id": JobMode.CLOUD_DASHSCOPE_WAN_PRIME_R2V.value,
+        "modes": ("图生视频", "首尾帧", "参考图生视频"),
+        "models": (
+            {
+                "key": DASHSCOPE_WAN_PRIME_MODEL,
+                "label": "万相 3.0 Prime",
+                "tagline": "优速推理",
+                "description": "支持原生音画同步。",
+                "resolutions": DASHSCOPE_WAN_RESOLUTIONS,
+            },
+        ),
+        "notes": ("默认积分按北京官方 Prime 原价换算，图片不单独计费。",),
+    },
 )
 
 
@@ -3727,6 +4165,11 @@ def cloud_billing_variant(mode: JobMode | str, options: dict[str, Any] | None = 
     """
     opts = dict(options or {})
     mode_id = mode_key(mode)
+    profile = dashscope_profile_for_workflow(mode_id)
+    if profile and profile.model_id in PIXVERSE_I2V_MODELS:
+        resolution = str(opts.get("resolution") or "720p").lower()
+        audio = opts.get("generate_audio") is True or str(opts.get("generate_audio")).lower() in _TRUE_BOOL_TEXTS
+        return f"{resolution}:{'audio' if audio else 'silent'}"
     if mode_id.startswith("cloud-minimax-h3"):
         model = str(opts.get("model") or "").strip() or _cloud_schema_default(mode_id, "model") or MINIMAX_H3_MODEL_DEFAULT
         resolution = (
@@ -3776,6 +4219,12 @@ def billing_option_hints(
         }
     if mode_id.startswith("cloud-kling"):
         return {"kling_mode": {variant: _credits_range_label([credits]) for variant, credits in units.items()}}
+    profile = dashscope_profile_for_workflow(mode_id)
+    if profile and profile.model_id in PIXVERSE_I2V_MODELS:
+        return {"resolution": {
+            resolution: _credits_range_label([units.get(f"{resolution}:{audio}", 0) for audio in ("silent", "audio")])
+            for resolution in (item.lower() for item in profile.resolutions)
+        }}
     return {"resolution": {variant: _credits_range_label([credits]) for variant, credits in units.items()}}
 
 
@@ -3871,6 +4320,10 @@ def clamp_cloud_video_options(mode: JobMode | str, options: dict[str, Any] | Non
             except (TypeError, ValueError):
                 duration = 5
             clamped["duration"] = max(5, min(15, duration))
+    profile = dashscope_profile_for_workflow(mode)
+    if profile and "duration" in clamped:
+        durations = dashscope_video_durations(profile, str(clamped.get("resolution") or "").lower())
+        clamped["duration"] = _closest_cloud_value(list(durations), clamped["duration"], profile.duration_default)
     return clamped
 
 
@@ -4042,6 +4495,15 @@ def parameter_payload(definition: WorkflowDefinition) -> list[dict[str, Any]]:
     """Describe the exact multipart fields accepted by POST /api/jobs for one workflow."""
     audio_reference = definition.accepts_audio_reference
     video_reference = definition.accepts_video_reference
+    dashscope_profile = dashscope_profile_for_workflow(definition.id)
+    dashscope_image_description = "图片文件数组。单张最大 20 MB，单边 240–8000 像素，长短边之比最多 8:1。"
+    if dashscope_profile and dashscope_profile.model_id in PIXVERSE_I2V_MODELS:
+        dashscope_image_description = "1 张 JPG、PNG 或 WebP 首帧。最大 20 MB，单边不超过 10000 像素。"
+    elif dashscope_profile and dashscope_profile.family == "happyhorse-1.1":
+        if dashscope_profile.task == "i2v":
+            dashscope_image_description = "1 张首帧。最大 20 MB，短边至少 300 像素，长短边之比最多 2.5:1。"
+        else:
+            dashscope_image_description = "按顺序上传参考图。单张最大 20 MB，短边至少 400 像素。"
     parameters: list[dict[str, Any]] = [
         {
             "name": "mode", "label": "工作流", "type": "string", "required": True,
@@ -4079,6 +4541,8 @@ def parameter_payload(definition: WorkflowDefinition) -> list[dict[str, Any]]:
                 "文件数组：第 1 项为角色形象图，第 2 项为动作参考视频（MP4/MOV/WebM）。"
                 "单份素材最大 50 MB，视频需至少覆盖所选时长；只取开头片段，帧率由工作流托管。"
                 if video_reference else
+                dashscope_image_description
+                if definition.cloud_provider == "dashscope" else
                 "图片文件数组。多图工作流按上传顺序解释参考图。单张文件最大 50 MB。"
             ),
             "min_items": definition.min_references,
@@ -4133,6 +4597,9 @@ def workflow_for(mode: JobMode | str) -> WorkflowDefinition:
     key = mode_key(mode)
     if key in WORKFLOW_BY_ID:
         return WORKFLOW_BY_ID[key]
+    profile = dashscope_profile_for_workflow(key)
+    if profile:
+        return _dashscope_workflow(profile, key.rsplit(":", 1)[1])
     entry = catalog_entry_for(key)
     if entry is not None:
         return image_workflow_from_catalog(entry)
@@ -4414,6 +4881,9 @@ def normalize_options(mode: JobMode | str, raw: dict[str, Any] | None) -> dict[s
         definition = workflow_for(mode)
         if definition.option_schema is not None:
             normalized = _normalize_schema_options(definition.option_schema, raw or {})
+            profile = dashscope_profile_for_workflow(mode)
+            if profile and normalized.get("duration") not in dashscope_video_durations(profile, normalized["resolution"]):
+                raise ValueError("当前分辨率不支持所选视频时长。")
             if mode_key(mode).startswith("cloud-grs-h3"):
                 # 1080p 的 10 秒上限是上游硬约束：提交前拦截，避免预扣积分后任务失败退款。
                 if str(normalized.get("resolution")) == "1080p" and int(normalized.get("duration") or 0) > 10:

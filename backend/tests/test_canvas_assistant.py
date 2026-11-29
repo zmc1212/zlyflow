@@ -3,14 +3,16 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import Mock, patch
 
 from backend.app.canvas_assistant.protocol import OpsProposal
 from backend.app.canvas_assistant.repository import AssistantNotFound, dumps
 from backend.app.canvas_assistant.service import AssistantServiceCompat, CanvasAssistantService, _collect_job_ids
 from backend.app.canvas_store import CanvasStore, canvas_checksum
-from backend.app.storage import JobStore
+from backend.app.storage import CreditInsufficientError, JobStore
 
 
 class FakeWorkflow:
@@ -107,10 +109,39 @@ class CanvasAssistantTests(unittest.TestCase):
             second = self.service.send("alice", session["id"], {"text": "你好", "client_message_id": "client-key-0001"})
         self.assertEqual(first["id"], second["id"])
         self.assertEqual(executor.call_count, 1)
+        self.credits.require_call_balance.assert_called_once_with(
+            "alice", "llm", "assistant_chat", model="model-a",
+        )
         self.canvas.trash_project("alice", self.project["id"])
         with patch("backend.app.canvas_assistant.service._EXECUTOR.submit"):
             with self.assertRaises(ValueError):
                 self.service.send("alice", session["id"], {"text": "你好", "client_message_id": "client-key-0002"})
+
+    def test_send_rejects_insufficient_balance_but_replays_accepted_run(self):
+        session = self.session()
+        self.credits.require_call_balance.side_effect = CreditInsufficientError(0, 1)
+        with patch("backend.app.canvas_assistant.service._EXECUTOR.submit"):
+            with self.assertRaises(CreditInsufficientError):
+                self.service.send("alice", session["id"], {"text": "先检查余额", "client_message_id": "client-key-balance-01"})
+        self.assertFalse(self.repo.list("alice", "run", parent=session["id"]))
+
+        self.credits.require_call_balance.side_effect = None
+        with patch("backend.app.canvas_assistant.service._EXECUTOR.submit"):
+            accepted = self.service.send("alice", session["id"], {"text": "接受这一轮", "client_message_id": "client-key-balance-02"})
+        self.credits.require_call_balance.side_effect = CreditInsufficientError(0, 1)
+        replay = self.service.send("alice", session["id"], {"text": "接受这一轮", "client_message_id": "client-key-balance-02"})
+        self.assertEqual(replay["id"], accepted["id"])
+
+    def test_concurrent_replays_accept_one_run_after_preflight(self):
+        session = self.session()
+        ready = Barrier(2, timeout=5)
+        self.credits.require_call_balance.side_effect = lambda *args, **kwargs: ready.wait()
+        payload = {"text": "相同请求", "client_message_id": "client-key-concurrent"}
+        with patch("backend.app.canvas_assistant.service._EXECUTOR.submit") as schedule, ThreadPoolExecutor(2) as pool:
+            requests = [pool.submit(self.service.send, "alice", session["id"], payload) for _ in range(2)]
+            first, second = [request.result() for request in requests]
+        self.assertEqual(first["id"], second["id"])
+        schedule.assert_called_once()
 
     def test_active_run_blocks_concurrent_send(self):
         session = self.session()
@@ -220,6 +251,36 @@ class CanvasAssistantTests(unittest.TestCase):
         self.assertEqual(summary["credit_estimate"], 6)
         self.assertEqual(normalized[1]["workflow_name"], "测试生图")
         self.assertEqual(normalized[1]["option_values"], {"aspect_ratio": "16:9"})
+
+    def test_validate_ops_create_styling_and_connections(self):
+        content = json.loads(canvas_content([
+            {"id": "gen-1", "type": "generator", "position": {"x": 0, "y": 0},
+             "data": {"workflowId": FakeWorkflow.id, "prompt": "旧提示词", "optionValues": {}}},
+        ]))
+        proposal = OpsProposal.model_validate({"title": "t", "ops": [
+            {"op": "create_styling", "ref": "n1"},
+            {"op": "create_generator", "ref": "n2", "workflow_id": "fake-image", "prompt": "p",
+             "position": "right_of:n1"},
+        ]})
+        normalized, summary = self.service.actions.validate_ops(proposal.ops, content)
+        self.assertEqual(normalized[0]["label"], "造型工作台")
+        self.assertEqual(normalized[0]["position"], "new")
+        self.assertEqual(summary["counts"]["create_styling"], 1)
+        # 造型节点 → 生成器（参考位）被拒绝：参考图在工作台内挑选，无单一 URL。
+        with self.assertRaises(ValueError) as ctx:
+            proposal = OpsProposal.model_validate({"title": "t", "ops": [
+                {"op": "create_styling", "ref": "n1"},
+                {"op": "connect", "ref": "c1", "source_ref": "n1", "target_ref": "gen-1"},
+            ]})
+            self.service.actions.validate_ops(proposal.ops, content)
+        # 任何节点 → 造型节点（目标）被拒绝：造型工作台不接受入边。
+        with self.assertRaises(ValueError):
+            proposal = OpsProposal.model_validate({"title": "t", "ops": [
+                {"op": "create_styling", "ref": "n1"},
+                {"op": "create_text", "ref": "n2", "text": "t"},
+                {"op": "connect", "ref": "c1", "source_ref": "n2", "target_ref": "n1"},
+            ]})
+            self.service.actions.validate_ops(proposal.ops, content)
 
     def test_validate_ops_allows_empty_prompt_for_i2v(self):
         # 图生视频场景 prompt 可留空：由前端文字节点/全局提示词/工作流默认值兜底。

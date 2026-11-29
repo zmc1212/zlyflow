@@ -16,6 +16,9 @@ export type EditAsset = {
 export type EditClip = {
   id: string
   track: EditTrack
+  /** 来源标记只用于可安全重复执行的自动化编辑；手工片段没有该字段。 */
+  origin?: "auto_subtitle"
+  beat_id?: string
   asset_id?: string
   start: number
   duration: number

@@ -9,6 +9,7 @@ window.__ModuleLoader__.load({
     const PANEL_ID = 'zly-studio'
     const URL_KEY = 'zly-studio:base-url'
     const MODE_KEY = 'zly-studio:fit-mode'
+    const TARGET_PATH = '/zly-studio/mcp/target'
     const DEFAULT_URL = 'https://comfyui.zlyun168.com'
     // The studio shell switches to its desktop layout at this viewport width
     // (Tailwind `xl`). Narrower frames get scaled instead of reflowed.
@@ -32,6 +33,7 @@ window.__ModuleLoader__.load({
       'mcp.password': '密码',
       'mcp.loginSubmit': '登录并连接',
       'mcp.browser': '浏览器授权',
+      'mcp.disconnect': '断开 MCP',
       'settings.title': '工作台服务地址',
       'settings.hint': '默认连接公网部署；本地调试可改为 http://127.0.0.1:7865。',
       'mode.fitHint': '按桌面宽度渲染并等比缩放，避免工作台切到窄屏布局',
@@ -56,6 +58,7 @@ window.__ModuleLoader__.load({
       'mcp.password': 'Password',
       'mcp.loginSubmit': 'Sign in & connect',
       'mcp.browser': 'Browser sign-in',
+      'mcp.disconnect': 'Disconnect MCP',
       'settings.title': 'Studio service URL',
       'settings.hint': 'Defaults to the public deployment; use http://127.0.0.1:7865 for local development.',
       'mode.fitHint': 'Render at desktop width and scale down, keeping the studio out of its narrow layout',
@@ -66,13 +69,14 @@ window.__ModuleLoader__.load({
 
     function normalizeUrl(input) {
       const raw = String(input || '').trim()
-      if (!raw) return DEFAULT_URL
+      if (!raw) return ''
       try {
         const url = new URL(raw)
-        if (url.protocol !== 'http:' && url.protocol !== 'https:') return DEFAULT_URL
-        return url.href.replace(/\/+$/, '')
+        if (url.protocol !== 'http:' && url.protocol !== 'https:') return ''
+        if (url.pathname !== '/' || url.search || url.hash || url.username || url.password) return ''
+        return url.origin
       } catch {
-        return DEFAULT_URL
+        return ''
       }
     }
 
@@ -115,7 +119,7 @@ window.__ModuleLoader__.load({
     `
 
     function StudioPage() {
-      const [base, setBase] = useState(() => normalizeUrl(readStored(URL_KEY, DEFAULT_URL)))
+      const [base, setBase] = useState(() => normalizeUrl(readStored(URL_KEY, '')) || DEFAULT_URL)
       const [draft, setDraft] = useState(base)
       const [nonce, setNonce] = useState(0)
       const [editing, setEditing] = useState(false)
@@ -127,6 +131,7 @@ window.__ModuleLoader__.load({
       const [loginUser, setLoginUser] = useState('')
       const [loginPass, setLoginPass] = useState('')
       const [loginError, setLoginError] = useState('')
+      const [addressError, setAddressError] = useState('')
       const [loginBusy, setLoginBusy] = useState(false)
       const stageRef = useRef(null)
 
@@ -150,6 +155,18 @@ window.__ModuleLoader__.load({
         return () => window.removeEventListener('resize', update)
       }, [])
 
+      const syncTarget = useCallback(async (nextUrl = base) => {
+        const response = await fetch(TARGET_PATH, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ url: nextUrl }),
+        })
+        const payload = await response.json().catch(() => ({}))
+        if (!response.ok) throw new Error(payload.error || '服务地址不可用')
+        if (payload && typeof payload === 'object') setMcp(payload)
+        return payload
+      }, [base])
+
       useEffect(() => {
         let stopped = false
         const poll = async () => {
@@ -157,7 +174,16 @@ window.__ModuleLoader__.load({
             const response = await fetch('/zly-studio/mcp/status', { cache: 'no-store' })
             if (!response.ok) return
             const next = await response.json()
-            if (!stopped && next && typeof next === 'object') setMcp(next)
+            if (!stopped && next && typeof next === 'object') {
+              setMcp(next)
+              if (next.studioUrl && !readStored(URL_KEY, '')) {
+                const target = normalizeUrl(next.studioUrl)
+                if (target) {
+                  setBase(target)
+                  setDraft(target)
+                }
+              }
+            }
           } catch {}
         }
         poll()
@@ -171,23 +197,35 @@ window.__ModuleLoader__.load({
       const connectMcp = useCallback(async () => {
         setMcpBusy(true)
         try {
-          const response = await fetch('/zly-studio/mcp/start', { method: 'POST' })
+          await syncTarget()
+          const response = await fetch('/zly-studio/mcp/start', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ expectedStudioUrl: base }),
+          })
           const payload = await response.json()
           if (payload && payload.url) window.open(payload.url, '_blank', 'noopener,noreferrer')
         } catch {}
         setTimeout(() => setMcpBusy(false), 4000)
-      }, [])
+      }, [base, syncTarget])
 
       const handleMcp = useCallback(async () => {
         if (mcp.connected) {
           try {
-            await fetch('/zly-studio/mcp/refresh', { method: 'POST' })
+            await syncTarget()
+            const response = await fetch('/zly-studio/mcp/refresh', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ expectedStudioUrl: base }),
+            })
+            const payload = await response.json().catch(() => ({}))
+            if (payload && typeof payload === 'object') setMcp(payload)
           } catch {}
           return
         }
         setLoginError('')
         setLoginOpen(true)
-      }, [mcp.connected])
+      }, [base, mcp.connected, syncTarget])
 
       const submitLogin = useCallback(async (event) => {
         event?.preventDefault?.()
@@ -195,10 +233,11 @@ window.__ModuleLoader__.load({
         setLoginBusy(true)
         setLoginError('')
         try {
+          await syncTarget()
           const response = await fetch('/zly-studio/mcp/login', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ username: loginUser.trim(), password: loginPass }),
+            body: JSON.stringify({ username: loginUser.trim(), password: loginPass, expectedStudioUrl: base }),
           })
           const payload = await response.json().catch(() => ({}))
           if (!response.ok) {
@@ -213,7 +252,20 @@ window.__ModuleLoader__.load({
         } finally {
           setLoginBusy(false)
         }
-      }, [loginBusy, loginUser, loginPass])
+      }, [loginBusy, loginUser, loginPass, syncTarget])
+
+      const disconnectMcp = useCallback(async () => {
+        try {
+          const response = await fetch('/zly-studio/mcp/disconnect', { method: 'POST' })
+          const payload = await response.json().catch(() => ({}))
+          if (!response.ok) throw new Error(payload.error || '断开失败')
+          setMcp(payload)
+          setLoginPass('')
+          setLoginError('')
+        } catch (error) {
+          setLoginError(error instanceof Error ? error.message : '断开失败')
+        }
+      }, [])
 
       const reload = useCallback(() => setNonce((value) => value + 1), [])
 
@@ -221,14 +273,25 @@ window.__ModuleLoader__.load({
         window.open(base, '_blank', 'noopener,noreferrer')
       }, [base])
 
-      const save = useCallback(() => {
+      const save = useCallback(async () => {
         const next = normalizeUrl(draft)
+        if (!next) {
+          setAddressError('服务地址必须是 HTTP(S) origin，不能包含路径、凭据或查询参数')
+          return
+        }
+        setAddressError('')
+        try {
+          await syncTarget(next)
+        } catch (error) {
+          setAddressError(error instanceof Error ? error.message : '服务地址不可用')
+          return
+        }
         storeValue(URL_KEY, next)
         setBase(next)
         setDraft(next)
         setEditing(false)
         setNonce((value) => value + 1)
-      }, [draft])
+      }, [draft, syncTarget])
 
       const toggleMode = useCallback(() => {
         setMode((current) => {
@@ -270,6 +333,7 @@ window.__ModuleLoader__.load({
                     save()
                   },
                 },
+                addressError ? h('span', { className: 'zly-studio-error', title: addressError }, addressError) : null,
                 h('input', {
                   className: 'zly-studio-input',
                   value: draft,
@@ -330,6 +394,9 @@ window.__ModuleLoader__.load({
                   },
                   mcp.connected ? translate('mcp.connected') : mcpBusy ? translate('mcp.waiting') : translate('mcp.connect'),
                 ),
+                (mcp.connected || mcp.hasSession)
+                  ? h('button', { className: 'zly-studio-btn', type: 'button', onClick: disconnectMcp }, translate('mcp.disconnect'))
+                  : null,
                 h(
                   'button',
                   {

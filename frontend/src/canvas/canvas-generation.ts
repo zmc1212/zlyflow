@@ -511,6 +511,11 @@ export async function canvasReferenceFile(node: CanvasNode, index: number, expec
   const url = canvasReferenceUrl(node, expectedKind)
   const label = CANVAS_REFERENCE_LABELS[expectedKind]
   if (!url) throw new Error(`${label} ${index}「${canvasReferenceLabel(node, index)}」没有可用地址`)
+  return fetchCanvasReferenceFile(url, index, expectedKind)
+}
+
+export async function fetchCanvasReferenceFile(url: string, index: number, expectedKind: CanvasReferenceKind = "image"): Promise<File> {
+  const label = CANVAS_REFERENCE_LABELS[expectedKind]
   let response: Response
   try {
     const crossOrigin = url.startsWith("//") || /^https?:\/\//i.test(url)
@@ -592,6 +597,8 @@ export function buildCanvasJobForm(draft: CanvasJobDraft): FormData {
   const form = new FormData()
   form.set("mode", draft.mode)
   form.set("prompt", draft.prompt)
+  // 画布提交的任务统一标记来源，生成菜单默认列表不展示画布任务。
+  form.set("origin", "canvas")
   if (draft.negativePrompt) form.set("negative_prompt", draft.negativePrompt)
   if (draft.imageSize) form.set("image_size", draft.imageSize)
   if (draft.options && Object.keys(draft.options).length) {

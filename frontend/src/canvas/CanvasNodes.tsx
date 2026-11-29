@@ -35,6 +35,7 @@ import {
   CanvasGeneratorContext,
   CanvasMediaPreviewContext,
   CanvasNodeActionsContext,
+  CanvasMenuPort,
   CanvasPort,
   NodeFloatingToolbar,
   NODE_RESIZE_HANDLE,
@@ -55,25 +56,6 @@ export type {
 
 const resizeLine = NODE_RESIZE_LINE
 const resizeHandle = NODE_RESIZE_HANDLE
-
-function CanvasMenuPort({ nodeId, direction = "out", opensMenu = true }: {
-  nodeId: string
-  direction?: "in" | "out"
-  opensMenu?: boolean
-}) {
-  const { openConnectMenu } = useContext(CanvasNodeActionsContext)
-  const type = direction === "out" ? "source" : "target"
-  return opensMenu ? (
-    <CanvasPort type={type} id={direction} role="button" tabIndex={0} aria-label={direction === "out" ? "添加下游节点" : "添加上游节点"} aria-haspopup="menu"
-      onClick={(event) => { event.stopPropagation(); openConnectMenu(nodeId, event.currentTarget, direction) }}
-      onKeyDown={(event) => {
-        if (event.key !== "Enter" && event.key !== " ") return
-        event.preventDefault()
-        event.stopPropagation()
-        openConnectMenu(nodeId, event.currentTarget, direction)
-      }} />
-  ) : <CanvasPort type={type} id={direction} aria-label={direction === "out" ? "输出" : "输入"} />
-}
 
 export function TextCanvasNode({ id, data, selected }: NodeProps<CanvasNode>) {
   const { getNode, updateNodeData } = useReactFlow()

@@ -28,6 +28,8 @@ from .protocol import (
     ToolCall,
 )
 from .repository import AssistantConflict, AssistantNotFound, CanvasAssistantRepository, dumps, identifier
+from ..enterprise_service import EnterpriseModelForbiddenError
+from ..storage import CreditInsufficientError
 
 logger = logging.getLogger(__name__)
 _EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="canvas-assistant")
@@ -228,14 +230,43 @@ class CanvasAssistantService:
         request_id = hashlib.sha256(f"{owner}:{sid}:{request['client_message_id']}".encode()).hexdigest()[:40]
         run_id = f"carun-{request_id}"
         # 画布归属校验放在写事务外：SQLite 无 WAL，事务内跨连接读会撞锁。
-        self._canvas_project(owner, self.repo.get(owner, sid, "session")["canvas_id"])
+        session_snapshot = self.repo.get(owner, sid, "session")
+        self._canvas_project(owner, session_snapshot["canvas_id"])
+
+        # Idempotent replays must bypass the current balance/policy snapshot.
+        try:
+            return self.repo.get(owner, run_id, "run")
+        except AssistantNotFound:
+            pass
+
+        # CreditService opens its own transaction, so preflight outside the
+        # repository write transaction. The version check below binds it to the
+        # selections that were actually checked.
+        if session_snapshot.get("active_run_id"):
+            raise AssistantConflict("请等待当前回复完成，或先停止生成")
+        selections_snapshot, _ = self.validate_selections(owner, session_snapshot["selections"])
+        try:
+            if self.credits is not None:
+                self.credits.require_call_balance(
+                    owner, "llm", "assistant_chat", model=selections_snapshot.get("model_id"),
+                )
+        except (CreditInsufficientError, EnterpriseModelForbiddenError) as error:
+            # A concurrent request may have accepted this idempotency key after
+            # the fast lookup. Return that run instead of losing idempotence.
+            try:
+                return self.repo.get(owner, run_id, "run")
+            except AssistantNotFound:
+                raise error
+
         with self.repo.transaction() as conn:
+            session = self.repo.get(owner, sid, "session", conn=conn, lock=True)
             existing = conn.execute("SELECT id FROM canvas_assistant_records WHERE id=? AND owner_id=?", (run_id, owner)).fetchone()
             if existing:
                 return self.repo.get(owner, run_id, "run", conn=conn)
-            session = self.repo.get(owner, sid, "session", conn=conn, lock=True)
             if session.get("active_run_id"):
                 raise AssistantConflict("请等待当前回复完成，或先停止生成")
+            if session["version"] != session_snapshot["version"]:
+                raise AssistantConflict("会话已更新，请重试")
             selections, snapshot = self.validate_selections(owner, session["selections"])
             pending = session.get("pending_question")
             text = request["text"].strip()

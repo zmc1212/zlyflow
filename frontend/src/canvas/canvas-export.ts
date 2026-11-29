@@ -187,6 +187,7 @@ function exportNodeLabel(node: CanvasNode): string {
   if (node.type === "video") return "视频"
   if (node.type === "artboard") return "画板"
   if (node.type === "generator") return "画面生成"
+  if (node.type === "styling") return "造型工作台"
   return "未识别节点"
 }
 
