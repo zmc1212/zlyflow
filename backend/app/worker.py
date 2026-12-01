@@ -34,7 +34,8 @@ from .grs_composite import (
 )
 from .grs_provider import GrsProviderService
 from .openai_image_client import (
-    OpenAIImageConnectionError, OpenAIImageError, OpenAIImageTemporaryError, OpenAIImageUncertainError,
+    MAX_IMAGE_BYTES, OpenAIImageConnectionError, OpenAIImageError,
+    OpenAIImageTemporaryError, OpenAIImageUncertainError,
 )
 from .openai_image_provider import OpenAIImageProviderService
 from .models import JobMode, JobStatus
@@ -736,6 +737,23 @@ class JobWorker:
         except KeyError:
             return False
 
+    @staticmethod
+    def _openai_reference_files(context: dict) -> list[tuple[str, bytes]]:
+        """读取本地参考图，交给客户端以 multipart 提交 /images/edits。"""
+        uploads_root = settings.uploads_dir.resolve()
+        files: list[tuple[str, bytes]] = []
+        for raw in context.get("references") or []:
+            value = str(raw or "").strip()
+            if not value:
+                continue
+            path = Path(value).resolve()
+            if uploads_root not in path.parents or not path.is_file():
+                raise OpenAIImageError(f"参考图片不存在或超出上传目录: {path.name}")
+            if path.stat().st_size > MAX_IMAGE_BYTES:
+                raise OpenAIImageError(f"参考图超过 50 MB：{path.name}")
+            files.append((path.name, path.read_bytes()))
+        return files
+
     async def _execute_openai_image(self, generation_item_id: str, context: dict) -> None:
         """OpenAI 官方生图：同步提交 → 直接保存返回图片，无轮询。"""
         if self.openai_provider is None:
@@ -769,6 +787,7 @@ class JobWorker:
         provider_model = str(options.get("provider_model") or "")
         client = self.openai_provider.client()
         try:
+            references = await asyncio.to_thread(self._openai_reference_files, context)
             images = await asyncio.to_thread(
                 client.generate,
                 model=provider_model,
@@ -778,6 +797,8 @@ class JobWorker:
                 count=int(options.get("count") or 1),
                 # DALL·E 需要显式要求 base64（默认有时返回临时 URL）；GPT Image 默认就是 base64。
                 response_format="b64_json" if provider_model.lower().startswith("dall-e") else None,
+                # 有参考图时客户端自动改走 multipart /images/edits。
+                references=references or None,
             )
         except OpenAIImageConnectionError as error:
             if self._generation_cancelled(generation_item_id):

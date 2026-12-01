@@ -404,14 +404,15 @@ def openai_image_option_schema(profile: str, provider_model: str) -> dict[str, A
 
 
 def image_workflow_from_openai_catalog(entry: dict[str, Any]) -> WorkflowDefinition:
-    # 官方 generations 只接收文本提示词，暂不开放参考图；避免前端出现无效的上传位。
+    # 不传参考图走 /images/generations，传了走 /images/edits；上限按能力档区分：
+    # GPT Image 16 张、DALL·E 2 仅 1 张、DALL·E 3 没有 edits 接口。
     return WorkflowDefinition(
         entry["workflow_id"],
         entry["display_name"],
         entry["description"],
-        "none",
+        "collection",
         0,
-        0,
+        openai_image_catalog.profile_max_references(entry["profile"]),
         option_schema=openai_image_option_schema(entry["profile"], entry["provider_model"]),
         media_type="image",
         executor="openai_image",

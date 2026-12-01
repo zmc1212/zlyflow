@@ -2,7 +2,7 @@
 
 ## 2026-12-01 OpenAI 官方生图
 
-管理设置 → AI 供应商新增「OpenAI 生图」，可填写 OpenAI 官方 API Key（默认 `https://api.openai.com/v1`），启用后创作页与画布会出现独立的 OpenAI 生图工作流。支持 GPT Image 与 DALL·E 家族的尺寸、画质和单次张数，模型可启用/停用，也能从官方 `/v1/models` 拉取并勾选导入。官方 generations 只收文本提示词，参考图生成仍用 GRS 图片或本地工作流；官方同步接口在提交后超时会被标记为结果不确定，不会自动重复扣费。详见[功能说明](功能说明与扩展指南.md#2026-12-01-openai-官方生图供应商与-grs-并存)与[架构快照](docs/ARCHITECTURE.md#2026-12-01-openai-官方生图供应商与-grs-并存)。
+管理设置 → AI 供应商新增「OpenAI 生图」，可填写 OpenAI 官方 API Key（默认 `https://api.openai.com/v1`），启用后创作页与画布会出现独立的 OpenAI 生图工作流。支持 GPT Image 与 DALL·E 家族的尺寸、画质和单次张数，模型可启用/停用，也能从官方 `/v1/models` 拉取并勾选导入。不带参考图走 `/v1/images/generations`，带参考图走 `/v1/images/edits`：GPT Image 最多 16 张、DALL·E 2 最多 1 张、DALL·E 3 仅文本。官方同步接口在提交后超时会被标记为结果不确定，不会自动重复扣费。详见[功能说明](功能说明与扩展指南.md#2026-12-01-openai-生图支持参考图imagesedits)与[架构快照](docs/ARCHITECTURE.md#2026-12-01-openai-生图接入-imagesedits参考图)。
 
 ## 2026-12-01 GRS GPT Image 2.6 Flare 与 Sunburst 分辨率
 
@@ -1281,8 +1281,8 @@ qlxing.1
 - `browser-stream` 不需要服务器访问或挂载远端 ComfyUI 的 `output` 目录。当前工作台仅提供 MiniMax H3 系列模式，所有 ComfyUI API graph 均由后端动态生成，不需要工作流 JSON 目录或挂载。
 
 ```bash
-# 在服务器上的项目目录执行
-cp .env.example .env
+# 在服务器项目目录执行，首次部署时创建 .env
+test -e .env || cp .env.example .env
 # 编辑 .env：
 # - ZLY_AI_VIDEO_STUDIO_COMFY_URL 为服务器通过 FRP 可访问的 ComfyUI 地址
 # - ZLY_AI_VIDEO_STUDIO_MCP_PUBLIC_BASE_URL 为工作台 HTTPS origin（启用 MCP 连接时必须填写）
@@ -1291,6 +1291,8 @@ docker compose up -d
 docker compose ps
 curl http://127.0.0.1:18189/api/health
 ```
+
+复用现有 MySQL 数据卷时，服务器 `.env` 中的 `ZLY_MYSQL_HOST`、`ZLY_MYSQL_PORT`、`ZLY_MYSQL_DATABASE`、`ZLY_MYSQL_USER` 和 `ZLY_MYSQL_PASSWORD` 应与实际使用的实例和账号一致。MySQL 镜像只在初始化新数据目录时设置 `MYSQL_ROOT_PASSWORD`。密码包含 `$` 等特殊字符时，在 `.env` 中将密码值放入单引号，避免 Compose 展开变量。
 
 镜像构建会先升级 pip，再按 `backend/requirements.txt` 安装二进制轮子；默认使用清华 PyPI 镜像和 npmmirror。若要改回官方源，在 `.env` 中设置 `PIP_INDEX_URL=https://pypi.org/simple` 与 `NPM_CONFIG_REGISTRY=https://registry.npmjs.org` 后重新执行 `docker compose build`。
 
@@ -1351,7 +1353,9 @@ Start-ComfyUI.cmd --enable-cors-header https://comfyui.zlyun168.com
 
 将该域名替换为企业实际工作台 Origin（协议、域名和端口必须完全一致），然后重启固定的 ComfyUI 实例。不要使用 `--enable-cors-header` 的无参数形式或 `*`；ComfyUI 仍只监听 `127.0.0.1:8188`，不得公开 `/view`。
 
-若使用本机构建后导出的镜像归档，将 `deploy-server-image.sh` 放入服务器项目目录，并将 `zly-ai-video-studio_latest.tar` 放入项目内的 `packages` 目录后执行 `bash deploy-server-image.sh`。例如项目目录为 `/datas/zly-ai-video-studio` 时，默认归档路径为 `/datas/zly-ai-video-studio/packages/zly-ai-video-studio_latest.tar`。脚本也兼容项目目录内同名 tar，或通过 `bash deploy-server-image.sh /absolute/path/to/zly-ai-video-studio_latest.tar` 指定归档路径；它不会执行 `docker compose down` 或删除数据卷。
+若使用本机构建后导出的镜像归档，将 `deploy-server-image.sh` 放入服务器项目目录，并将 `zly-ai-video-studio_latest.tar` 放入项目内的 `packages` 目录后执行 `bash deploy-server-image.sh`。例如项目目录为 `/datas/zly-ai-video-studio` 时，默认归档路径为 `/datas/zly-ai-video-studio/packages/zly-ai-video-studio_latest.tar`。脚本也兼容项目目录内同名 tar，或通过 `bash deploy-server-image.sh /absolute/path/to/zly-ai-video-studio_latest.tar` 指定归档路径。
+
+脚本保留已有 MySQL 容器，先验证工作台的数据库登录，再重建工作台容器并检查 `/api/health`。若提示 `MySQL authentication failed (1045)`，核对服务器 `.env` 中的账号密码与 MySQL 允许的连接来源，修正后重新执行部署脚本。
 
 ## 功能
 

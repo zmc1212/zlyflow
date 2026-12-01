@@ -250,8 +250,8 @@ export default function OpenAiImageProviderSettings({ csrfToken }: { csrfToken: 
         <div>
           <h2 className="text-base font-semibold text-[#111827]">OpenAI 官方生图</h2>
           <p className="mt-1 text-xs leading-5 text-[#4b5563]">
-            直连 OpenAI 官方 <code>/v1/images/generations</code> 同步接口；启用的模型会作为独立工作流出现在创作页。
-            官方接口只收文本提示词，参考图生成请继续使用 GRS 图片或本地视频服务工作流。
+            直连 OpenAI 官方同步接口；启用的模型会作为独立工作流出现在创作页。
+            不传参考图时走 <code>/v1/images/generations</code>，传了参考图时走 <code>/v1/images/edits</code>（multipart 上传）。
           </p>
         </div>
       </div>

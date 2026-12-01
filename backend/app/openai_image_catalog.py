@@ -1,8 +1,9 @@
 """OpenAI 官方生图供应商的目录与能力档定义。
 
 与 GRS 图片服务并存：GRS 走私有异步网关（/v1/api/generate + 轮询），
-本供应商走官方同步接口 `POST {base_url}/images/generations`，因此能力档
-只覆盖官方模型真实支持的尺寸、画质与单次张数。
+本供应商走官方同步接口：无参考图时 `POST {base_url}/images/generations`，
+带参考图时 `POST {base_url}/images/edits`（multipart）。能力档只覆盖官方
+模型真实支持的尺寸、画质、单次张数与参考图上限。
 """
 
 from __future__ import annotations
@@ -52,6 +53,14 @@ _PROFILE_MAX_COUNT = {
     OPENAI_PROFILE_GPT_IMAGE: 4,
     OPENAI_PROFILE_DALL_E_3: 1,
     OPENAI_PROFILE_DALL_E_2: 10,
+}
+
+# 参考图走官方 /images/edits：GPT Image 单次最多 16 张，DALL·E 2 只收 1 张，
+# DALL·E 3 没有 edits 接口，仍只支持文本生成。
+_PROFILE_MAX_REFERENCES = {
+    OPENAI_PROFILE_GPT_IMAGE: 16,
+    OPENAI_PROFILE_DALL_E_3: 0,
+    OPENAI_PROFILE_DALL_E_2: 1,
 }
 
 PROVIDER_MODEL_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
@@ -105,11 +114,15 @@ def profile_max_count(profile: str) -> int:
     return int(_PROFILE_MAX_COUNT.get(profile, 4))
 
 
+def profile_max_references(profile: str) -> int:
+    return int(_PROFILE_MAX_REFERENCES.get(profile, 0))
+
+
 def profile_description(profile: str) -> str:
     return {
-        OPENAI_PROFILE_GPT_IMAGE: "OpenAI 官方图像模型，支持 1024 级尺寸与画质档位。",
-        OPENAI_PROFILE_DALL_E_3: "OpenAI DALL·E 3，支持标准/高清画质与三种尺寸。",
-        OPENAI_PROFILE_DALL_E_2: "OpenAI DALL·E 2，支持小尺寸与多张生成。",
+        OPENAI_PROFILE_GPT_IMAGE: "OpenAI 官方图像模型，支持 1024 级尺寸与画质档位；可带最多 16 张参考图改图。",
+        OPENAI_PROFILE_DALL_E_3: "OpenAI DALL·E 3，支持标准/高清画质与三种尺寸；仅文本生成，不支持参考图。",
+        OPENAI_PROFILE_DALL_E_2: "OpenAI DALL·E 2，支持小尺寸与多张生成；可带 1 张参考图改图。",
     }.get(profile, "OpenAI 官方生图模型。")
 
 

@@ -1,4 +1,5 @@
-"""OpenAI 官方生图客户端：同步 `POST /images/generations`。
+"""OpenAI 官方生图客户端：无参考图走 `POST /images/generations`，
+带参考图走 `POST /images/edits`（multipart）。
 
 与 GRS 客户端的关键差异：官方接口一次请求同步返回结果，没有远端任务 ID、
 余额接口与价格接口；提交成功后若响应读取超时，可能已经扣费，因此由 worker
@@ -8,6 +9,7 @@
 from __future__ import annotations
 
 import base64
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -15,10 +17,18 @@ import requests
 from requests import exceptions as request_exceptions
 
 MAX_IMAGE_BYTES = 50 * 1024 * 1024
+OPENAI_MAX_REFERENCE_IMAGES = 16
 OPENAI_CONNECT_TIMEOUT_SECONDS = 12.0
 OPENAI_GENERATE_TIMEOUT_SECONDS = 300.0
 OPENAI_LIST_TIMEOUT_SECONDS = 20.0
 OPENAI_DOWNLOAD_TIMEOUT = (10.0, 120.0)
+
+IMAGE_CONTENT_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
 
 
 class OpenAIImageError(RuntimeError):
@@ -107,30 +117,67 @@ class OpenAIImageClient:
     def generate(
         self, *, model: str, prompt: str, size: str, quality: str | None,
         count: int, response_format: str | None = None,
+        references: list[tuple[str, bytes]] | None = None,
     ) -> list[tuple[str, bytes]]:
-        body: dict[str, Any] = {
+        """生成图片；references 为空走 generations，非空走 edits（multipart）。"""
+        fields: dict[str, Any] = {
             "model": model,
             "prompt": prompt,
             "n": max(1, int(count)),
             "size": size,
         }
         if quality:
-            body["quality"] = quality
+            fields["quality"] = quality
         if response_format:
-            body["response_format"] = response_format
-        response = self._request(
-            "post", f"{self.base_url}/images/generations", action="生成",
-            timeout=(OPENAI_CONNECT_TIMEOUT_SECONDS, OPENAI_GENERATE_TIMEOUT_SECONDS),
-            headers=self.headers, json=body,
-        )
+            fields["response_format"] = response_format
+        if references:
+            response = self._post_edit(fields, references)
+            action = "改图"
+        else:
+            response = self._request(
+                "post", f"{self.base_url}/images/generations", action="生成",
+                timeout=(OPENAI_CONNECT_TIMEOUT_SECONDS, OPENAI_GENERATE_TIMEOUT_SECONDS),
+                headers=self.headers, json=fields,
+            )
+            action = "生成"
         if response.status_code >= 500 or response.status_code in {408, 425, 429}:
-            raise OpenAIImageTemporaryError(self._error_message(response, "生成"))
+            raise OpenAIImageTemporaryError(self._error_message(response, action))
         if response.status_code >= 400:
-            raise OpenAIImageError(self._error_message(response, "生成"))
+            raise OpenAIImageError(self._error_message(response, action))
         try:
             payload = response.json()
         except ValueError as error:
             raise OpenAIImageError("OpenAI 生图返回了无效 JSON") from error
+        return self._parse_images(payload)
+
+    def _post_edit(
+        self, fields: dict[str, Any], references: list[tuple[str, bytes]],
+    ) -> requests.Response:
+        if len(references) > OPENAI_MAX_REFERENCE_IMAGES:
+            raise OpenAIImageError(
+                f"OpenAI 改图最多支持 {OPENAI_MAX_REFERENCE_IMAGES} 张参考图，当前 {len(references)} 张。"
+            )
+        files: list[tuple[str, tuple[str, bytes, str]]] = []
+        field_name = "image" if len(references) == 1 else "image[]"
+        for filename, content in references:
+            suffix = Path(filename).suffix.lower()
+            content_type = IMAGE_CONTENT_TYPES.get(suffix)
+            if content_type is None:
+                raise OpenAIImageError(f"OpenAI 改图只接受 PNG/JPG/WEBP 参考图：{filename}")
+            if not content:
+                raise OpenAIImageError(f"参考图内容为空：{filename}")
+            if len(content) > MAX_IMAGE_BYTES:
+                raise OpenAIImageError(f"参考图超过 50 MB：{filename}")
+            files.append((field_name, (filename, content, content_type)))
+        return self._request(
+            "post", f"{self.base_url}/images/edits", action="改图",
+            timeout=(OPENAI_CONNECT_TIMEOUT_SECONDS, OPENAI_GENERATE_TIMEOUT_SECONDS),
+            headers={"Authorization": f"Bearer {self.api_key}", "Accept": "application/json"},
+            data={key: str(value) for key, value in fields.items()},
+            files=files,
+        )
+
+    def _parse_images(self, payload: Any) -> list[tuple[str, bytes]]:
         rows = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(rows, list) or not rows:
             raise OpenAIImageError("OpenAI 生图没有返回图片")

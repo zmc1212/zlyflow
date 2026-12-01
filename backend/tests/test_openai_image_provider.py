@@ -15,7 +15,7 @@ from backend.app.openai_image_client import (  # noqa: E402
 from backend.app.openai_image_provider import OpenAIImageProviderService  # noqa: E402
 from backend.app.storage import JobStore  # noqa: E402
 from backend.app.workflow_registry import (  # noqa: E402
-    normalize_options, set_openai_catalog_lookup, workflow_for,
+    normalize_options, set_openai_catalog_lookup, validate_references, workflow_for,
 )
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"0" * 24
@@ -73,7 +73,7 @@ class OpenAIImageRegistryTests(unittest.TestCase):
         definition = workflow_for("openai-image:gpt-image-1")
         self.assertEqual(definition.media_type, "image")
         self.assertEqual(definition.executor, "openai_image")
-        self.assertEqual((definition.min_references, definition.max_references), (0, 0))
+        self.assertEqual((definition.min_references, definition.max_references), (0, 16))
         properties = definition.option_schema["properties"]
         self.assertEqual(properties["size"]["ui_group"], "primary")
         self.assertEqual(properties["size"]["default"], "1024x1024")
@@ -103,7 +103,10 @@ class OpenAIImageRegistryTests(unittest.TestCase):
 
     def test_dall_e_models_use_their_own_size_quality_and_count(self) -> None:
         self._enable("dall-e-3")
-        properties = workflow_for("openai-image:dall-e-3").option_schema["properties"]
+        dalle3 = workflow_for("openai-image:dall-e-3")
+        properties = dalle3.option_schema["properties"]
+        # DALL·E 3 没有 edits 接口，参考图保持 0。
+        self.assertEqual((dalle3.min_references, dalle3.max_references), (0, 0))
         self.assertEqual(properties["count"]["maximum"], 1)
         self.assertEqual(properties["quality"]["enum"], ["standard", "hd"])
         self.assertEqual(properties["quality"]["default"], "standard")
@@ -113,9 +116,26 @@ class OpenAIImageRegistryTests(unittest.TestCase):
         )
 
         self._enable("dall-e-2")
-        dalle2 = workflow_for("openai-image:dall-e-2").option_schema["properties"]
-        self.assertNotIn("quality", dalle2)
-        self.assertEqual(dalle2["count"]["maximum"], 10)
+        dalle2 = workflow_for("openai-image:dall-e-2")
+        properties = dalle2.option_schema["properties"]
+        self.assertNotIn("quality", properties)
+        self.assertEqual(properties["count"]["maximum"], 10)
+        # DALL·E 2 的 edits 只接受 1 张参考图。
+        self.assertEqual((dalle2.min_references, dalle2.max_references), (0, 1))
+
+    def test_reference_limits_are_validated_per_profile(self) -> None:
+        validate_references("openai-image:gpt-image-1", ["a.png", "b.png"])
+        with self.assertRaises(ValueError) as context:
+            validate_references("openai-image:gpt-image-1", [f"{index}.png" for index in range(17)])
+        self.assertIn("16", str(context.exception))
+
+        self._enable("dall-e-3")
+        self._enable("dall-e-2")
+        with self.assertRaises(ValueError):
+            validate_references("openai-image:dall-e-3", ["a.png"])
+        validate_references("openai-image:dall-e-2", ["a.png"])
+        with self.assertRaises(ValueError):
+            validate_references("openai-image:dall-e-2", ["a.png", "b.png"])
 
 
 class OpenAIImageProviderTests(unittest.TestCase):
@@ -201,6 +221,44 @@ class OpenAIImageClientTests(unittest.TestCase):
                 response_format="b64_json",
             )
         self.assertIn("Incorrect API key", str(context.exception))
+
+    def test_references_switch_to_multipart_edits(self) -> None:
+        session = FakeSession([
+            FakeResponse({"data": [{"b64_json": base64.b64encode(PNG_BYTES).decode("ascii")}]}),
+            FakeResponse({"data": [{"b64_json": base64.b64encode(PNG_BYTES).decode("ascii")}]}),
+        ])
+        client = OpenAIImageClient("https://api.openai.com/v1", "sk-test", session=session)
+        client.generate(
+            model="gpt-image-1", prompt="把衣服换成红色", size="1024x1024", quality="auto", count=1,
+            references=[("a.png", PNG_BYTES), ("b.jpg", b"\xff\xd8\xff" + PNG_BYTES)],
+        )
+        method, url, kwargs = session.calls[0]
+        self.assertEqual((method, url), ("POST", "https://api.openai.com/v1/images/edits"))
+        self.assertNotIn("json", kwargs)
+        self.assertNotIn("Content-Type", kwargs["headers"])
+        self.assertEqual(kwargs["data"], {
+            "model": "gpt-image-1", "prompt": "把衣服换成红色", "n": "1",
+            "size": "1024x1024", "quality": "auto",
+        })
+        self.assertEqual([name for name, _file in kwargs["files"]], ["image[]", "image[]"])
+        self.assertEqual(kwargs["files"][0][1][2], "image/png")
+        self.assertEqual(kwargs["files"][1][1][2], "image/jpeg")
+
+        # 单张参考图使用单数 image 字段。
+        client.generate(
+            model="gpt-image-1", prompt="改图", size="1024x1024", quality=None, count=1,
+            references=[("only.webp", PNG_BYTES)],
+        )
+        self.assertEqual([name for name, _file in session.calls[1][2]["files"]], ["image"])
+
+    def test_unsupported_reference_type_is_rejected(self) -> None:
+        client = OpenAIImageClient("https://api.openai.com/v1", "sk-test", session=FakeSession([]))
+        with self.assertRaises(OpenAIImageError) as context:
+            client.generate(
+                model="gpt-image-1", prompt="改图", size="1024x1024", quality=None, count=1,
+                references=[("a.gif", PNG_BYTES)],
+            )
+        self.assertIn("PNG/JPG/WEBP", str(context.exception))
 
     def test_read_timeout_is_reported_as_uncertain(self) -> None:
         session = FakeSession([])

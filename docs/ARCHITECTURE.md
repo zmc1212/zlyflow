@@ -1,10 +1,29 @@
 # ZLY AI Video Studio 架构快照
 
+## 2026-12-01 离线部署预检 MySQL 登录
+
+- 变更原因是 tar 部署原先强制重建所有服务。线上已有 MySQL 数据卷的账号被拒绝登录时，FastAPI 退出，脚本最后才通过健康检查超时暴露 `1045`。
+- `deploy-server-image.sh` 启动缺失或已停止的 Compose MySQL 服务，保留已有容器。用于预检的一次性工作台容器复用后端的连接配置和网络，对 MySQL 执行登录验证。通过后才重建工作台，接着执行原有的健康检查和 SQLite 迁移步骤。早期 SQLite 镜像跳过 MySQL 预检。
+- 受影响文件为 `deploy-server-image.sh`、`.env.example` 与三份主文档。服务器原有 `.env` 和 MySQL 数据卷可继续使用。
+- 使用 `bash -n deploy-server-image.sh` 检查语法。在隔离 MySQL 环境复用已初始化数据卷，分别验证错误凭据得到 `1045`、正确凭据通过预检。在服务器使用 `curl -fsS http://127.0.0.1:18189/api/health` 验证部署。
+- 回滚时恢复上一版 `deploy-server-image.sh`。继续使用服务器现有的 `.env` 和数据卷。
+
+## 2026-12-01 OpenAI 生图接入 /images/edits（参考图）
+
+- 变更原因：官方 `POST /images/generations` 只接收文本提示词，用户带参考图实测后误以为 OpenAI 通道支持参考图（实际是 GRS `grs-gpt-image-2.5` 任务）。官方另有 `POST /images/edits`（multipart），现在 OpenAI 工作流按是否上传参考图自动选接口：没传走 generations，传了走 edits。
+- 工作流：`workflow_registry.py` 的 `image_workflow_from_openai_catalog` 参考图下限仍为 0，上限按能力档由 `openai_image_catalog.profile_max_references()` 给出：GPT Image 16 张（官方上限）、DALL·E 2 1 张（官方 edits 只收单图）、DALL·E 3 0 张（没有 edits 接口）。尺寸、数量、画质与 `provider_model` 的参数分层不变；参考图上传位由 schema 自动渲染，未启用供应商时不出现工作流。
+- 执行链：`worker.py` 的 `_openai_reference_files()` 只读取 `uploads_dir` 内已落盘的参考图（单张 ≤50 MB），`OpenAIImageClient.generate(..., references=...)` 在 references 非空时改为 `POST {base_url}/images/edits`：multipart 字段为 `model`、`prompt`、`n`、`size`、`quality`、`response_format`（仅 DALL·E），图片单张用 `image`、多张用重复的 `image[]`，MIME 仅接受 PNG/JPG/JPEG/WEBP；响应解析与 generations 复用同一 `b64_json`/URL 分支。错误分类、结果不确定标记和不自动重提的语义与文本生成一致。
+- 校验：提交层 `validate_references()` 按 `max_references` 拒绝超限（GPT Image >16、DALL·E 2 >1、DALL·E 3 >0 都返回可读 400）；参考图缺失/越界/超大在提交前失败且不扣费。DALL·E 2 官方要求方形 PNG，本期不做转码，非 PNG 或非方形由上游报错原样回显。
+- 受影响文件：`backend/app/openai_image_catalog.py`、`backend/app/openai_image_client.py`、`backend/app/workflow_registry.py`、`backend/app/worker.py`、`backend/tests/test_openai_image_provider.py`、`frontend/src/admin/OpenAiImageProviderSettings.tsx`。
+- 兼容性：只放开参考图上限并新增 multipart 分支；未传参考图时请求体与旧版逐字段一致，历史任务参数快照与重试行为不变。回滚时把上限改回 0 即可隐藏参考图入口；已提交的带图任务仍可查看，但回滚后重试会按当时的 schema 拒绝。
+- 验证：`python -X utf8 -m pytest backend/tests/test_openai_image_provider.py -q`（11 用例：分档上限、提交校验、multipart 字段/单多张字段名/MIME、错误分支）；后端全量 `2,395 passed, 1 skipped`；`pnpm --dir frontend build` 通过；5173 桌面端选中 `gpt-image-2.5-flare` 后上传 17 张图片，只保留 16 张且加号消失。
+- 回滚：还原上述文件增量即可，无表结构与数据迁移。
+
 ## 2026-12-01 OpenAI 官方生图供应商（与 GRS 并存）
 
 - 变更原因：平台此前只有 GRS 图片服务（私有异步网关）和本地 ComfyUI 可以生图，无法直接使用 OpenAI 官方 API Key。新增一个与 GRS 并存的生图供应商，直连官方 `POST {base_url}/images/generations` 同步接口。
 - 数据模型：新表 `openai_image_provider_settings`（单行：`enabled`、`base_url`、`api_key_encrypted`、`last_test_*`）与 `openai_image_models`（`workflow_id`、`provider_model`、显示名、描述、`profile`、启用、排序、默认、内置），SQLite 建表位于 `storage.py`，MySQL 建表位于新文件 `sql/037_openai_image.sql`。API Key 复用平台 `CredentialManager`（Fernet）加密，仅掩码回显，可通过统一复制入口导出。
-- 工作流：`workflow_registry.py` 新增 `openai-image:<model>` 前缀工作流，`executor="openai_image"`，`media_type="image"`，参考图固定 0 张（官方 generations 只收文本提示词）。参数只暴露「画面尺寸」（primary，select）与「生成数量」（primary，1–4；DALL·E 3 为 1，DALL·E 2 为 10），画质放「更多设置」（GPT Image：auto/low/medium/high；DALL·E 3：standard/hd），`provider_model` 为 internal。模型能力档由 `openai_image_catalog.py` 按 `openai_gpt_image` / `openai_dall_e_3` / `openai_dall_e_2` 三档定义。
+- 工作流：`workflow_registry.py` 新增 `openai-image:<model>` 前缀工作流，`executor="openai_image"`，`media_type="image"`，参考图固定 0 张（官方 generations 只收文本提示词；同日已追加 `/images/edits` 参考图能力，见上一节）。参数只暴露「画面尺寸」（primary，select）与「生成数量」（primary，1–4；DALL·E 3 为 1，DALL·E 2 为 10），画质放「更多设置」（GPT Image：auto/low/medium/high；DALL·E 3：standard/hd），`provider_model` 为 internal。模型能力档由 `openai_image_catalog.py` 按 `openai_gpt_image` / `openai_dall_e_3` / `openai_dall_e_2` 三档定义。
 - 执行链：`openai_image_client.py` 负责同步提交、错误分类与结果解析（`b64_json` 优先，DALL·E 显式请求 `response_format=b64_json`；URL 结果要求 HTTPS、图片 MIME、文件签名与 50 MB 上限）。`worker.py` 对 `openai_image` 任务在图片并发信号量内直接提交并保存全部返回图片，无远端任务轮询；连接未建立失败不扣费，提交后读取超时标记 `interrupted` 且不自动重提，429/5xx 标记失败可重试；启动恢复时运行中的同步任务一律标记中断。
 - API：管理后台新增 `GET/PUT /api/admin/providers/openai-image`、`POST /api/admin/providers/openai-image/test`（`GET /v1/models` 连通测试）、`GET/PUT /api/admin/providers/openai-image/models`、`POST .../models`（手动添加）、`POST .../models/fetch`（拉取并按 `gpt-image` / `dall-e` 家族过滤）、`POST .../models/import`；全部写审计。`/api/modes`、画布工作流目录、积分预估与生图价格口径通过 `is_openai_image_workflow` 接入；价格沿用 `grs_image:global` 规则，未配置单价时为 0 积分。
 - 前端：管理设置「AI 供应商」新增「OpenAI 生图」分区（`OpenAiImageProviderSettings.tsx`），可配置启用、Base URL（默认 `https://api.openai.com/v1`）、API Key、测试连接；模型目录支持启用、显示名、默认模型、手动添加、拉取官方模型与勾选导入。启用后的模型出现在创作页与画布的工作流选择中。
