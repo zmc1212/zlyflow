@@ -1,5 +1,9 @@
 # ZLY AI Studio｜创作工作台
 
+## 2026-12-01 OpenAI 官方生图
+
+管理设置 → AI 供应商新增「OpenAI 生图」，可填写 OpenAI 官方 API Key（默认 `https://api.openai.com/v1`），启用后创作页与画布会出现独立的 OpenAI 生图工作流。支持 GPT Image 与 DALL·E 家族的尺寸、画质和单次张数，模型可启用/停用，也能从官方 `/v1/models` 拉取并勾选导入。官方 generations 只收文本提示词，参考图生成仍用 GRS 图片或本地工作流；官方同步接口在提交后超时会被标记为结果不确定，不会自动重复扣费。详见[功能说明](功能说明与扩展指南.md#2026-12-01-openai-官方生图供应商与-grs-并存)与[架构快照](docs/ARCHITECTURE.md#2026-12-01-openai-官方生图供应商与-grs-并存)。
+
 ## 2026-12-01 GRS GPT Image 2.6 Flare 与 Sunburst 分辨率
 
 GPT Image 2.6 Flare 和 Sunburst 支持选择 1K、2K、4K，画质在「更多设置」里选择。新导入时会按精确型号匹配高分辨率档。升级后，曾按默认 1K 档导入的模型会在后端启动时更新，直接刷新创作页即可。[功能说明](功能说明与扩展指南.md#2026-12-01-grs-gpt-image-26-flare-与-sunburst-分辨率) · [架构快照](docs/ARCHITECTURE.md#2026-12-01-grs-gpt-image-26-flare-与-sunburst-分辨率)

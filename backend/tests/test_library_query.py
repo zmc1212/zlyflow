@@ -193,7 +193,7 @@ class LibraryEndpointTests(unittest.TestCase):
         from backend.app.storage import JobStore
 
         class WorkerStub:
-            def __init__(self, *_args) -> None:
+            def __init__(self, *_args, **_kwargs) -> None:
                 pass
 
             async def start(self) -> None:

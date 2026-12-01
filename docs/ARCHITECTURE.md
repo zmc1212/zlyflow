@@ -1,5 +1,18 @@
 # ZLY AI Video Studio 架构快照
 
+## 2026-12-01 OpenAI 官方生图供应商（与 GRS 并存）
+
+- 变更原因：平台此前只有 GRS 图片服务（私有异步网关）和本地 ComfyUI 可以生图，无法直接使用 OpenAI 官方 API Key。新增一个与 GRS 并存的生图供应商，直连官方 `POST {base_url}/images/generations` 同步接口。
+- 数据模型：新表 `openai_image_provider_settings`（单行：`enabled`、`base_url`、`api_key_encrypted`、`last_test_*`）与 `openai_image_models`（`workflow_id`、`provider_model`、显示名、描述、`profile`、启用、排序、默认、内置），SQLite 建表位于 `storage.py`，MySQL 建表位于新文件 `sql/037_openai_image.sql`。API Key 复用平台 `CredentialManager`（Fernet）加密，仅掩码回显，可通过统一复制入口导出。
+- 工作流：`workflow_registry.py` 新增 `openai-image:<model>` 前缀工作流，`executor="openai_image"`，`media_type="image"`，参考图固定 0 张（官方 generations 只收文本提示词）。参数只暴露「画面尺寸」（primary，select）与「生成数量」（primary，1–4；DALL·E 3 为 1，DALL·E 2 为 10），画质放「更多设置」（GPT Image：auto/low/medium/high；DALL·E 3：standard/hd），`provider_model` 为 internal。模型能力档由 `openai_image_catalog.py` 按 `openai_gpt_image` / `openai_dall_e_3` / `openai_dall_e_2` 三档定义。
+- 执行链：`openai_image_client.py` 负责同步提交、错误分类与结果解析（`b64_json` 优先，DALL·E 显式请求 `response_format=b64_json`；URL 结果要求 HTTPS、图片 MIME、文件签名与 50 MB 上限）。`worker.py` 对 `openai_image` 任务在图片并发信号量内直接提交并保存全部返回图片，无远端任务轮询；连接未建立失败不扣费，提交后读取超时标记 `interrupted` 且不自动重提，429/5xx 标记失败可重试；启动恢复时运行中的同步任务一律标记中断。
+- API：管理后台新增 `GET/PUT /api/admin/providers/openai-image`、`POST /api/admin/providers/openai-image/test`（`GET /v1/models` 连通测试）、`GET/PUT /api/admin/providers/openai-image/models`、`POST .../models`（手动添加）、`POST .../models/fetch`（拉取并按 `gpt-image` / `dall-e` 家族过滤）、`POST .../models/import`；全部写审计。`/api/modes`、画布工作流目录、积分预估与生图价格口径通过 `is_openai_image_workflow` 接入；价格沿用 `grs_image:global` 规则，未配置单价时为 0 积分。
+- 前端：管理设置「AI 供应商」新增「OpenAI 生图」分区（`OpenAiImageProviderSettings.tsx`），可配置启用、Base URL（默认 `https://api.openai.com/v1`）、API Key、测试连接；模型目录支持启用、显示名、默认模型、手动添加、拉取官方模型与勾选导入。启用后的模型出现在创作页与画布的工作流选择中。
+- 受影响文件：`backend/app/openai_image_catalog.py`（新）、`openai_image_client.py`（新）、`openai_image_provider.py`（新）、`backend/app/storage.py`、`sql/037_openai_image.sql`（新）、`backend/app/workflow_registry.py`、`backend/app/worker.py`、`backend/app/main.py`、`backend/app/models.py`、`backend/app/credit_service.py`、`backend/app/provider_secret.py`、`frontend/src/admin/OpenAiImageProviderSettings.tsx`（新）、`frontend/src/admin/ProviderSettings.tsx`、`frontend/src/admin/FieldCopy.tsx`、`backend/tests/test_openai_image_provider.py`（新）。
+- 兼容性：新表默认供应商关闭、仅内置 `gpt-image-1` 启用；未启用时创作页不出现 OpenAI 工作流，GRS 与 ComfyUI 行为不变。旧库启动时幂等建表并播种内置模型；无需修改既有表结构。
+- 验证：`python -m unittest backend.tests.test_openai_image_provider`（8 用例）、`python -m unittest discover -s backend/tests` 全量、`pnpm --dir frontend build`（含 163 个前端测试文件与 tsc）。
+- 回滚：还原本节所列文件增量并删除/保留两张新表均可；保留表不影响旧代码。已提交的 `openai-image:` 任务无法在新版本继续执行，需在启用供应商后显式重试或删除。
+
 ## 2026-12-01 GRS GPT Image 2.6 Flare 与 Sunburst 分辨率
 
 - GRS 的 `/v1/models` 清单用于发现模型 ID。此前工作台按名称家族推断，将 `gpt-image-2.6-flare` 和 `gpt-image-2.6-sunburst` 归入 1K。两款型号的官方规格包含 1K、2K、4K，并通过 `aspectRatio` 接收对应像素尺寸。[GRS 模型目录](https://grsai.ai/zh/models) · [GRS 接口文档](https://qmy27nhsd9.apifox.cn/452409160e0)

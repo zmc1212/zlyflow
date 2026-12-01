@@ -75,6 +75,7 @@ from .director_project_service import merge_recipe_creative, merge_recipe_execut
 from .director_operations import DirectorOperationService
 from .director_stream import TERMINAL_OPERATION_STATUSES, terminal_event_for_status
 from .grs_provider import GrsProviderService
+from .openai_image_provider import OpenAIImageProviderService
 from .llm_client import LlmError, LlmRateLimitError, LlmUsageCollector, is_upstream_llm_failure
 from .llm_provider import LlmProviderService
 from .profile_avatar import MAX_PROFILE_AVATAR_BYTES, normalize_profile_avatar
@@ -90,6 +91,10 @@ from .models import (
     DesktopDeliveryTicketResponse, GrsBalanceResponse, GrsBalanceSnapshotResponse, GrsImageModelCreateRequest,
     GrsImageModelsResponse, GrsImageModelsUpdateRequest, GrsProviderResponse, GrsProviderTestRequest, GrsProviderUpdateRequest,
     GrsPlatformModelImportRequest, GrsPlatformModelImportResponse, GrsPlatformModelsResponse,
+    OpenAIImageModelCreateRequest, OpenAIImageModelsResponse,
+    OpenAIImageModelsUpdateRequest, OpenAIImagePlatformModelImportRequest,
+    OpenAIImagePlatformModelImportResponse, OpenAIImagePlatformModelsResponse,
+    OpenAIImageProviderResponse, OpenAIImageProviderTestRequest, OpenAIImageProviderUpdateRequest,
     LibraryItemResponse, LibraryQueryResponse, LoginRequest, ModeResponse, ModesResponse, ResetPasswordRequest,
     MailProviderResponse, MailProviderTestRequest, MailProviderUpdateRequest,
     PasswordEmailChallengeRequest, PasswordEmailChallengeResponse, PasswordEmailResetRequest,
@@ -239,8 +244,10 @@ from .workflow_registry import (
     dashscope_workflow_pricing_ready, enabled_dashscope_video_workflows,
     comfy_ram_total_bytes, is_cloud_video_workflow, is_composite_image_workflow, is_depth_workflow,
     is_grs_image_workflow, is_lip_sync_workflow, is_local_comfy_job,
-    is_motion_ref_video_workflow, is_relayvsr_upscale_workflow, is_seedvr2_upscale_workflow,
+    is_motion_ref_video_workflow, is_openai_image_workflow, is_relayvsr_upscale_workflow,
+    is_seedvr2_upscale_workflow,
     is_upscale_workflow, normalize_options, option_visible, quality_for_megapixels, set_catalog_lookup,
+    set_openai_catalog_lookup,
     reference_media_kind, set_hardware_profile_resolver, validate_option_relationships, validate_references, workflow_for,
     set_dashscope_models_lookup,
 )
@@ -928,13 +935,15 @@ async def lifespan(app: FastAPI):
     resource_storage = qiniu_provider.enabled_storage() or create_resource_storage(settings.resource_provider, settings.staging_dir)
     grs_provider = GrsProviderService(store, settings.credential_key)
     set_catalog_lookup(store.get_grs_image_model)
+    openai_image_provider = OpenAIImageProviderService(store, settings.credential_key)
+    set_openai_catalog_lookup(store.get_openai_image_model)
     llm_provider = LlmProviderService(store, settings.credential_key)
     vlm_provider = VlmProviderService(store, settings.credential_key)
     tts_provider = TtsProviderService(store, settings.credential_key)
     mail_provider = MailProviderService(store, settings.credential_key)
     comfy_provider = ComfyProviderService(store, settings.comfy_url)
     comfy = ComfyService(settings, resource_storage, url_resolver=comfy_provider.current_url)
-    worker = JobWorker(store, comfy, grs_provider, resource_storage)
+    worker = JobWorker(store, comfy, grs_provider, resource_storage, openai_provider=openai_image_provider)
     hardware_cache = TTLCache(ttl_seconds=60)
 
     def resolve_hardware_profile() -> dict | None:
@@ -964,6 +973,7 @@ async def lifespan(app: FastAPI):
     app.state.canvas_store = CanvasStore(store)
     app.state.resource_storage = resource_storage
     app.state.grs_provider = grs_provider
+    app.state.openai_image_provider = openai_image_provider
     app.state.qiniu_provider = qiniu_provider
     app.state.llm_provider = llm_provider
     app.state.vlm_provider = vlm_provider
@@ -1012,6 +1022,8 @@ async def lifespan(app: FastAPI):
     def canvas_workflow_availability(definition) -> tuple[bool, str | None]:
         if is_grs_image_workflow(definition.id):
             return app.state.grs_provider.availability(definition.id)
+        if is_openai_image_workflow(definition.id):
+            return app.state.openai_image_provider.availability(definition.id)
         if is_cloud_video_workflow(definition.id):
             return _cloud_provider_availability(definition.cloud_provider, definition.id)
         return True, None
@@ -1036,6 +1048,7 @@ async def lifespan(app: FastAPI):
         try:
             app.state.script_diagnosis.stop()
             set_catalog_lookup(None)
+            set_openai_catalog_lookup(None)
             set_dashscope_models_lookup(None)
             await director_operations.stop()
             await worker.stop()
@@ -1710,9 +1723,14 @@ def _attach_billing(payload: dict, definition) -> dict:
     if billing is None:
         return payload
     payload["billing"] = billing
-    if is_grs_image_workflow(definition.id):
-        # 生图 credit_cost 原始值是 GRS 积分标价；展示口径统一按计费换算成平台积分，游客兜底「N 积分/张」与实扣一致。
-        payload["credit_cost"] = credits.grs_image_unit_price(definition.id)
+    if is_grs_image_workflow(definition.id) or is_openai_image_workflow(definition.id):
+        # 生图 credit_cost 原始值是上游积分标价；展示口径统一按计费换算成平台积分，游客兜底「N 积分/张」与实扣一致。
+        provider_model = (
+            ((definition.option_schema or {}).get("properties") or {}).get("provider_model") or {}
+        ).get("default")
+        payload["credit_cost"] = credits.grs_image_unit_price(
+            definition.id, str(provider_model) if provider_model else None,
+        )
     if is_cloud_video_workflow(definition.id):
         apply_billing_option_hints(
             payload, definition,
@@ -1725,6 +1743,10 @@ def mode_payload(definition) -> dict:
     payload = definition.payload()
     if is_grs_image_workflow(definition.id):
         available, reason = app.state.grs_provider.availability(definition.id)
+        payload["available"] = available
+        payload["unavailable_reason"] = reason
+    elif is_openai_image_workflow(definition.id):
+        available, reason = app.state.openai_image_provider.availability(definition.id)
         payload["available"] = available
         payload["unavailable_reason"] = reason
     elif is_cloud_video_workflow(definition.id):
@@ -1745,7 +1767,9 @@ def _credit_billing_callback(user: dict):
 def listed_workflows():
     image_workflows = []
     if hasattr(app.state, "grs_provider"):
-        image_workflows = app.state.grs_provider.enabled_image_workflows()
+        image_workflows.extend(app.state.grs_provider.enabled_image_workflows())
+    if hasattr(app.state, "openai_image_provider"):
+        image_workflows.extend(app.state.openai_image_provider.enabled_image_workflows())
     visible = [item for item in WORKFLOWS if not item.hidden_from_catalog]
     return [*image_workflows, *visible, *enabled_dashscope_video_workflows()]
 
@@ -3010,6 +3034,168 @@ async def import_grs_platform_models(
     app.state.auth_store.audit(
         "import_grs_platform_models", "provider", actor_user_id=user["id"], target_id="grs",
         detail=f"created={len(result['created'])} skipped={len(result['skipped'])}", ip_address=client_ip(request),
+    )
+    return result
+
+
+@app.get(
+    "/api/admin/providers/openai-image",
+    response_model=OpenAIImageProviderResponse,
+    tags=["管理后台"],
+    summary="获取 OpenAI 官方生图配置",
+)
+def get_openai_image_provider(_: Annotated[dict, Depends(super_admin_user)]) -> dict:
+    return app.state.openai_image_provider.public_config()
+
+
+@app.put(
+    "/api/admin/providers/openai-image",
+    response_model=OpenAIImageProviderResponse,
+    tags=["管理后台"],
+    summary="更新 OpenAI 官方生图配置",
+)
+def update_openai_image_provider(
+    payload: OpenAIImageProviderUpdateRequest, request: Request,
+    user: Annotated[dict, Depends(mutating_super_admin_user)],
+) -> dict:
+    try:
+        result = app.state.openai_image_provider.update(payload.model_dump())
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    app.state.auth_store.audit(
+        "update_openai_image_provider", "provider", actor_user_id=user["id"], target_id="openai_image",
+        detail=f"enabled={result['enabled']} base_url={result['base_url']}", ip_address=client_ip(request),
+    )
+    return result
+
+
+@app.post(
+    "/api/admin/providers/openai-image/test",
+    response_model=OpenAIImageProviderResponse,
+    tags=["管理后台"],
+    summary="测试 OpenAI 官方生图连接",
+)
+async def test_openai_image_provider(
+    request: Request,
+    user: Annotated[dict, Depends(mutating_super_admin_user)],
+    payload: OpenAIImageProviderTestRequest | None = None,
+) -> dict:
+    try:
+        arguments = {} if payload is None else {"base_url": payload.base_url, "api_key": payload.api_key}
+        result = await asyncio.to_thread(app.state.openai_image_provider.test_connection, **arguments)
+    except Exception as error:  # noqa: BLE001 — 上游错误统一转 502
+        app.state.auth_store.audit(
+            "test_openai_image_provider_failed", "provider", actor_user_id=user["id"], target_id="openai_image",
+            detail=type(error).__name__, ip_address=client_ip(request),
+        )
+        raise HTTPException(status_code=502, detail=str(error)) from error
+    app.state.auth_store.audit(
+        "test_openai_image_provider", "provider", actor_user_id=user["id"], target_id="openai_image",
+        detail="success", ip_address=client_ip(request),
+    )
+    return result
+
+
+@app.get(
+    "/api/admin/providers/openai-image/models",
+    response_model=OpenAIImageModelsResponse,
+    tags=["管理后台"],
+    summary="获取 OpenAI 官方生图模型目录",
+)
+def list_openai_image_models(_: Annotated[dict, Depends(super_admin_user)]) -> dict:
+    return app.state.openai_image_provider.catalog_payload()
+
+
+@app.put(
+    "/api/admin/providers/openai-image/models",
+    response_model=OpenAIImageModelsResponse,
+    tags=["管理后台"],
+    summary="更新 OpenAI 官方生图模型目录",
+)
+def update_openai_image_models(
+    payload: OpenAIImageModelsUpdateRequest, request: Request,
+    user: Annotated[dict, Depends(mutating_super_admin_user)],
+) -> dict:
+    try:
+        app.state.store.update_openai_image_models([item.model_dump() for item in payload.models])
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    app.state.auth_store.audit(
+        "update_openai_image_models", "provider", actor_user_id=user["id"], target_id="openai_image",
+        detail=f"updated {len(payload.models)} image models", ip_address=client_ip(request),
+    )
+    return app.state.openai_image_provider.catalog_payload()
+
+
+@app.post(
+    "/api/admin/providers/openai-image/models",
+    response_model=OpenAIImageModelsResponse,
+    tags=["管理后台"],
+    summary="添加 OpenAI 官方生图模型",
+)
+def add_openai_image_model(
+    payload: OpenAIImageModelCreateRequest, request: Request,
+    user: Annotated[dict, Depends(mutating_super_admin_user)],
+) -> dict:
+    try:
+        created = app.state.store.add_openai_image_model(payload.model_dump())
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    app.state.auth_store.audit(
+        "add_openai_image_model", "provider", actor_user_id=user["id"], target_id="openai_image",
+        detail=created["workflow_id"], ip_address=client_ip(request),
+    )
+    return app.state.openai_image_provider.catalog_payload()
+
+
+@app.post(
+    "/api/admin/providers/openai-image/models/fetch",
+    response_model=OpenAIImagePlatformModelsResponse,
+    tags=["管理后台"],
+    summary="拉取 OpenAI 官方在售生图模型",
+)
+async def fetch_openai_image_models(
+    request: Request,
+    user: Annotated[dict, Depends(mutating_super_admin_user)],
+    payload: OpenAIImageProviderTestRequest | None = None,
+) -> dict:
+    try:
+        arguments = {} if payload is None else {"base_url": payload.base_url, "api_key": payload.api_key}
+        result = await asyncio.to_thread(app.state.openai_image_provider.fetch_platform_models, **arguments)
+    except Exception as error:  # noqa: BLE001 — 上游错误统一转 502
+        app.state.auth_store.audit(
+            "fetch_openai_image_models_failed", "provider", actor_user_id=user["id"], target_id="openai_image",
+            detail=type(error).__name__, ip_address=client_ip(request),
+        )
+        raise HTTPException(status_code=502, detail=str(error)) from error
+    app.state.auth_store.audit(
+        "fetch_openai_image_models", "provider", actor_user_id=user["id"], target_id="openai_image",
+        detail=f"image={len(result['models'])} total={result['total']}", ip_address=client_ip(request),
+    )
+    return result
+
+
+@app.post(
+    "/api/admin/providers/openai-image/models/import",
+    response_model=OpenAIImagePlatformModelImportResponse,
+    tags=["管理后台"],
+    summary="把 OpenAI 官方模型导入生图目录",
+)
+async def import_openai_image_models(
+    payload: OpenAIImagePlatformModelImportRequest, request: Request,
+    user: Annotated[dict, Depends(mutating_super_admin_user)],
+) -> dict:
+    try:
+        result = await asyncio.to_thread(
+            app.state.openai_image_provider.import_platform_models,
+            [item.model_dump() for item in payload.models],
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    app.state.auth_store.audit(
+        "import_openai_image_models", "provider", actor_user_id=user["id"], target_id="openai_image",
+        detail=f"created={len(result['created'])} skipped={len(result['skipped'])}",
+        ip_address=client_ip(request),
     )
     return result
 
@@ -5760,6 +5946,10 @@ async def submit_generation(
         available, reason = app.state.grs_provider.availability(mode)
         if not available:
             raise HTTPException(status_code=409, detail=reason or "图片服务能力不可用")
+    if is_openai_image_workflow(mode):
+        available, reason = app.state.openai_image_provider.availability(mode)
+        if not available:
+            raise HTTPException(status_code=409, detail=reason or "OpenAI 生图能力不可用")
 
     byok_video = None
     if is_cloud_video_workflow(mode):
@@ -5893,6 +6083,10 @@ async def create_job_round(
         available, reason = app.state.grs_provider.availability(mode)
         if not available:
             raise HTTPException(status_code=409, detail=reason or "图片服务能力不可用")
+    if is_openai_image_workflow(mode):
+        available, reason = app.state.openai_image_provider.availability(mode)
+        if not available:
+            raise HTTPException(status_code=409, detail=reason or "OpenAI 生图能力不可用")
     byok_video = None
     if is_cloud_video_workflow(mode):
         from .enterprise_byok import default_service as byok_default_service
@@ -5991,7 +6185,7 @@ async def retry_failed_generation_items(
     if not retried:
         raise HTTPException(status_code=409, detail="当前轮次没有可重试的失败项")
     for item in retried:
-        if item["executor"] == "grs":
+        if item["executor"] in {"grs", "openai_image"}:
             app.state.worker.enqueue_generation(item["id"])
         else:
             await app.state.worker.enqueue(job_id)

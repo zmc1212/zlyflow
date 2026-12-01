@@ -25,6 +25,7 @@ from .grs_catalog import (
     validate_provider_model,
     workflow_id_for,
 )
+from . import openai_image_catalog
 from .cloud_video.base import cloud_video_provider_defaults
 from .cloud_video.dashscope import DASHSCOPE_WAN_MAX_REFERENCES
 from .config import settings
@@ -151,6 +152,7 @@ class JobStore:
     # v2：首次上线期间一个热重载进程加载了中间态代码，把 v1 标记写入但未插入模型行，
     # v2 让所有库完整重放一次（补插、启用、切默认），并修复 is_default 被清空的状态。
     GRS_GPT_IMAGE_25_MIGRATION = "2026-11-04-grs-gpt-image-25-default-v2"
+    OPENAI_IMAGE_MIGRATION = "2026-12-01-openai-image-models-v1"
     DIRECTOR_PROJECTS_MIGRATION = "2026-08-26-director-projects-v1"
     DIRECTOR_LIBRARY_MIGRATION = "2026-08-28-director-library-assets-v1"
     DIRECTOR_CONCURRENCY_MIGRATION = "2026-08-30-director-concurrency-v2"
@@ -162,6 +164,7 @@ class JobStore:
         self._backup_before_migration()
         self.initialize()
         self._grs_model_cache: dict[str, dict[str, Any] | None] = {}
+        self._openai_model_cache: dict[str, dict[str, Any] | None] = {}
         self._comfy_settings_cache: dict[str, Any] | None = None
         self._content_epoch = 0
         self._content_epoch_lock = threading.Lock()
@@ -337,6 +340,31 @@ class JobStore:
                     last_test_at TEXT,
                     last_balance REAL,
                     last_balance_at TEXT,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS openai_image_provider_settings (
+                    id INTEGER PRIMARY KEY CHECK(id = 1),
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    base_url TEXT NOT NULL DEFAULT 'https://api.openai.com/v1',
+                    api_key_encrypted TEXT,
+                    last_test_status TEXT,
+                    last_test_message TEXT,
+                    last_test_at TEXT,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS openai_image_models (
+                    workflow_id TEXT PRIMARY KEY,
+                    provider_model TEXT NOT NULL UNIQUE,
+                    display_name TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    profile TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    sort_order INTEGER NOT NULL DEFAULT 100,
+                    is_default INTEGER NOT NULL DEFAULT 0,
+                    builtin INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
 
@@ -823,6 +851,12 @@ class JobStore:
             (now(),),
         )
         connection.execute(
+            """INSERT OR IGNORE INTO openai_image_provider_settings
+            (id, enabled, base_url, updated_at)
+            VALUES (1, 0, 'https://api.openai.com/v1', ?)""",
+            (now(),),
+        )
+        connection.execute(
             """INSERT OR IGNORE INTO qiniu_provider_settings
             (id, enabled, bucket, region, domain, object_prefix, updated_at)
             VALUES (1, 0, '', 'z0', '', 'zly-ai-video-studio/', ?)""",
@@ -888,6 +922,7 @@ class JobStore:
         )
         self._ensure_grs_image_models(connection)
         self._repair_gpt_image_26_profiles(connection)
+        self._ensure_openai_image_models(connection)
         self._seed_credit_price_rules(connection)
 
     def _seed_credit_price_rules(self, connection: DbConnection) -> None:
@@ -1212,9 +1247,16 @@ class JobStore:
         # 注册表是工作流能力的唯一来源；无法识别的模式保留旧前缀推断兜底。
         from .workflow_registry import workflow_for
         try:
-            return str(workflow_for(mode).media_type) or ("image" if mode.startswith("grs-") else "video")
+            return str(workflow_for(mode).media_type) or (
+                "image" if mode.startswith(("grs-", openai_image_catalog.OPENAI_WORKFLOW_PREFIX)) else "video"
+            )
         except KeyError:
-            return "image" if mode == JobMode.IMAGE.value or mode.startswith("grs-") else "video"
+            return (
+                "image"
+                if mode == JobMode.IMAGE.value
+                or mode.startswith(("grs-", openai_image_catalog.OPENAI_WORKFLOW_PREFIX))
+                else "video"
+            )
 
     @staticmethod
     def _executor_for_mode(mode: str) -> str:
@@ -1224,6 +1266,8 @@ class JobStore:
         try:
             return str(workflow_for(mode).executor) or ("grs" if mode.startswith("grs-") else "comfyui")
         except KeyError:
+            if mode.startswith(openai_image_catalog.OPENAI_WORKFLOW_PREFIX):
+                return "openai_image"
             return "grs" if mode.startswith("grs-") else "comfyui"
 
     def _ensure_grs_image_models(self, connection: DbConnection) -> None:
@@ -4506,6 +4550,167 @@ class JobStore:
         connection.execute(
             "INSERT OR IGNORE INTO schema_migrations(name, applied_at) VALUES (?, ?)",
             (self.GRS_GPT_IMAGE_25_MIGRATION, timestamp),
+        )
+
+    # ------------------------------------------------------------------
+    # OpenAI 官方生图供应商（与 GRS 目录完全独立）
+    # ------------------------------------------------------------------
+
+    def get_openai_image_settings(self) -> dict[str, Any]:
+        with self.connection() as connection:
+            row = connection.execute("SELECT * FROM openai_image_provider_settings WHERE id = 1").fetchone()
+        data = dict(row)
+        data["enabled"] = bool(data["enabled"])
+        return data
+
+    def update_openai_image_settings(self, **values: Any) -> dict[str, Any]:
+        allowed = {
+            "enabled", "base_url", "api_key_encrypted",
+            "last_test_status", "last_test_message", "last_test_at",
+        }
+        updates = {key: value for key, value in values.items() if key in allowed}
+        updates["updated_at"] = now()
+        assignment = ", ".join(f"{key} = ?" for key in updates)
+        with self.connection() as connection:
+            connection.execute(
+                f"UPDATE openai_image_provider_settings SET {assignment} WHERE id = 1",
+                tuple(updates.values()),
+            )
+        return self.get_openai_image_settings()
+
+    @staticmethod
+    def _openai_image_model_from_row(row: Row) -> dict[str, Any]:
+        return {
+            "workflow_id": row["workflow_id"],
+            "provider_model": row["provider_model"],
+            "display_name": row["display_name"],
+            "description": row["description"] or "",
+            "profile": row["profile"],
+            "enabled": bool(row["enabled"]),
+            "sort_order": int(row["sort_order"]),
+            "is_default": bool(row["is_default"]),
+            "builtin": bool(row["builtin"]),
+        }
+
+    def list_openai_image_models(self) -> list[dict[str, Any]]:
+        with self.connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM openai_image_models ORDER BY sort_order ASC, display_name ASC"
+            ).fetchall()
+        return [self._openai_image_model_from_row(row) for row in rows]
+
+    def get_openai_image_model(self, workflow_id: str) -> dict[str, Any] | None:
+        if workflow_id in self._openai_model_cache:
+            cached = self._openai_model_cache[workflow_id]
+            return dict(cached) if cached is not None else None
+        with self.connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM openai_image_models WHERE workflow_id = ?", (workflow_id,),
+            ).fetchone()
+        value = self._openai_image_model_from_row(row) if row else None
+        self._openai_model_cache[workflow_id] = dict(value) if value is not None else None
+        return value
+
+    def update_openai_image_models(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        timestamp = now()
+        default_ids = [item["workflow_id"] for item in items if item.get("is_default")]
+        default_id = default_ids[0] if default_ids else None
+        with self.connection() as connection:
+            existing = {
+                row["workflow_id"]: dict(row)
+                for row in connection.execute("SELECT * FROM openai_image_models").fetchall()
+            }
+            unknown = [item["workflow_id"] for item in items if item["workflow_id"] not in existing]
+            if unknown:
+                raise ValueError(f"OpenAI 生图模型不存在: {unknown[0]}")
+            if default_id is None:
+                enabled = next((item["workflow_id"] for item in items if item.get("enabled")), None)
+                default_id = enabled or next(iter(existing), None)
+            connection.execute("UPDATE openai_image_models SET is_default = 0")
+            for item in items:
+                connection.execute(
+                    """UPDATE openai_image_models
+                    SET display_name = ?, enabled = ?, sort_order = ?, is_default = ?, updated_at = ?
+                    WHERE workflow_id = ?""",
+                    (
+                        item["display_name"].strip(), int(bool(item.get("enabled"))),
+                        int(item.get("sort_order", existing[item["workflow_id"]]["sort_order"])),
+                        int(item["workflow_id"] == default_id), timestamp, item["workflow_id"],
+                    ),
+                )
+        self._openai_model_cache.clear()
+        return self.list_openai_image_models()
+
+    def add_openai_image_model(self, payload: dict[str, Any]) -> dict[str, Any]:
+        provider_model = openai_image_catalog.validate_provider_model(payload["provider_model"])
+        workflow_id = openai_image_catalog.workflow_id_for(provider_model)
+        timestamp = now()
+        record = {
+            "workflow_id": workflow_id,
+            "provider_model": provider_model,
+            "display_name": str(payload["display_name"]).strip(),
+            "description": payload.get("description") or "",
+            "profile": payload["profile"],
+            "enabled": payload.get("enabled", True),
+            "sort_order": payload.get("sort_order"),
+            "is_default": bool(payload.get("is_default")),
+            "builtin": False,
+        }
+        if record["profile"] not in openai_image_catalog.PROFILE_LABELS:
+            raise ValueError(f"未知 OpenAI 生图能力档: {record['profile']}")
+        with self.connection() as connection:
+            exists = connection.execute(
+                "SELECT workflow_id FROM openai_image_models WHERE workflow_id = ? OR provider_model = ?",
+                (workflow_id, provider_model),
+            ).fetchone()
+            if exists:
+                raise ValueError("该 OpenAI 生图模型已存在")
+            if record["sort_order"] is None:
+                last = connection.execute("SELECT MAX(sort_order) AS last_order FROM openai_image_models").fetchone()
+                record["sort_order"] = int(last["last_order"] or 0) + 10
+            if record["is_default"]:
+                connection.execute("UPDATE openai_image_models SET is_default = 0")
+            connection.execute(
+                """INSERT INTO openai_image_models
+                (workflow_id, provider_model, display_name, description, profile,
+                 enabled, sort_order, is_default, builtin, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    record["workflow_id"], record["provider_model"], record["display_name"],
+                    record["description"], record["profile"], int(bool(record["enabled"])),
+                    int(record["sort_order"]), int(record["is_default"]), int(record["builtin"]),
+                    timestamp, timestamp,
+                ),
+            )
+        self._openai_model_cache.pop(workflow_id, None)
+        saved = self.get_openai_image_model(workflow_id)
+        if saved is None:
+            raise ValueError("添加 OpenAI 生图模型失败")
+        return saved
+
+    def _ensure_openai_image_models(self, connection: DbConnection) -> None:
+        applied = connection.execute(
+            "SELECT 1 FROM schema_migrations WHERE name = ?", (self.OPENAI_IMAGE_MIGRATION,),
+        ).fetchone()
+        if applied:
+            return
+        timestamp = now()
+        for spec in openai_image_catalog.builtin_models():
+            connection.execute(
+                """INSERT OR IGNORE INTO openai_image_models
+                (workflow_id, provider_model, display_name, description, profile,
+                 enabled, sort_order, is_default, builtin, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    openai_image_catalog.workflow_id_for(spec["provider_model"]),
+                    spec["provider_model"], spec["display_name"], spec["description"], spec["profile"],
+                    int(bool(spec["enabled"])), int(spec["sort_order"]), int(bool(spec["is_default"])),
+                    1, timestamp, timestamp,
+                ),
+            )
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(name, applied_at) VALUES (?, ?)",
+            (self.OPENAI_IMAGE_MIGRATION, timestamp),
         )
 
     @staticmethod

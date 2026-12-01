@@ -680,7 +680,7 @@ class QiniuStorageTests(unittest.TestCase):
 class JobEndpointTests(unittest.TestCase):
     def test_delete_terminal_job_returns_json_and_removes_the_record(self) -> None:
         class WorkerStub:
-            def __init__(self, *_args) -> None:
+            def __init__(self, *_args, **_kwargs) -> None:
                 pass
 
             async def start(self) -> None:
@@ -723,7 +723,7 @@ class JobEndpointTests(unittest.TestCase):
 
     def test_cancel_queued_job_marks_cancelled_and_rejects_terminal_cancel(self) -> None:
         class WorkerStub:
-            def __init__(self, store, comfy, *_args) -> None:
+            def __init__(self, store, comfy, *_args, **_kwargs) -> None:
                 self.store = store
                 self.comfy = comfy
                 self.comfy.stopped = []
@@ -782,7 +782,7 @@ class JobEndpointTests(unittest.TestCase):
 
     def test_admin_can_filter_jobs_by_user_id_and_employee_cannot(self) -> None:
         class WorkerStub:
-            def __init__(self, *_args) -> None:
+            def __init__(self, *_args, **_kwargs) -> None:
                 pass
 
             async def start(self) -> None:
@@ -842,7 +842,7 @@ class JobEndpointTests(unittest.TestCase):
 
     def test_job_origin_defaults_to_studio_and_filters_list(self) -> None:
         class WorkerStub:
-            def __init__(self, *_args) -> None:
+            def __init__(self, *_args, **_kwargs) -> None:
                 pass
 
             async def start(self) -> None:
@@ -899,7 +899,7 @@ class JobEndpointTests(unittest.TestCase):
 
     def test_round_reference_preview_uses_image_content_type_without_extension(self) -> None:
         class WorkerStub:
-            def __init__(self, *_args) -> None:
+            def __init__(self, *_args, **_kwargs) -> None:
                 pass
 
             async def start(self) -> None:
@@ -947,7 +947,7 @@ class JobEndpointTests(unittest.TestCase):
 class JobCloudDeletionTests(unittest.TestCase):
     def setUp(self) -> None:
         class WorkerStub:
-            def __init__(self, *_args) -> None:
+            def __init__(self, *_args, **_kwargs) -> None:
                 pass
 
             async def start(self) -> None:
@@ -1595,7 +1595,7 @@ class StorageAndCredentialTests(unittest.TestCase):
 class FrontendSpaFallbackTests(unittest.TestCase):
     def test_generate_video_without_session_returns_index_and_does_not_capture_api(self) -> None:
         class WorkerStub:
-            def __init__(self, *_args) -> None:
+            def __init__(self, *_args, **_kwargs) -> None:
                 pass
 
             async def start(self) -> None:

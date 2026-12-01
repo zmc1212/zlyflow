@@ -409,7 +409,9 @@ class CreditService:
         reference_counts 为每个云端任务的输入图片张数（多镜批量按镜头分别计），
         用于在免费额度之外加收输入图片费；不传则不计算该项。
         """
-        from .workflow_registry import is_cloud_video_workflow, is_grs_image_workflow, workflow_for
+        from .workflow_registry import (
+            is_cloud_video_workflow, is_grs_image_workflow, is_openai_image_workflow, workflow_for,
+        )
 
         options = options or {}
         try:
@@ -419,7 +421,7 @@ class CreditService:
 
         if is_cloud_video_workflow(definition.id):
             return self._estimate_cloud_video(definition.id, options, reference_counts)
-        if is_grs_image_workflow(definition.id):
+        if is_grs_image_workflow(definition.id) or is_openai_image_workflow(definition.id):
             return self._estimate_grs_image(definition.id, options)
         return {"credits": 0, "breakdown": "", "price_key": None, "items": 0, "unit_credits": 0}
 
@@ -637,7 +639,9 @@ class CreditService:
 
     def billing_info(self, mode: str) -> dict[str, Any] | None:
         """/api/modes 展示用计价语义（不做具体估算，精确数值走 estimate 接口）。"""
-        from .workflow_registry import is_cloud_video_workflow, is_grs_image_workflow, workflow_for
+        from .workflow_registry import (
+            is_cloud_video_workflow, is_grs_image_workflow, is_openai_image_workflow, workflow_for,
+        )
 
         try:
             definition = workflow_for(mode)
@@ -648,7 +652,7 @@ class CreditService:
         if is_cloud_video_workflow(definition.id):
             scope = "cloud_video"
             rule = self.store.get_credit_price_rule(f"cloud:{definition.id}")
-        elif is_grs_image_workflow(definition.id):
+        elif is_grs_image_workflow(definition.id) or is_openai_image_workflow(definition.id):
             scope = "grs_image"
             rule = self.store.get_credit_price_rule("grs_image:global")
         if rule is None:

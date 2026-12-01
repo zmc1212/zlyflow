@@ -1170,7 +1170,7 @@ class StoreTests(unittest.TestCase):
         from backend.app import main as main_module
 
         class WorkerStub:
-            def __init__(self, *_args) -> None:
+            def __init__(self, *_args, **_kwargs) -> None:
                 pass
 
             async def start(self) -> None:
@@ -1220,7 +1220,7 @@ class StoreTests(unittest.TestCase):
         from backend.app import main as main_module
 
         class WorkerStub:
-            def __init__(self, *_args) -> None:
+            def __init__(self, *_args, **_kwargs) -> None:
                 pass
 
             async def start(self) -> None:
@@ -1274,7 +1274,7 @@ class StoreTests(unittest.TestCase):
         from backend.app import main as main_module
 
         class WorkerStub:
-            def __init__(self, *_args) -> None:
+            def __init__(self, *_args, **_kwargs) -> None:
                 self.enqueued: list[str] = []
 
             async def start(self) -> None:
@@ -1650,7 +1650,7 @@ class AuthenticationTests(unittest.TestCase):
         from backend.app import main as main_module
 
         class WorkerStub:
-            def __init__(self, *_args) -> None:
+            def __init__(self, *_args, **_kwargs) -> None:
                 pass
 
             async def start(self) -> None:

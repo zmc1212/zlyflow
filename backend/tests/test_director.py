@@ -1986,7 +1986,7 @@ class DirectorJobCreateStatusTests(unittest.TestCase):
         from backend.app.models import JobStatus
 
         class WorkerStub:
-            def __init__(self, store, comfy, *_args) -> None:
+            def __init__(self, store, comfy, *_args, **_kwargs) -> None:
                 self.store = store
 
             async def start(self) -> None:

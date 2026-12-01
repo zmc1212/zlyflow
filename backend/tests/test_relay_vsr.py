@@ -119,7 +119,7 @@ class RelayVsrUploadApiTests(unittest.TestCase):
         queued: list[str] = []
 
         class WorkerStub:
-            def __init__(self, *_args) -> None:
+            def __init__(self, *_args, **_kwargs) -> None:
                 self.comfy = None
 
             async def start(self) -> None:

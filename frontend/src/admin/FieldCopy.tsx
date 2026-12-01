@@ -3,7 +3,7 @@ import { Copy } from "lucide-react"
 import { useState } from "react"
 import { jsonMutation, requestJson } from "../api"
 
-export type SecretProvider = "llm" | "vlm" | "tts" | "grs" | "qiniu" | "mail" | "cloud_video"
+export type SecretProvider = "llm" | "vlm" | "tts" | "grs" | "openai_image" | "qiniu" | "mail" | "cloud_video"
 export type SecretField = "api_key" | "api_secret" | "access_key" | "secret_key" | "password"
 
 type Props = {

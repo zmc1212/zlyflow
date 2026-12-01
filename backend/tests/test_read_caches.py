@@ -14,7 +14,7 @@ from backend.app.models import JobMode, JobStatus, UserRole
 
 
 class WorkerStub:
-    def __init__(self, *_args) -> None:
+    def __init__(self, *_args, **_kwargs) -> None:
         pass
 
     async def start(self) -> None:

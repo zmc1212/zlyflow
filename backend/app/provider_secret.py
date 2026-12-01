@@ -14,6 +14,7 @@ SECRET_FIELDS: dict[str, tuple[str, ...]] = {
     "vlm": ("api_key",),
     "tts": ("api_key",),
     "grs": ("api_key",),
+    "openai_image": ("api_key",),
     "qiniu": ("access_key", "secret_key"),
     "mail": ("password",),
     # 云端视频是一张表承载多家厂商，所以要额外带上 provider_key 才能定位到具体一行。

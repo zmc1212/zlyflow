@@ -23,6 +23,7 @@ from .cloud_video.dashscope import (
 )
 from .cloud_video.dashscope_pixverse import PIXVERSE_I2V_MODELS, PIXVERSE_V56_I2V
 from .cloud_video.dashscope_profiles import DASHSCOPE_VIDEO_PROFILES, DashScopeVideoProfile
+from . import openai_image_catalog
 from .grs_catalog import (
     GRS_GPT_IMAGE_26_HIGH_RES_MODELS,
     GRS_PROFILE_GPT_IMAGE_2,
@@ -372,6 +373,51 @@ def image_workflow_from_catalog(entry: dict[str, Any]) -> WorkflowDefinition:
 
 GRS_IMAGE_OPTION_SCHEMA = grs_option_schema(GRS_PROFILE_GPT_IMAGE_2, "gpt-image-2")
 GRS_IMAGE_VIP_OPTION_SCHEMA = grs_option_schema(GRS_PROFILE_GPT_IMAGE_2_VIP, "gpt-image-2-vip")
+
+
+def openai_image_option_schema(profile: str, provider_model: str) -> dict[str, Any]:
+    """OpenAI 官方生图的参数：官方固定像素尺寸 + 可选画质，不暴露技术参数。"""
+    sizes = openai_image_catalog.profile_sizes(profile)
+    default_size = next(
+        (item["value"] for item in sizes if item["value"] == "1024x1024"),
+        sizes[0]["value"],
+    )
+    properties: dict[str, Any] = {
+        "size": option(
+            "画面尺寸", "string", default_size, group="primary",
+            enum=[item["value"] for item in sizes], ui_control="select", ui_options=sizes,
+        ),
+        "count": option(
+            "生成数量", "integer", 1, group="primary",
+            minimum=1, maximum=openai_image_catalog.profile_max_count(profile), step=1,
+            unit="张", ui_control="input-number",
+        ),
+        "provider_model": option("远端模型", "string", provider_model, group="internal"),
+    }
+    quality = openai_image_catalog.profile_quality(profile)
+    if quality:
+        properties["quality"] = option(
+            "画质", "string", quality["default"], group="advanced",
+            enum=quality["enum"], ui_control="select",
+        )
+    return {"type": "object", "properties": properties}
+
+
+def image_workflow_from_openai_catalog(entry: dict[str, Any]) -> WorkflowDefinition:
+    # 官方 generations 只接收文本提示词，暂不开放参考图；避免前端出现无效的上传位。
+    return WorkflowDefinition(
+        entry["workflow_id"],
+        entry["display_name"],
+        entry["description"],
+        "none",
+        0,
+        0,
+        option_schema=openai_image_option_schema(entry["profile"], entry["provider_model"]),
+        media_type="image",
+        executor="openai_image",
+        catalog_group=CATALOG_GROUP_IMAGE,
+        is_default=bool(entry.get("is_default")),
+    )
 
 
 CATALOG_GROUP_IMAGE = "image"
@@ -3868,6 +3914,28 @@ def set_catalog_lookup(lookup: Callable[[str], dict[str, Any] | None] | None) ->
     _catalog_lookup = lookup
 
 
+_openai_catalog_lookup: Callable[[str], dict[str, Any] | None] | None = None
+
+
+def set_openai_catalog_lookup(lookup: Callable[[str], dict[str, Any] | None] | None) -> None:
+    global _openai_catalog_lookup
+    _openai_catalog_lookup = lookup
+
+
+def openai_catalog_entry_for(workflow_id: str) -> dict[str, Any] | None:
+    if _openai_catalog_lookup is not None:
+        try:
+            found = _openai_catalog_lookup(workflow_id)
+        except Exception:
+            found = None
+        if found is not None:
+            return found
+    for spec in openai_image_catalog.builtin_models():
+        if openai_image_catalog.workflow_id_for(spec["provider_model"]) == workflow_id:
+            return openai_image_catalog.catalog_record(spec, builtin=True)
+    return None
+
+
 def is_h3_workflow(mode: JobMode | str) -> bool:
     return mode_key(mode) in H3_WORKFLOW_IDS
 
@@ -4388,6 +4456,11 @@ def is_grs_image_workflow(mode: JobMode | str) -> bool:
     return not is_comfy_image_workflow(mode) and mode_key(mode).startswith("grs-")
 
 
+def is_openai_image_workflow(mode: JobMode | str) -> bool:
+    """OpenAI 官方生图目录驱动的图片工作流（openai-image: 前缀）。"""
+    return mode_key(mode).startswith(openai_image_catalog.OPENAI_WORKFLOW_PREFIX)
+
+
 def is_stem_split_workflow(mode: JobMode | str) -> bool:
     return mode_key(mode) in STEM_SPLIT_WORKFLOW_IDS
 
@@ -4460,7 +4533,9 @@ def is_image_workflow(mode: JobMode | str) -> bool:
     key = mode_key(mode)
     if key in WORKFLOW_BY_ID:
         return WORKFLOW_BY_ID[key].media_type == "image"
-    if key == JobMode.IMAGE.value or key.startswith("grs-"):
+    if key == JobMode.IMAGE.value or key.startswith("grs-") or key.startswith(
+        openai_image_catalog.OPENAI_WORKFLOW_PREFIX
+    ):
         return True
     try:
         return workflow_for(key).media_type == "image"
@@ -4603,6 +4678,11 @@ def workflow_for(mode: JobMode | str) -> WorkflowDefinition:
     key = mode_key(mode)
     if key in WORKFLOW_BY_ID:
         return WORKFLOW_BY_ID[key]
+    if key.startswith(openai_image_catalog.OPENAI_WORKFLOW_PREFIX):
+        entry = openai_catalog_entry_for(key)
+        if entry is not None:
+            return image_workflow_from_openai_catalog(entry)
+        raise KeyError(key)
     profile = dashscope_profile_for_workflow(key)
     if profile:
         return _dashscope_workflow(profile, key.rsplit(":", 1)[1])

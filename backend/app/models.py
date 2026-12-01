@@ -1025,7 +1025,7 @@ class QiniuProviderResponse(BaseModel):
 
 
 class ProviderSecretRevealRequest(BaseModel):
-    provider: Literal["llm", "vlm", "tts", "grs", "qiniu", "cloud_video"]
+    provider: Literal["llm", "vlm", "tts", "grs", "openai_image", "qiniu", "cloud_video"]
     field: Literal["api_key", "api_secret", "access_key", "secret_key"] = "api_key"
     provider_key: str | None = Field(
         default=None,
@@ -1138,6 +1138,110 @@ class GrsBalanceResponse(BaseModel):
 class GrsBalanceSnapshotResponse(BaseModel):
     credits: float | None = None
     queried_at: str | None = None
+
+
+class OpenAIImageProviderUpdateRequest(BaseModel):
+    enabled: bool = False
+    base_url: str = Field(default="https://api.openai.com/v1", min_length=8, max_length=500)
+    api_key: str | None = Field(default=None, max_length=4096)
+
+
+class OpenAIImageProviderTestRequest(BaseModel):
+    base_url: str = Field(default="https://api.openai.com/v1", min_length=8, max_length=500)
+    api_key: str | None = Field(default=None, max_length=4096)
+
+
+class OpenAIImageProviderResponse(BaseModel):
+    enabled: bool
+    base_url: str
+    api_key_masked: str | None = None
+    has_api_key: bool
+    credential_ready: bool
+    last_test_status: str | None = None
+    last_test_message: str | None = None
+    last_test_at: str | None = None
+    available: bool
+    unavailable_reason: str | None = None
+
+
+class OpenAIImageModelResponse(BaseModel):
+    workflow_id: str
+    provider_model: str
+    display_name: str
+    description: str = ""
+    profile: str
+    enabled: bool
+    sort_order: int
+    is_default: bool
+    builtin: bool
+
+
+class OpenAIImageModelUpdateItem(BaseModel):
+    workflow_id: str = Field(min_length=1, max_length=160)
+    display_name: str = Field(min_length=1, max_length=80)
+    enabled: bool = False
+    sort_order: int = Field(default=100, ge=0, le=10000)
+    is_default: bool = False
+
+
+class OpenAIImageModelsUpdateRequest(BaseModel):
+    models: list[OpenAIImageModelUpdateItem] = Field(min_length=1)
+
+
+OpenAIImageProfileLiteral = Literal["openai_gpt_image", "openai_dall_e_3", "openai_dall_e_2"]
+
+
+class OpenAIImageModelCreateRequest(BaseModel):
+    provider_model: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._-]+$")
+    display_name: str = Field(min_length=1, max_length=80)
+    profile: OpenAIImageProfileLiteral
+    enabled: bool = True
+
+
+class OpenAIImagePlatformModelItem(BaseModel):
+    provider_model: str
+    workflow_id: str
+    display_name: str
+    profile: str
+    profile_source: Literal["catalog", "guess"]
+    in_catalog: bool
+    enabled: bool
+    is_default: bool
+    description: str = ""
+
+
+class OpenAIImagePlatformModelsResponse(BaseModel):
+    models: list[OpenAIImagePlatformModelItem] = Field(description="OpenAI 官方在售生图模型（对话等模型已过滤）。")
+    off_platform: list[dict[str, Any]] = Field(
+        default_factory=list, description="本地目录里有、但本次上游列表未返回的模型。"
+    )
+    total: int = Field(description="OpenAI /v1/models 返回的模型总数。")
+    fetched_at: str
+    message: str | None = None
+
+
+class OpenAIImagePlatformModelImportItem(BaseModel):
+    provider_model: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._-]+$")
+    display_name: str | None = Field(default=None, max_length=80)
+    profile: OpenAIImageProfileLiteral | None = None
+    enabled: bool = True
+    description: str | None = Field(default=None, max_length=200)
+
+
+class OpenAIImagePlatformModelImportRequest(BaseModel):
+    models: list[OpenAIImagePlatformModelImportItem] = Field(min_length=1, max_length=60)
+
+
+class OpenAIImagePlatformModelImportResponse(BaseModel):
+    created: list[str]
+    skipped: list[str]
+    models: list[OpenAIImageModelResponse]
+    profiles: list[dict[str, str]]
+
+
+class OpenAIImageModelsResponse(BaseModel):
+    models: list[OpenAIImageModelResponse]
+    profiles: list[dict[str, str]]
     refresh_error: str | None = None
 
 

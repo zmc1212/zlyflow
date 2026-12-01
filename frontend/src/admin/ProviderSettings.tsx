@@ -1,12 +1,13 @@
 import { Segmented } from "antd"
-import { Clapperboard, Cloud, MonitorPlay, Music } from "lucide-react"
+import { Clapperboard, Cloud, MonitorPlay, Music, Sparkles } from "lucide-react"
 import { useSearchParams } from "react-router-dom"
 import CloudVideoProviderSettings from "./CloudVideoProviderSettings"
 import ComfyProviderSettings from "./ComfyProviderSettings"
 import GrsProviderSettings from "./GrsProviderSettings"
 import MusicProviderSettings from "./MusicProviderSettings"
+import OpenAiImageProviderSettings from "./OpenAiImageProviderSettings"
 
-type ProviderSectionKey = "comfy" | "cloud-video" | "grs" | "music"
+type ProviderSectionKey = "comfy" | "cloud-video" | "grs" | "openai-image" | "music"
 
 const PROVIDER_SECTIONS: Array<{
   key: ProviderSectionKey
@@ -16,6 +17,7 @@ const PROVIDER_SECTIONS: Array<{
   { key: "comfy", label: "ComfyUI 视频后端", icon: MonitorPlay },
   { key: "cloud-video", label: "云端视频", icon: Clapperboard },
   { key: "grs", label: "GRS 图片", icon: Cloud },
+  { key: "openai-image", label: "OpenAI 生图", icon: Sparkles },
   { key: "music", label: "音乐生成", icon: Music },
 ]
 
@@ -74,6 +76,9 @@ export default function ProviderSettings({ csrfToken }: { csrfToken: string }) {
       </div>
       <div hidden={section !== "grs"}>
         <GrsProviderSettings csrfToken={csrfToken} />
+      </div>
+      <div hidden={section !== "openai-image"}>
+        <OpenAiImageProviderSettings csrfToken={csrfToken} />
       </div>
       <div hidden={section !== "music"}>
         <MusicProviderSettings csrfToken={csrfToken} />

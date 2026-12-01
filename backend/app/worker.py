@@ -33,6 +33,10 @@ from .grs_composite import (
     compose_final,
 )
 from .grs_provider import GrsProviderService
+from .openai_image_client import (
+    OpenAIImageConnectionError, OpenAIImageError, OpenAIImageTemporaryError, OpenAIImageUncertainError,
+)
+from .openai_image_provider import OpenAIImageProviderService
 from .models import JobMode, JobStatus
 from .resource_storage import ResourceStorage, resource_object_url
 from .storage import CLOUD_VIDEO_RECOVERY_STAGE, JobStore
@@ -94,11 +98,13 @@ class JobWorker:
         self, store: JobStore, comfy: ComfyService,
         grs_provider: GrsProviderService | None = None,
         resource_storage: ResourceStorage | None = None,
+        openai_provider: OpenAIImageProviderService | None = None,
     ) -> None:
         self.store = store
         self.comfy = comfy
         self.grs_provider = grs_provider
         self.resource_storage = resource_storage
+        self.openai_provider = openai_provider
         self.queue: asyncio.Queue[str] = asyncio.Queue()
         self.queued_job_ids: set[str] = set()
         self.queued_generation_ids: set[str] = set()
@@ -140,6 +146,20 @@ class JobWorker:
                         status=JobStatus.INTERRUPTED,
                         stage="提交后中断，需显式重试",
                         error="未持久化图片服务远端任务 ID；为避免重复扣费不会自动重提。",
+                    )
+                    continue
+                self.enqueue_generation(item["id"])
+        if self.openai_provider is not None:
+            items = await asyncio.to_thread(self.store.recoverable_generation_items, "openai_image")
+            for item in items:
+                if item["status"] == JobStatus.RUNNING.value:
+                    # 官方接口同步返回，进程中断时无法确认是否已计费，按不确定处理。
+                    await asyncio.to_thread(
+                        self.store.update_generation,
+                        item["id"],
+                        status=JobStatus.INTERRUPTED,
+                        stage="提交后中断，需显式重试",
+                        error="OpenAI 生图结果未知；为避免重复扣费不会自动重提。",
                     )
                     continue
                 self.enqueue_generation(item["id"])
@@ -230,7 +250,7 @@ class JobWorker:
     async def enqueue(self, job_id: str) -> None:
         job = await asyncio.to_thread(self.store.get, job_id)
         items = job["rounds"][-1]["generation_items"]
-        if items and items[0]["executor"] == "grs":
+        if items and items[0]["executor"] in {"grs", "openai_image"}:
             for item in items:
                 if item["status"] == JobStatus.QUEUED.value:
                     self.enqueue_generation(item["id"])
@@ -581,9 +601,9 @@ class JobWorker:
     async def execute_image(self, generation_item_id: str) -> None:
         if self._generation_cancelled(generation_item_id):
             return
-        if self.grs_provider is None or self.resource_storage is None:
+        if self.resource_storage is None:
             self.store.update_generation(
-                generation_item_id, status=JobStatus.FAILED, stage="图片服务执行器不可用", error="服务器未初始化图片服务执行器。",
+                generation_item_id, status=JobStatus.FAILED, stage="图片执行器不可用", error="服务器未初始化资源存储。",
             )
             return
         async with self.image_semaphore:
@@ -591,6 +611,15 @@ class JobWorker:
                 return
             context = self.store.generation_context(generation_item_id)
             mode = context["mode"]
+            if self._is_openai_image_mode(mode):
+                await self._execute_openai_image(generation_item_id, context)
+                return
+            if self.grs_provider is None:
+                self.store.update_generation(
+                    generation_item_id, status=JobStatus.FAILED,
+                    stage="图片服务执行器不可用", error="服务器未初始化图片服务执行器。",
+                )
+                return
             if mode in COMPOSITE_IMAGE_MODES:
                 # 复合图片工作流本身不在图片服务模型目录（mode 不是模型 key）；按其内部 provider_model 校验。
                 provider_model = str(
@@ -699,6 +728,125 @@ class JobWorker:
                 self.store.update_generation(
                     generation_item_id, status=JobStatus.FAILED, stage="图片生成失败", error=str(error),
                 )
+
+    @staticmethod
+    def _is_openai_image_mode(mode: str) -> bool:
+        try:
+            return workflow_for(mode).executor == "openai_image"
+        except KeyError:
+            return False
+
+    async def _execute_openai_image(self, generation_item_id: str, context: dict) -> None:
+        """OpenAI 官方生图：同步提交 → 直接保存返回图片，无轮询。"""
+        if self.openai_provider is None:
+            self.store.update_generation(
+                generation_item_id, status=JobStatus.FAILED,
+                stage="OpenAI 生图执行器不可用", error="服务器未初始化 OpenAI 生图执行器。",
+            )
+            return
+        mode = context["mode"]
+        available, reason = self.openai_provider.availability(mode)
+        if not available:
+            self.store.update_generation(
+                generation_item_id, status=JobStatus.FAILED,
+                stage="OpenAI 生图配置不可用", error=reason or "OpenAI 生图不可用",
+            )
+            return
+        unclaimable = self._unclaimable_reference_error(context)
+        if unclaimable:
+            self.store.update_generation(
+                generation_item_id, status=JobStatus.FAILED, stage="参考素材不可用", error=unclaimable,
+            )
+            return
+        if not self._generation_references_available_locally(context):
+            return
+        if not await asyncio.to_thread(
+            self.store.claim_generation, generation_item_id,
+            stage="正在提交 OpenAI 生图", progress=10,
+        ):
+            return
+        options = context.get("options") or {}
+        provider_model = str(options.get("provider_model") or "")
+        client = self.openai_provider.client()
+        try:
+            images = await asyncio.to_thread(
+                client.generate,
+                model=provider_model,
+                prompt=context["prompt"],
+                size=str(options.get("size") or "1024x1024"),
+                quality=options.get("quality"),
+                count=int(options.get("count") or 1),
+                # DALL·E 需要显式要求 base64（默认有时返回临时 URL）；GPT Image 默认就是 base64。
+                response_format="b64_json" if provider_model.lower().startswith("dall-e") else None,
+            )
+        except OpenAIImageConnectionError as error:
+            if self._generation_cancelled(generation_item_id):
+                return
+            self.store.update_generation(
+                generation_item_id, status=JobStatus.FAILED,
+                stage="无法连接 OpenAI 生图服务", error=str(error),
+            )
+            return
+        except OpenAIImageUncertainError as error:
+            if self._generation_cancelled(generation_item_id) or self._generation_has_output(generation_item_id):
+                return
+            self.store.update_generation(
+                generation_item_id, status=JobStatus.INTERRUPTED,
+                stage="OpenAI 生图结果不确定", error=str(error),
+            )
+            return
+        except OpenAIImageTemporaryError as error:
+            if self._generation_cancelled(generation_item_id):
+                return
+            self.store.update_generation(
+                generation_item_id, status=JobStatus.FAILED,
+                stage="OpenAI 生图暂时不可用，可重新生成", error=str(error),
+            )
+            return
+        except OpenAIImageError as error:
+            if self._generation_cancelled(generation_item_id):
+                return
+            self.store.update_generation(
+                generation_item_id, status=JobStatus.FAILED, stage="OpenAI 生图失败", error=str(error),
+            )
+            return
+        if self._generation_cancelled(generation_item_id):
+            return
+        try:
+            outputs = await self._store_openai_outputs(images)
+        except Exception as error:  # noqa: BLE001 — 下载成功后的本地存储失败统一报错
+            self.store.update_generation(
+                generation_item_id, status=JobStatus.FAILED, stage="保存生成结果失败", error=str(error),
+            )
+            return
+        if not outputs:
+            self.store.update_generation(
+                generation_item_id, status=JobStatus.FAILED, stage="OpenAI 生图失败", error="没有可保存的图片。",
+            )
+            return
+        self.store.update_generation(
+            generation_item_id, status=JobStatus.SUCCEEDED, stage="生成完成", progress=100,
+            outputs=outputs, error="", remote_status="completed",
+        )
+        self._bind_director_recipe_image(generation_item_id)
+
+    async def _store_openai_outputs(self, images: list[tuple[str, bytes]]) -> list[dict]:
+        if self.resource_storage is None:
+            raise OpenAIImageError("服务器未初始化资源存储。")
+        outputs: list[dict] = []
+        for index, (filename, content) in enumerate(images):
+            stored = await asyncio.to_thread(self.resource_storage.store_bytes, "image", filename, content)
+            output = {
+                "kind": "image", "path": stored.key,
+                "label": "生成图片" if len(images) == 1 else f"生成图片 {index + 1}",
+                "delivery_status": "cloud" if self.resource_storage.persistent_outputs else "pending",
+                "delivered_at": None,
+            }
+            cloud_url = resource_object_url(self.resource_storage, stored.key)
+            if cloud_url:
+                output["cloud_url"] = cloud_url
+            outputs.append(output)
+        return outputs
 
     def _generation_cancelled(self, generation_item_id: str) -> bool:
         try:
