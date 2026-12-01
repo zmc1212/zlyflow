@@ -44,6 +44,9 @@ class OpenAIImageProviderService:
         return True, None
 
     def enabled_image_workflows(self):
+        # 供应商默认关闭：未启用时不向创作页投放空工作流，避免出现整排不可用模型。
+        if not self.store.get_openai_image_settings()["enabled"]:
+            return []
         models = [item for item in self.store.list_openai_image_models() if item["enabled"]]
         models.sort(key=lambda item: (item["sort_order"], item["display_name"]))
         return [image_workflow_from_openai_catalog(item) for item in models]
