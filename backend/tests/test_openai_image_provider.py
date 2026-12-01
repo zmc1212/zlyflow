@@ -77,9 +77,16 @@ class OpenAIImageRegistryTests(unittest.TestCase):
         properties = definition.option_schema["properties"]
         self.assertEqual(properties["size"]["ui_group"], "primary")
         self.assertEqual(properties["size"]["default"], "1024x1024")
+        # 与 GRS 共用组合选择器：尺寸仍是像素值，数量作为同伴参数收进同一个弹层。
+        self.assertEqual(properties["size"]["ui_control"], "visual-settings")
+        self.assertEqual(properties["size"]["ui_companion"], "count")
         self.assertEqual(
             [item["value"] for item in properties["size"]["ui_options"]],
             ["auto", "1024x1024", "1536x1024", "1024x1536"],
+        )
+        self.assertEqual(
+            [item.get("ui_ratio") for item in properties["size"]["ui_options"]],
+            [None, "1:1", "3:2", "2:3"],
         )
         self.assertEqual(properties["count"]["ui_group"], "primary")
         self.assertEqual(properties["count"]["maximum"], 4)
@@ -92,6 +99,10 @@ class OpenAIImageRegistryTests(unittest.TestCase):
         self.assertEqual(normalized["count"], 1)
         self.assertEqual(normalized["quality"], "auto")
         self.assertEqual(normalized["provider_model"], "gpt-image-1")
+
+        # 组合选择器只改折叠文案，提交值仍是官方像素尺寸。
+        normalized = normalize_options("openai-image:gpt-image-1", {"size": "1536x1024", "count": 2})
+        self.assertEqual((normalized["size"], normalized["count"]), ("1536x1024", 2))
 
     def _enable(self, provider_model: str) -> None:
         items = []
@@ -114,12 +125,21 @@ class OpenAIImageRegistryTests(unittest.TestCase):
             [item["value"] for item in properties["size"]["ui_options"]],
             ["1024x1024", "1792x1024", "1024x1792"],
         )
+        self.assertEqual(
+            [item.get("ui_ratio") for item in properties["size"]["ui_options"]],
+            ["1:1", "7:4", "4:7"],
+        )
 
         self._enable("dall-e-2")
         dalle2 = workflow_for("openai-image:dall-e-2")
         properties = dalle2.option_schema["properties"]
         self.assertNotIn("quality", properties)
         self.assertEqual(properties["count"]["maximum"], 10)
+        # 三个尺寸都是 1:1，只靠像素标签区分，不强行合并成比例选项。
+        self.assertEqual(
+            [item.get("ui_ratio") for item in properties["size"]["ui_options"]],
+            [None, None, None],
+        )
         # DALL·E 2 的 edits 只接受 1 张参考图。
         self.assertEqual((dalle2.min_references, dalle2.max_references), (0, 1))
 

@@ -12,11 +12,12 @@
 
 - 变更原因：官方 `POST /images/generations` 只接收文本提示词，用户带参考图实测后误以为 OpenAI 通道支持参考图（实际是 GRS `grs-gpt-image-2.5` 任务）。官方另有 `POST /images/edits`（multipart），现在 OpenAI 工作流按是否上传参考图自动选接口：没传走 generations，传了走 edits。
 - 工作流：`workflow_registry.py` 的 `image_workflow_from_openai_catalog` 参考图下限仍为 0，上限按能力档由 `openai_image_catalog.profile_max_references()` 给出：GPT Image 16 张（官方上限）、DALL·E 2 1 张（官方 edits 只收单图）、DALL·E 3 0 张（没有 edits 接口）。尺寸、数量、画质与 `provider_model` 的参数分层不变；参考图上传位由 schema 自动渲染，未启用供应商时不出现工作流。
+- 参数选择器：OpenAI 的 `size` 与 `count` 收进与 GRS 相同的 `visual-settings` 组合选择器：折叠态显示「比例 · 张数」，弹层分「选择画面尺寸」「选择生成数量」，不再出现独立的尺寸下拉和数量输入框。`ui_options[].ui_ratio` 是新增的通用元数据（仅前端消费），驱动比例图标与折叠文案；实际提交仍是像素尺寸。DALL·E 2 的 256/512/1024 同为 1:1，不带 `ui_ratio`，保留像素标签区分。
 - 执行链：`worker.py` 的 `_openai_reference_files()` 只读取 `uploads_dir` 内已落盘的参考图（单张 ≤50 MB），`OpenAIImageClient.generate(..., references=...)` 在 references 非空时改为 `POST {base_url}/images/edits`：multipart 字段为 `model`、`prompt`、`n`、`size`、`quality`、`response_format`（仅 DALL·E），图片单张用 `image`、多张用重复的 `image[]`，MIME 仅接受 PNG/JPG/JPEG/WEBP；响应解析与 generations 复用同一 `b64_json`/URL 分支。错误分类、结果不确定标记和不自动重提的语义与文本生成一致。
 - 校验：提交层 `validate_references()` 按 `max_references` 拒绝超限（GPT Image >16、DALL·E 2 >1、DALL·E 3 >0 都返回可读 400）；参考图缺失/越界/超大在提交前失败且不扣费。DALL·E 2 官方要求方形 PNG，本期不做转码，非 PNG 或非方形由上游报错原样回显。
-- 受影响文件：`backend/app/openai_image_catalog.py`、`backend/app/openai_image_client.py`、`backend/app/workflow_registry.py`、`backend/app/worker.py`、`backend/tests/test_openai_image_provider.py`、`frontend/src/admin/OpenAiImageProviderSettings.tsx`。
+- 受影响文件：`backend/app/openai_image_catalog.py`、`backend/app/openai_image_client.py`、`backend/app/workflow_registry.py`、`backend/app/worker.py`、`backend/tests/test_openai_image_provider.py`、`frontend/src/App.tsx`（`OptionControl`/`VisualSettingsControl`/`AspectRatioIcon` 支持 `ui_ratio`）、`frontend/src/admin/OpenAiImageProviderSettings.tsx`。
 - 兼容性：只放开参考图上限并新增 multipart 分支；未传参考图时请求体与旧版逐字段一致，历史任务参数快照与重试行为不变。回滚时把上限改回 0 即可隐藏参考图入口；已提交的带图任务仍可查看，但回滚后重试会按当时的 schema 拒绝。
-- 验证：`python -X utf8 -m pytest backend/tests/test_openai_image_provider.py -q`（11 用例：分档上限、提交校验、multipart 字段/单多张字段名/MIME、错误分支）；后端全量 `2,395 passed, 1 skipped`；`pnpm --dir frontend build` 通过；5173 桌面端选中 `gpt-image-2.5-flare` 后上传 17 张图片，只保留 16 张且加号消失。
+- 验证：`python -X utf8 -m pytest backend/tests/test_openai_image_provider.py -q`（11 用例：分档上限、提交校验、multipart 字段/单多张字段名/MIME、错误分支、组合选择器 schema）；后端全量、`pnpm --dir frontend build` 通过；5173 桌面端选中 `gpt-image-2.5-flare` 后上传 17 张图片只保留 16 张且加号消失；组合选择器折叠态从「1:1 · 1 张」切到「3:2 · 2 张」，弹层为「选择画面尺寸 / 选择生成数量」，GRS 仍为「1:1 · 1K · 1 张」。
 - 回滚：还原上述文件增量即可，无表结构与数据迁移。
 
 ## 2026-12-01 OpenAI 官方生图供应商（与 GRS 并存）

@@ -141,7 +141,7 @@ type OptionDefinition = {
   description?: string; unit?: string; ui_group?: ParameterVisibility
   ui_control?: "select" | "visual-settings" | "duration-slider" | "input-number"; ui_companion?: string; ui_companions?: string[]
   ui_inline_label?: boolean
-  ui_options?: { value: string | number; label: string; hint?: string }[]
+  ui_options?: { value: string | number; label: string; hint?: string; ui_ratio?: string }[]
   /** 按同一 options schema 中的分辨率值切换离散数值选项。 */
   ui_options_by_resolution?: Record<string, number[]>
   megapixels_by_quality?: Record<string, number>
@@ -3614,7 +3614,8 @@ function OptionControl({
       <div className="flex min-h-8 items-center">{toggle}</div>
     </div>
   }
-  const selectOptions = definition.ui_options?.map((item) => ({ ...item, value: String(item.value) }))
+  const selectOptions: { value: string; label: string; hint?: string; ui_ratio?: string }[] =
+    definition.ui_options?.map((item) => ({ ...item, value: String(item.value) }))
     ?? definition.enum?.map((item) => ({ value: String(item), label: `${item}${definition.unit ? ` ${definition.unit}` : ""}` }))
     ?? []
   if (definition.ui_control === "visual-settings") {
@@ -3640,7 +3641,11 @@ function OptionControl({
         ?? numericOptions
       return [{ name: companionName, definition: companion, options: companionOptions, value: String(values[companionName] ?? companion.default ?? ""), input: numericOptions.length === 0 && (companion.type === "number" || companion.type === "integer") }]
     })
-    const ratioLabel = String(value).match(/(?:\d+(?:\.\d+)?|\.\d+)\s*:\s*(?:\d+(?:\.\d+)?|\.\d+)/)?.[0] ?? String(value)
+    const selectedOption = selectOptions.find((item) => item.value === String(value))
+    const ratioLabel = selectedOption?.ui_ratio
+      ?? String(value).match(/(?:\d+(?:\.\d+)?|\.\d+)\s*:\s*(?:\d+(?:\.\d+)?|\.\d+)/)?.[0]
+      ?? selectedOption?.label
+      ?? String(value)
     const companionLabels = companions
       .filter(({ input }) => !input)
       .map(({ definition: companion, options, value: companionValue }) => generatedResolutionLabel(companion, companionValue, String(value)) ?? options.find((item) => item.value === companionValue)?.label ?? companionValue)
@@ -3686,11 +3691,11 @@ function OptionControl({
   </div>
 }
 
-function AspectRatioIcon({ value }: { value: string }) {
-  const parts = value.match(/(?:\d+(?:\.\d+)?|\.\d+)\s*:\s*(?:\d+(?:\.\d+)?|\.\d+)/)?.[0].split(":").map(Number)
-  const ratio = parts && parts[0] > 0 && parts[1] > 0 ? parts[0] / parts[1] : 1
-  const height = ratio < 1 ? 22 : 14
-  const width = Math.min(38, Math.max(10, height * ratio))
+function AspectRatioIcon({ value, ratio: uiRatio }: { value: string; ratio?: string }) {
+  const parts = (uiRatio ?? value).match(/(?:\d+(?:\.\d+)?|\.\d+)\s*:\s*(?:\d+(?:\.\d+)?|\.\d+)/)?.[0].split(":").map(Number)
+  const ratioValue = parts && parts[0] > 0 && parts[1] > 0 ? parts[0] / parts[1] : 1
+  const height = ratioValue < 1 ? 22 : 14
+  const width = Math.min(38, Math.max(10, height * ratioValue))
   return <span aria-hidden="true" className="block rounded-[3px] border border-current" style={{ width, height }} />
 }
 
@@ -3700,8 +3705,8 @@ function VisualSettingsControl({
   name: string
   definition: OptionDefinition
   value: string
-  options: { value: string; label: string; hint?: string }[]
-  companions: { name: string; definition: OptionDefinition; options: { value: string; label: string; hint?: string }[]; value: string; input?: boolean }[]
+  options: { value: string; label: string; hint?: string; ui_ratio?: string }[]
+  companions: { name: string; definition: OptionDefinition; options: { value: string; label: string; hint?: string; ui_ratio?: string }[]; value: string; input?: boolean }[]
   onChange: (name: string, value: OptionInputValue) => void
   compact: boolean
   triggerLabel: string
@@ -3713,9 +3718,11 @@ function VisualSettingsControl({
       <div role="radiogroup" aria-label={definition.label} className="studio-aspect-ratio-group">
         {options.map((item) => {
           const selected = item.value === value
-          const ratioLabel = item.value.match(/(?:\d+(?:\.\d+)?|\.\d+)\s*:\s*(?:\d+(?:\.\d+)?|\.\d+)/)?.[0] ?? item.label
+          const ratioLabel = item.ui_ratio
+            ?? item.value.match(/(?:\d+(?:\.\d+)?|\.\d+)\s*:\s*(?:\d+(?:\.\d+)?|\.\d+)/)?.[0]
+            ?? item.label
           return <button key={item.value} type="button" role="radio" aria-checked={selected} onClick={() => onChange(name, item.value)} className={`studio-aspect-choice ${selected ? "studio-aspect-choice-selected" : ""}`}>
-            <AspectRatioIcon value={item.value} />
+            <AspectRatioIcon value={item.value} ratio={item.ui_ratio} />
             <span>{ratioLabel}</span>
           </button>
         })}

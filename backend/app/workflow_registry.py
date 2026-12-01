@@ -385,7 +385,11 @@ def openai_image_option_schema(profile: str, provider_model: str) -> dict[str, A
     properties: dict[str, Any] = {
         "size": option(
             "画面尺寸", "string", default_size, group="primary",
-            enum=[item["value"] for item in sizes], ui_control="select", ui_options=sizes,
+            enum=[item["value"] for item in sizes],
+            # 与 GRS 共用「画面比例 + 生成数量」组合选择器：尺寸仍提交像素值，
+            # ui_ratio 只用于选择器的比例预览与折叠态文案。
+            ui_control="visual-settings", ui_companion="count",
+            ui_options=[{**item, "ui_ratio": item["ratio"]} if item.get("ratio") else dict(item) for item in sizes],
         ),
         "count": option(
             "生成数量", "integer", 1, group="primary",

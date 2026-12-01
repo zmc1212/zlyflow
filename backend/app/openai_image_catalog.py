@@ -28,14 +28,14 @@ PROFILE_LABELS: dict[str, str] = {
 _PROFILE_SIZES: dict[str, list[dict[str, str]]] = {
     OPENAI_PROFILE_GPT_IMAGE: [
         {"value": "auto", "label": "自动"},
-        {"value": "1024x1024", "label": "1024×1024 方形"},
-        {"value": "1536x1024", "label": "1536×1024 横向"},
-        {"value": "1024x1536", "label": "1024×1536 竖向"},
+        {"value": "1024x1024", "label": "1:1 方形", "ratio": "1:1"},
+        {"value": "1536x1024", "label": "3:2 横向", "ratio": "3:2"},
+        {"value": "1024x1536", "label": "2:3 竖向", "ratio": "2:3"},
     ],
     OPENAI_PROFILE_DALL_E_3: [
-        {"value": "1024x1024", "label": "1024×1024 方形"},
-        {"value": "1792x1024", "label": "1792×1024 横向"},
-        {"value": "1024x1792", "label": "1024×1792 竖向"},
+        {"value": "1024x1024", "label": "1:1 方形", "ratio": "1:1"},
+        {"value": "1792x1024", "label": "7:4 横向", "ratio": "7:4"},
+        {"value": "1024x1792", "label": "4:7 竖向", "ratio": "4:7"},
     ],
     OPENAI_PROFILE_DALL_E_2: [
         {"value": "256x256", "label": "256×256"},
