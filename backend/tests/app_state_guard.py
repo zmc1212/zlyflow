@@ -28,6 +28,7 @@ APP_STATE_ATTRS = (
     "worker",
     "music_jobs",
     "grs_provider",
+    "openai_image_provider",
     "comfy_provider",
     "resource_storage",
     "ffmpeg_runner",
