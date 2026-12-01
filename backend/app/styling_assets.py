@@ -5,13 +5,11 @@ import hashlib
 import json
 import mimetypes
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Callable
+from pathlib import Path, PurePosixPath
+from typing import Annotated, Callable, Literal
 from urllib.parse import quote
 
-from typing import Annotated
-
-from fastapi import Depends, HTTPException, Path as ApiPath, Request
+from fastapi import Depends, HTTPException, Path as ApiPath, Query, Request
 from fastapi.responses import FileResponse, Response
 
 
@@ -40,10 +38,23 @@ STYLING_LIBRARIES: tuple[StylingLibrary, ...] = (
     StylingLibrary("posewear-furniture", "furniture", "furniture", "https://posewear.pages.dev/#furn"),
 )
 LIBRARY_BY_FOLDER = {library.folder: library for library in STYLING_LIBRARIES}
+STYLING_ROLES = {library.role for library in STYLING_LIBRARIES}
+ZLY_LIBRARY_FOLDER = "zly-styling-library"
+ZLY_CATALOG_FILES = ("catalog.json", "generation-plan.jsonl")
 IMAGE_SUFFIXES = {".webp", ".jpg", ".jpeg", ".png"}
 IMAGE_MEDIA_TYPES = {".webp": "image/webp", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
-# 每个素材根目录缓存「签名 → 条目列表 + 序列化后的目录 JSON」，ETag 直接对字节做哈希。
-_CATALOG_CACHE: dict[str, tuple[tuple[tuple[int, int], ...], list[dict], bytes]] = {}
+CatalogSource = Literal["zly", "posewear"]
+
+
+@dataclass(frozen=True)
+class CatalogSnapshot:
+    signature: tuple[tuple[Path, int, int], ...]
+    body: bytes
+    etag: str
+    generation_prompts: dict[str, str]
+
+
+_CATALOG_CACHE: dict[tuple[Path, CatalogSource], CatalogSnapshot] = {}
 
 
 def _text(row: dict[str, str], *keys: str) -> str:
@@ -162,84 +173,181 @@ def build_posewear_catalog(root: Path) -> list[dict]:
     return list(entries.values())
 
 
-def _catalog_signature(root: Path) -> tuple[tuple[int, int], ...]:
-    signature = []
-    for library in STYLING_LIBRARIES:
-        catalog_csv = root / library.folder / "catalog.csv"
-        if catalog_csv.is_file():
-            stat = catalog_csv.stat()
-            signature.append((stat.st_mtime_ns, stat.st_size))
-    return tuple(signature)
+def _image_path(base: Path, relative: str) -> Path | None:
+    try:
+        target = (base / relative).resolve()
+        if target.is_relative_to(base) and target.suffix.lower() in IMAGE_SUFFIXES and target.is_file():
+            return target
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
 
 
-def catalog_available(root: Path) -> bool:
-    return any((root / library.folder / "catalog.csv").is_file() for library in STYLING_LIBRARIES)
+def _zly_image_path(base: Path, relative: str, section: str) -> Path | None:
+    parts = PurePosixPath(relative).parts
+    if len(parts) < 3 or parts[0] != section or ".." in parts or "\\" in relative or ":" in relative:
+        return None
+    return _image_path(base / section, PurePosixPath(*parts[1:]).as_posix())
 
 
-def catalog_payload(root: Path) -> bytes:
-    """Serialized `/api/styling/catalog` body, cached next to the entry list.
+def _reference_prompt(description: str, guide: str, *, english: bool = False) -> str:
+    separator = ". " if english else "。"
+    return separator.join(text.rstrip("。. ") for text in (description, guide) if text)
 
-    The response additionally carries `root`（当前查找的素材目录）和 `available`
-    （是否找到任一图库的 catalog.csv），供前端在目录缺失时给出配置指引。
-    """
-    signature = _catalog_signature(root)
-    cached = _CATALOG_CACHE.get(str(root))
-    if cached and cached[0] == signature:
-        return cached[2]
-    entries = build_posewear_catalog(root)
+
+def build_zly_catalog(base: Path) -> tuple[list[dict], dict[str, str]]:
+    base = base.resolve()
+    manifest = json.loads((base / ZLY_CATALOG_FILES[0]).read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("entries"), list):
+        raise ValueError("ZLY 图库目录格式无效")
+    plan = {}
+    with (base / ZLY_CATALOG_FILES[1]).open(encoding="utf-8") as handle:
+        for line in handle:
+            if line.strip():
+                row = json.loads(line)
+                if isinstance(row, dict) and (job_id := _text(row, "job_id")):
+                    plan[job_id] = row
+
+    entries: list[dict] = []
+    prompts: dict[str, str] = {}
+    for item in manifest["entries"]:
+        if not isinstance(item, dict) or not isinstance(item.get("variants"), list):
+            continue
+        asset_id, role = _text(item, "asset_id"), _text(item, "role")
+        title, category, collection = _text(item, "title"), _text(item, "category"), _text(item, "collection")
+        if not asset_id or not title or role not in STYLING_ROLES:
+            continue
+        if role == "pose":
+            category = " / ".join(reversed(category.split(" / ", 1)))
+        guide_zh, guide_en = _text(item, "prompt_zh"), _text(item, "prompt_en")
+        search = [asset_id, title, category, collection]
+        variants = []
+        for view in item["variants"]:
+            if not isinstance(view, dict):
+                continue
+            variant_id, image = _text(view, "job_id"), _text(view, "image")
+            row = plan.get(variant_id, {})
+            prompt = _text(row, "generation_prompt")
+            if not prompt or row.get("asset_id") != asset_id or row.get("image") != image:
+                continue
+            if _zly_image_path(base, image, "images") is None:
+                continue
+            thumbnail = _text(view, "thumbnail")
+            if _zly_image_path(base, thumbnail, "thumbnails") is None:
+                thumbnail = image
+            angle, representation = _text(view, "view"), _text(view, "representation")
+            zh, en = _text(row, "source_prompt_zh"), _text(row, "source_prompt_en")
+            search.extend((zh, en))
+            variants.append({
+                "id": variant_id,
+                "image": _asset_url(ZLY_LIBRARY_FOLDER, image),
+                "thumbnail": _asset_url(ZLY_LIBRARY_FOLDER, thumbnail),
+                "angle": angle,
+                "angleEn": _text(view, "view_en"),
+                "representation": representation,
+                "poseGroup": f"{asset_id}:{angle}" if role == "pose" else "",
+                "promptZh": _reference_prompt(zh, guide_zh),
+                "promptEn": _reference_prompt(en, guide_en, english=True),
+            })
+            prompts[variant_id] = prompt
+        if variants:
+            entries.append({
+                "id": asset_id, "role": role, "title": title, "category": category,
+                "searchText": " ".join(dict.fromkeys(value for value in search if value)),
+                "source": "ZLY 图库", "sourceUrl": "", "collection": collection,
+                "variants": variants,
+            })
+    return entries, prompts
+
+
+def _catalog_snapshot(root: Path, source: CatalogSource) -> CatalogSnapshot:
+    base = root / ZLY_LIBRARY_FOLDER if source == "zly" else root
+    paths = (
+        [base / name for name in ZLY_CATALOG_FILES] if source == "zly"
+        else [base / library.folder / "catalog.csv" for library in STYLING_LIBRARIES]
+    )
+    files = []
+    for path in paths:
+        if path.is_file():
+            stat = path.stat()
+            files.append((path, stat.st_mtime_ns, stat.st_size))
+    signature = tuple(files)
+    key = (root, source)
+    cached = _CATALOG_CACHE.get(key)
+    if cached and cached.signature == signature:
+        return cached
+
+    available = len(signature) == len(paths) if source == "zly" else bool(signature)
+    entries, prompts = [], {}
+    if available:
+        if source == "zly":
+            entries, prompts = build_zly_catalog(base)
+        else:
+            entries = build_posewear_catalog(base)
     payload = {
-        "source": "PoseWear",
+        "source": "ZLY 图库" if source == "zly" else "PoseWear",
         "count": len(entries),
+        "variantCount": sum(len(entry["variants"]) for entry in entries),
         "entries": entries,
-        "root": str(root),
-        "available": catalog_available(root),
+        "root": str(base),
+        "available": available,
     }
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    _CATALOG_CACHE[str(root)] = (signature, entries, body)
-    return body
+    snapshot = CatalogSnapshot(signature, body, f'"{hashlib.sha256(body).hexdigest()[:32]}"', prompts)
+    _CATALOG_CACHE[key] = snapshot
+    return snapshot
 
 
 def resolve_styling_asset(root: Path, library: str, relative: str) -> Path:
-    spec = LIBRARY_BY_FOLDER.get(library)
-    if spec is None:
-        raise HTTPException(status_code=404, detail="素材不存在")
-    base = (root / spec.folder).resolve()
-    target = (base / relative).resolve()
-    try:
-        target.relative_to(base)
-    except ValueError as error:
-        raise HTTPException(status_code=404, detail="素材不存在") from error
-    if target.suffix.lower() not in IMAGE_SUFFIXES or not target.is_file():
+    target = None
+    if library == ZLY_LIBRARY_FOLDER:
+        section = relative.partition("/")[0]
+        if section in {"images", "thumbnails"}:
+            target = _zly_image_path((root / library).resolve(), relative, section)
+    elif library in LIBRARY_BY_FOLDER:
+        target = _image_path((root / library).resolve(), relative)
+    if target is None:
         raise HTTPException(status_code=404, detail="素材不存在")
     return target
 
 
 def register_styling_asset_routes(app, *, current_user: Callable, root: Path) -> None:
-    @app.get(
-        "/api/styling/catalog",
-        tags=["画布"],
-        summary="读取造型工作台的 PoseWear 参考素材目录",
-    )
-    def styling_catalog(request: Request, user: dict = Depends(current_user)) -> Response:
-        body = catalog_payload(root)
-        etag = f'"{hashlib.sha256(body).hexdigest()[:32]}"'
-        if_none_match = request.headers.get("if-none-match")
-        if if_none_match and etag in [tag.strip() for tag in if_none_match.split(",")]:
-            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, no-cache"})
-        return Response(
-            content=body,
-            media_type="application/json",
-            headers={"ETag": etag, "Cache-Control": "private, no-cache"},
-        )
+    def snapshot(source: CatalogSource) -> CatalogSnapshot:
+        try:
+            return _catalog_snapshot(root, source)
+        except (OSError, ValueError) as error:
+            raise HTTPException(status_code=503, detail="造型图库目录读取失败，请检查素材清单") from error
+
+    @app.get("/api/styling/catalog", tags=["画布"], summary="读取造型工作台的参考素材目录")
+    def styling_catalog(
+        request: Request,
+        source: Annotated[CatalogSource, Query(description="图库来源，zly 为平台图库，posewear 为旧图库")] = "posewear",
+        user: dict = Depends(current_user),
+    ) -> Response:
+        data = snapshot(source)
+        headers = {"ETag": data.etag, "Cache-Control": "private, no-cache"}
+        if data.etag in [tag.strip() for tag in request.headers.get("if-none-match", "").split(",")]:
+            return Response(status_code=304, headers=headers)
+        return Response(content=data.body, media_type="application/json", headers=headers)
+
+    @app.get("/api/styling/prompts/zly/{variant_id}", tags=["画布"], summary="读取 ZLY 素材的出图提示词")
+    def styling_generation_prompt(
+        variant_id: Annotated[str, ApiPath(description="ZLY 素材视图编号")],
+        user: dict = Depends(current_user),
+    ) -> dict[str, str]:
+        prompt = snapshot("zly").generation_prompts.get(variant_id)
+        if not prompt:
+            raise HTTPException(status_code=404, detail="素材提示词不存在")
+        return {"prompt": prompt}
 
     @app.get(
         "/api/styling/assets/{library}/{relative:path}",
         tags=["画布"],
-        summary="读取 PoseWear 本地参考图",
+        summary="读取造型图库的本地参考图",
     )
     def styling_asset(
-        library: Annotated[str, ApiPath(description="素材库名称，如 posewear-costume。")],
-        relative: Annotated[str, ApiPath(description="库内素材的相对路径。")],
+        library: Annotated[str, ApiPath(description="素材库目录名，如 zly-styling-library 或 posewear-costume")],
+        relative: Annotated[str, ApiPath(description="库内素材的相对路径")],
         user: dict = Depends(current_user),
     ) -> FileResponse:
         path = resolve_styling_asset(root, library, relative)

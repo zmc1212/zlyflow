@@ -11,7 +11,9 @@ import {
   isCanvasJobActive, serializeGeneratorOptionValues,
   type CanvasGeneratorLive, type CanvasJob, type CanvasJobResult, type CanvasWorkflowMode,
 } from "../canvas-generation"
-import { importStylingCatalogReference, type StylingCatalogSelection } from "./reference-catalog"
+import {
+  catalogSourceForReference, importStylingCatalogReference, STYLING_CATALOG_LABELS, type StylingCatalogSelection,
+} from "./reference-catalog"
 import PoseWearOutfitPicker from "./PoseWearOutfitPicker"
 import StylingReferencePicker from "./StylingReferencePicker"
 import { downloadStylingBoard } from "./styling-board"
@@ -24,7 +26,7 @@ import {
 
 export type StylingCanvasImage = Pick<StylingReference, "label" | "url" | "previewUrl"> & { id: string }
 type SourceTarget = { role: StylingRole; replace?: StylingReference }
-type CatalogTarget = { roles: readonly StylingRole[]; replace?: StylingReference; source: "builtin" | "posewear" }
+type CatalogTarget = { roles: readonly StylingRole[]; replace?: StylingReference }
 
 type Props = {
   title: string
@@ -149,18 +151,16 @@ export default function StylingWorkbench({
 
   const sourceMenu = (target: SourceTarget, remove = false): MenuProps => ({
     items: [
-      { key: "posewear", label: "从 PoseWear 图库选择", icon: <Images size={14} /> },
-      ...(target.role === "garment" ? [{ key: "posewear-link", label: "粘贴 PoseWear 服装链接" }] : []),
       { key: "gallery", label: "从参考图库选择", icon: <Images size={14} /> },
       { key: "canvas", label: "从当前画布选择" },
       { key: "library", label: "从作品库选择" },
       { key: "upload", label: "本地上传" },
+      ...(target.role === "garment" ? [{ key: "posewear-link", label: "粘贴 PoseWear 服装链接" }] : []),
       ...(remove ? [{ type: "divider" as const }, { key: "remove", label: "移除", danger: true }] : []),
     ],
     onClick: ({ key }) => {
-      if (key === "posewear") setCatalog({ roles: [target.role], replace: target.replace, source: "posewear" })
       if (key === "posewear-link") setPoseWear(target)
-      if (key === "gallery") setCatalog({ roles: [target.role], replace: target.replace, source: "builtin" })
+      if (key === "gallery") setCatalog({ roles: [target.role], replace: target.replace })
       if (key === "canvas") openCanvasSource(target)
       if (key === "library") setLibrary(target)
       if (key === "upload") selectUpload(target)
@@ -178,7 +178,7 @@ export default function StylingWorkbench({
         <strong title={reference.label}>{reference.label}</strong>
         <span>{[
           extra ? STYLING_ROLE_LABELS[reference.role] : "",
-          reference.catalogId?.startsWith("posewear-") ? "PoseWear" : "",
+          reference.catalogId ? STYLING_CATALOG_LABELS[catalogSourceForReference(reference.catalogId)] : "",
           referenceDetails(reference),
         ].filter(Boolean).join(" · ")}</span>
       </div>
@@ -267,11 +267,9 @@ export default function StylingWorkbench({
             return <section className="styling-slot" key={role}>
               <div className="styling-slot-heading">
                 <h3>{STYLING_ROLE_LABELS[role]}</h3>
-                {role === "garment" ? <Button type="link" size="small" disabled={Boolean(working)}
-                  icon={<Plus size={14} />} onClick={() => setCatalog({ roles: [role], source: "posewear" })}>PoseWear 图库</Button>
-                  : <Button type="link" size="small" aria-label={`从图库选择${STYLING_ROLE_LABELS[role]}`}
+                <Button type="link" size="small" aria-label={`从图库选择${STYLING_ROLE_LABELS[role]}`}
                   disabled={Boolean(working)} icon={<Plus size={14} />}
-                  onClick={() => setCatalog({ roles: [role], source: "builtin" })}>从图库选</Button>}
+                  onClick={() => setCatalog({ roles: [role] })}>从图库选</Button>
                 <Dropdown menu={sourceMenu({ role })} trigger={["click"]} disabled={Boolean(working)}>
                   <Button size="small" type="text" aria-label={`添加${STYLING_ROLE_LABELS[role]}的更多方式`} icon={<MoreHorizontal size={17} />} />
                 </Dropdown>
@@ -282,12 +280,9 @@ export default function StylingWorkbench({
           })}
           <section className="styling-slot">
             <div className="styling-slot-heading"><h3>补充素材</h3>
-              <Button size="small" type="link" disabled={Boolean(working)} icon={<Plus size={14} />}
-                aria-label="打开 PoseWear 素材库"
-                onClick={() => setCatalog({ roles: STYLING_ROLES, source: "posewear" })}>PoseWear 图库</Button>
               <Button size="small" type="link" icon={<Plus size={14} />} disabled={Boolean(working)}
                 aria-label="从图库选择补充素材"
-                onClick={() => setCatalog({ roles: STYLING_EXTRA_ROLES, source: "builtin" })}>从图库选</Button>
+                onClick={() => setCatalog({ roles: STYLING_ROLES })}>从图库选</Button>
             </div>
             <div className="styling-extra-actions">
               {STYLING_EXTRA_ROLES.map((role) => <Dropdown key={role} menu={sourceMenu({ role })} trigger={["click"]} disabled={Boolean(working)}>
@@ -410,7 +405,7 @@ export default function StylingWorkbench({
           void upload(file, target)
         }
       }} />
-    {catalog && <StylingReferencePicker roles={catalog.roles} multiple={!catalog.replace} source={catalog.source}
+    {catalog && <StylingReferencePicker roles={catalog.roles} multiple={!catalog.replace}
       language={draft.language} initial={catalog.replace} onConfirm={importCatalog} onClose={() => setCatalog(null)} />}
     {poseWear && <PoseWearOutfitPicker csrfToken={csrfToken} references={draft.references}
       replaceId={poseWear.replace?.id} onImport={(reference) => addReferences([reference], poseWear.replace)}

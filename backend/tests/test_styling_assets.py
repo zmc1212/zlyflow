@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -145,6 +146,56 @@ class StylingCatalogTest(unittest.TestCase):
         self.assertEqual(data["count"], 0)
         self.assertEqual(data["entries"], [])
         self.assertTrue(data["root"].endswith("not-exists"))
+
+    def test_zly_uses_rendered_views_and_prompts_without_changing_the_legacy_catalog(self) -> None:
+        base = self.root / "zly-styling-library"
+        variants = [
+            {
+                "job_id": f"zly-{kind}-v001", "image": f"images/{kind}/P1.{suffix}",
+                "thumbnail": f"thumbnails/{kind}/P1.webp",
+                "view": "斜侧", "view_en": "three-quarter", "representation": kind,
+            }
+            for kind, suffix in (("line", "webp"), ("depth", "png"), ("unavailable", "png"))
+        ]
+        for view in variants[:2]:
+            touch(base, view["image"])
+            touch(base, view["thumbnail"])
+        (base / "catalog.json").write_text(json.dumps({"entries": [{
+            "asset_id": "ZLY-POSE-P1", "title": "坐姿", "role": "pose", "category": "坐姿 / 全身·标准",
+            "collection": "姿势线稿", "prompt_zh": "参考图中的肢体位置", "prompt_en": "Match the pose",
+            "variants": variants,
+        }]}), encoding="utf-8")
+        (base / "generation-plan.jsonl").write_text(
+            "\n".join(json.dumps({
+                "job_id": view["job_id"], "asset_id": "ZLY-POSE-P1", "image": view["image"],
+                "source_prompt_zh": f'{view["representation"]} 的参考描述',
+                "source_prompt_en": f'{view["representation"]} pose',
+                "generation_prompt": f'独立生成 {view["representation"]} 的提示词',
+            }) for view in variants),
+            encoding="utf-8",
+        )
+
+        app = FastAPI()
+        register_styling_asset_routes(app, current_user=lambda: {"id": "user"}, root=self.root)
+        client = TestClient(app)
+        old = client.get("/api/styling/catalog")
+        self.assertEqual(old.json()["source"], "PoseWear")
+        new = client.get("/api/styling/catalog?source=zly", headers={"If-None-Match": old.headers["etag"]})
+        self.assertEqual(new.status_code, 200)
+        self.assertEqual(new.json()["variantCount"], 2)
+        item, = new.json()["entries"]
+        self.assertEqual(item["category"], "全身·标准 / 坐姿")
+        line, depth = item["variants"]
+        self.assertEqual(line["poseGroup"], depth["poseGroup"])
+        self.assertEqual(line["promptZh"], "line 的参考描述。参考图中的肢体位置")
+        self.assertEqual(depth["promptEn"], "depth pose. Match the pose")
+        self.assertEqual(client.get(depth["image"]).headers["content-type"], "image/png")
+        self.assertEqual(client.get(line["thumbnail"]).headers["content-type"], "image/webp")
+        self.assertEqual(client.get("/api/styling/prompts/zly/zly-line-v001").json(), {"prompt": "独立生成 line 的提示词"})
+        self.assertEqual(client.get("/api/styling/prompts/zly/zly-unavailable-v001").status_code, 404)
+        self.assertEqual(client.get("/api/styling/catalog?source=zly", headers={"If-None-Match": new.headers["etag"]}).status_code, 304)
+        self.assertEqual(client.get("/api/styling/catalog?source=posewear").json()["count"], old.json()["count"])
+        self.assertEqual(client.get("/api/styling/assets/zly-styling-library/catalog.json").status_code, 404)
 
 
 if __name__ == "__main__":

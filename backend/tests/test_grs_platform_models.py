@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from cryptography.fernet import Fernet
 
@@ -11,11 +12,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from backend.app.grs_catalog import (
     GRS_PROFILE_GPT_IMAGE_2_5, GRS_PROFILE_GPT_IMAGE_2_5_VIP, GRS_PROFILE_NANO_BANANA,
-    GRS_PROFILE_NANO_BANANA_2, guess_profile, is_image_model_id, platform_entry,
+    GRS_PROFILE_NANO_BANANA_2, guess_profile, is_image_model_id, model_description, platform_entry,
 )
 from backend.app.grs_client import GrsClient, GrsError
 from backend.app.grs_provider import GrsProviderService
 from backend.app.storage import JobStore
+from backend.app.workflow_registry import grs_request_size, normalize_options
 
 
 class FakeResponse:
@@ -155,6 +157,71 @@ class FakeListClient:
 
 
 class ImportPlatformModelsTests(unittest.TestCase):
+    def test_gpt_image_26_variants_import_with_documented_resolution_and_quality(self) -> None:
+        model_ids = ("gpt-image-2.6-flare", "gpt-image-2.6-sunburst")
+        with tempfile.TemporaryDirectory() as directory:
+            provider, store = provider_with_store(directory)
+            provider.client = lambda **_kwargs: FakeListClient([{"id": model} for model in model_ids])  # type: ignore[method-assign]
+
+            listing = provider.fetch_platform_models()["models"]
+            self.assertEqual([entry["provider_model"] for entry in listing], list(model_ids))
+            for entry in listing:
+                self.assertEqual(entry["profile"], GRS_PROFILE_GPT_IMAGE_2_5_VIP)
+                self.assertEqual(entry["profile_source"], "builtin")
+                self.assertFalse(entry["in_catalog"])
+            result = provider.import_platform_models([{**entry, "enabled": True} for entry in listing])
+            self.assertEqual(result["created"], [f"grs-{model}" for model in model_ids])
+            workflows = {model.id: model for model in provider.enabled_image_workflows()}
+
+            with patch("backend.app.workflow_registry._catalog_lookup", store.get_grs_image_model):
+                for workflow_id in result["created"]:
+                    with self.subTest(workflow=workflow_id):
+                        properties = workflows[workflow_id].option_schema["properties"]
+                        self.assertEqual(properties["resolution"]["enum"], ["1K", "2K", "4K"])
+                        self.assertEqual(properties["resolution"]["default"], "1K")
+                        self.assertEqual(properties["resolution"]["ui_group"], "primary")
+                        self.assertEqual(properties["quality"]["ui_group"], "advanced")
+                        self.assertEqual(properties["quality"]["enum"], ["auto", "low", "medium", "high"])
+                        self.assertEqual(normalize_options(workflow_id, {})["quality"], "auto")
+                        for resolution, pixels in (("2K", "2048x1152"), ("4K", "3840x2160")):
+                            options = normalize_options(workflow_id, {"aspect_ratio": "16:9", "resolution": resolution})
+                            self.assertEqual(grs_request_size(workflow_id, options), (pixels, resolution))
+                        with self.assertRaisesRegex(ValueError, "画质"):
+                            normalize_options(workflow_id, {"quality": "max"})
+
+    def test_startup_repairs_legacy_variant_profiles_and_preserves_catalog_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "test.db"
+            JobStore(database)
+            # 模拟已完成旧版默认模型迁移的部署。
+            store = JobStore(database)
+            flare = store.add_grs_image_model({
+                "provider_model": "gpt-image-2.6-flare", "display_name": "常用 Flare",
+                "profile": GRS_PROFILE_GPT_IMAGE_2_5, "description": model_description(GRS_PROFILE_GPT_IMAGE_2_5),
+                "is_default": True, "sort_order": 4, "credit_cost": 2000,
+            })
+            sunburst = store.add_grs_image_model({
+                "provider_model": "gpt-image-2.6-sunburst", "display_name": "自定义 Sunburst",
+                "profile": GRS_PROFILE_GPT_IMAGE_2_5, "description": "管理员描述",
+                "enabled": False, "credit_cost": 2400,
+            })
+            base = store.add_grs_image_model({
+                "provider_model": "gpt-image-2.6", "display_name": "GPT Image 2.6",
+                "profile": GRS_PROFILE_GPT_IMAGE_2_5,
+            })
+
+            upgraded = JobStore(database)
+            unchanged_fields = ("workflow_id", "display_name", "enabled", "sort_order", "is_default", "builtin", "credit_cost")
+            for old in (flare, sunburst):
+                current = upgraded.get_grs_image_model(old["workflow_id"])
+                self.assertEqual(current["profile"], GRS_PROFILE_GPT_IMAGE_2_5_VIP)
+                for field in unchanged_fields:
+                    self.assertEqual(current[field], old[field], field)
+            self.assertEqual(upgraded.get_grs_image_model(flare["workflow_id"])["description"], "")
+            self.assertEqual(upgraded.get_grs_image_model(sunburst["workflow_id"])["description"], "管理员描述")
+            self.assertEqual(upgraded.get_grs_image_model("grs-gpt-image-2.6"), base)
+            self.assertEqual(JobStore(database).list_grs_image_models(), upgraded.list_grs_image_models())
+
     def test_import_creates_selected_models_and_skips_existing_ones(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             provider, store = provider_with_store(directory)

@@ -5,6 +5,15 @@ import { newStylingReferenceId, STYLING_ROLES, type StylingReference, type Styli
 
 export type PoseRepresentation = NonNullable<StylingReference["representation"]>
 
+export const STYLING_CATALOG_LABELS = { zly: "ZLY 图库", posewear: "PoseWear 图库", builtin: "内置 CC0" } as const
+export type StylingCatalogSource = keyof typeof STYLING_CATALOG_LABELS
+type RemoteCatalogSource = Exclude<StylingCatalogSource, "builtin">
+
+export function catalogSourceForReference(catalogId?: string): StylingCatalogSource {
+  if (!catalogId || catalogId.startsWith("ZLY-")) return "zly"
+  return catalogId.startsWith("posewear-") ? "posewear" : "builtin"
+}
+
 export type StylingCatalogVariant = {
   id: string
   image: string
@@ -13,6 +22,8 @@ export type StylingCatalogVariant = {
   angleEn?: string
   poseGroup?: string
   representation?: PoseRepresentation
+  promptZh?: string
+  promptEn?: string
 }
 
 export type StylingCatalogEntry = {
@@ -112,15 +123,25 @@ export function stylingCatalogVariants(entry: StylingCatalogEntry, representatio
   return entry.role === "pose" ? entry.variants.filter((variant) => variant.representation === representation) : entry.variants
 }
 
+const GARMENT_COLLECTION_LABELS: Record<string, string> = {
+  "posewear-costume": "写实服装", "posewear-anime": "动画服装", "posewear-dynasties": "历代服饰",
+}
+
+export function catalogGarmentCollection(entry: StylingCatalogEntry) {
+  const collection = entry.collection || ""
+  return GARMENT_COLLECTION_LABELS[collection] ?? collection
+}
+
 export function filterCatalogEntries(
   entries: readonly StylingCatalogEntry[], role: StylingRole, representation: PoseRepresentation,
-  category = "", search = "",
+  category = "", search = "", garmentCollection = "",
 ): StylingCatalogEntry[] {
   const terms = search.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean)
   return entries.filter((entry) => {
     if (entry.role !== role || (category && entry.category !== category)) return false
+    if (role === "garment" && garmentCollection && catalogGarmentCollection(entry) !== garmentCollection) return false
     if (role === "pose" && !entry.variants.some((variant) => variant.representation === representation)) return false
-    const description = [entry.title, entry.category, entry.searchText].filter(Boolean).join(" ").toLocaleLowerCase()
+    const description = [entry.id, entry.title, entry.category, entry.searchText].filter(Boolean).join(" ").toLocaleLowerCase()
     return terms.every((term) => description.includes(term))
   })
 }
@@ -151,8 +172,8 @@ export function catalogReferencePrompts(entry: StylingCatalogEntry, variant: Sty
   const representationZh = variant.representation === "depth" ? "深度图" : variant.representation === "line" ? "姿势线稿" : ""
   const representationEn = variant.representation === "depth" ? "depth map" : variant.representation === "line" ? "pose sketch" : ""
   return {
-    promptZh: mergePrompt(entry.promptZh || entry.title, [angleZh, representationZh], false),
-    promptEn: mergePrompt(entry.promptEn || entry.title, [angleEn, representationEn], true),
+    promptZh: mergePrompt(variant.promptZh || entry.promptZh || entry.title, [angleZh, representationZh], false),
+    promptEn: mergePrompt(variant.promptEn || entry.promptEn || entry.title, [angleEn, representationEn], true),
   }
 }
 
@@ -203,6 +224,8 @@ export function readStylingCatalog(value: unknown): StylingCatalogEntry[] {
         angleEn: text(variant.angleEn),
         poseGroup: text(variant.poseGroup),
         representation: variant.representation === "line" || variant.representation === "depth" ? variant.representation : undefined,
+        promptZh: text(variant.promptZh),
+        promptEn: text(variant.promptEn),
       }]
     })
     if (!variants.length) return []
@@ -222,44 +245,53 @@ export function readStylingCatalog(value: unknown): StylingCatalogEntry[] {
   })
 }
 
-let poseWearCatalogRequest: Promise<PoseWearCatalogLoad> | null = null
-
-export type PoseWearCatalogLoad = {
+export type StylingCatalogLoad = {
   entries: StylingCatalogEntry[]
   available: boolean
   root: string
 }
 
-export async function loadPoseWearCatalog(): Promise<PoseWearCatalogLoad> {
-  if (!poseWearCatalogRequest) {
-    poseWearCatalogRequest = fetch("/api/styling/catalog", { credentials: "include" })
-      .then(async (response) => {
-        if (response.status === 401) throw new Error("登录已过期，请重新登录后打开 PoseWear 图库")
-        if (!response.ok) throw new Error(`PoseWear 图库读取失败（HTTP ${response.status}）`)
-        const data = record(await response.json())
-        return {
-          entries: readStylingCatalog(data),
-          available: data.available === true,
-          root: typeof data.root === "string" ? data.root : "",
-        }
-      })
-      .catch((failure) => {
-        poseWearCatalogRequest = null
-        throw failure
-      })
-  }
-  return poseWearCatalogRequest
+const catalogRequests = new Map<RemoteCatalogSource, Promise<StylingCatalogLoad>>()
+
+export function loadStylingCatalog(source: RemoteCatalogSource): Promise<StylingCatalogLoad> {
+  const cached = catalogRequests.get(source)
+  if (cached) return cached
+  const label = STYLING_CATALOG_LABELS[source]
+  const request = fetch(`/api/styling/catalog?source=${source}`, { credentials: "include" })
+    .then(async (response) => {
+      if (response.status === 401) throw new Error(`登录已过期，请重新登录后打开${label}`)
+      if (!response.ok) throw new Error(`${label}读取失败（HTTP ${response.status}）`)
+      const data = record(await response.json())
+      return {
+        entries: readStylingCatalog(data),
+        available: data.available === true,
+        root: typeof data.root === "string" ? data.root : "",
+      }
+    })
+    .catch((failure) => {
+      catalogRequests.delete(source)
+      throw failure
+    })
+  catalogRequests.set(source, request)
+  return request
 }
 
-export function resetPoseWearCatalogCache() {
-  poseWearCatalogRequest = null
+export function resetStylingCatalogCache() {
+  catalogRequests.clear()
 }
 
-/** 素材目录为空时的指引文案：区分「目录不存在」和「目录里没有可用素材」。 */
-export function catalogEmptyGuidance({ available, root }: { available: boolean; root: string }): string {
-  if (!available) {
-    const where = root ? `当前查找目录：${root}。` : ""
-    return `未找到 PoseWear 素材目录。${where}请确认素材库已就位，或将环境变量 ZLY_AI_VIDEO_STUDIO_STYLING_ASSETS_DIR 指向素材目录后重启工作台。`
-  }
-  return "PoseWear 素材目录暂无可用素材，请确认各图库的 catalog.csv 已就位后重试。"
+export async function loadStylingGenerationPrompt(variantId: string, signal: AbortSignal): Promise<string> {
+  const response = await fetch(`/api/styling/prompts/zly/${encodeURIComponent(variantId)}`, { credentials: "include", signal })
+  if (!response.ok) throw new Error(`出图提示词读取失败（HTTP ${response.status}）`)
+  const prompt = text(record(await response.json()).prompt)
+  if (!prompt) throw new Error("该图片暂无出图提示词")
+  return prompt
+}
+
+export function catalogEmptyGuidance(source: RemoteCatalogSource, { available, root }: Omit<StylingCatalogLoad, "entries">): string {
+  const label = STYLING_CATALOG_LABELS[source]
+  const files = source === "zly" ? "catalog.json 和 generation-plan.jsonl" : "各图库的 catalog.csv"
+  if (available) return `${label}暂无可用素材，请检查${files}和图片文件。`
+  const where = root ? `当前查找目录为 ${root}。` : ""
+  return `未找到${label}的素材清单。${where}请确认${files}已就位。图库根目录可用 ZLY_AI_VIDEO_STUDIO_STYLING_ASSETS_DIR 配置。`
 }

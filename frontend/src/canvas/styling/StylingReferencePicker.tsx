@@ -1,77 +1,110 @@
-import { Alert, Button, Empty, Input, Modal, Pagination, Segmented, Select, Spin } from "antd"
+import { Alert, Button, Collapse, Empty, Image, Input, Modal, Pagination, Segmented, Select, Spin, Typography } from "antd"
 import { Check, Search } from "lucide-react"
 import { useEffect, useMemo, useRef, useState } from "react"
 import {
-  catalogEmptyGuidance, catalogReferencePrompts, catalogVariantLabel, filterCatalogEntries, loadPoseWearCatalog,
-  POSE_REPRESENTATION_LABELS, stylingCatalog, stylingCatalogVariants,
-  type PoseRepresentation, type StylingCatalogEntry, type StylingCatalogSelection,
+  catalogEmptyGuidance, catalogGarmentCollection, catalogReferencePrompts, catalogSourceForReference,
+  catalogVariantLabel, filterCatalogEntries, loadStylingCatalog, loadStylingGenerationPrompt,
+  POSE_REPRESENTATION_LABELS, STYLING_CATALOG_LABELS, stylingCatalog, stylingCatalogVariants,
+  type PoseRepresentation, type StylingCatalogEntry, type StylingCatalogSelection, type StylingCatalogSource,
 } from "./reference-catalog"
 import { STYLING_ROLE_LABELS, type StylingRole } from "./styling-model"
 
 const CATALOG_PAGE_SIZE = 24
+const CATALOG_SOURCES = (Object.keys(STYLING_CATALOG_LABELS) as StylingCatalogSource[])
+  .map((value) => ({ value, label: STYLING_CATALOG_LABELS[value] }))
+const EMPTY_CHOICES: StylingCatalogSelection[] = []
+
+function GenerationPrompt({ variantId }: { variantId: string }) {
+  const [prompt, setPrompt] = useState("")
+  const [error, setError] = useState("")
+  useEffect(() => {
+    const controller = new AbortController()
+    void loadStylingGenerationPrompt(variantId, controller.signal).then(setPrompt).catch((failure) => {
+      if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : "出图提示词读取失败")
+    })
+    return () => controller.abort()
+  }, [variantId])
+  if (error) return <span role="alert">{error}</span>
+  if (!prompt) return <Spin size="small" />
+  return <Typography.Paragraph className="styling-catalog-prompt" copyable>{prompt}</Typography.Paragraph>
+}
 
 function selectionKey({ entry, variant }: StylingCatalogSelection) {
   return `${entry.id}:${variant.id}`
 }
 
-export default function StylingReferencePicker({ roles, multiple, initial, source = "builtin", language = "zh", onConfirm, onClose }: {
+export default function StylingReferencePicker({ roles, multiple, initial, language = "zh", onConfirm, onClose }: {
   roles: readonly StylingRole[]
   multiple: boolean
   initial?: { catalogId?: string; variantId?: string }
-  source?: "builtin" | "posewear"
   language?: "zh" | "en"
   onConfirm: (choices: StylingCatalogSelection[]) => Promise<void>
   onClose: () => void
 }) {
-  const builtin = source !== "posewear"
+  const initialSource = catalogSourceForReference(initial?.catalogId)
+  const [source, setSource] = useState<StylingCatalogSource>(initialSource)
+  const sourceLabel = STYLING_CATALOG_LABELS[source]
   const rolesKey = roles.join("|")
-  const [entries, setEntries] = useState<readonly StylingCatalogEntry[]>(builtin ? stylingCatalog : [])
+  const [entries, setEntries] = useState<readonly StylingCatalogEntry[]>(source === "builtin" ? stylingCatalog : [])
   const [availability, setAvailability] = useState({ available: true, root: "" })
-  const [loading, setLoading] = useState(!builtin)
-  const firstEntry = useMemo(() => entries.find((entry) => entry.id === initial?.catalogId && roles.includes(entry.role)),
-    [entries, initial?.catalogId, roles])
-  const [role, setRole] = useState(firstEntry?.role ?? roles[0])
-  const [representation, setRepresentation] = useState<PoseRepresentation>(
-    firstEntry?.variants.find((variant) => variant.id === initial?.variantId)?.representation ?? "line",
-  )
+  const [loading, setLoading] = useState(source !== "builtin")
+  const [role, setRole] = useState(roles[0])
+  const [representation, setRepresentation] = useState<PoseRepresentation>("line")
   const [query, setQuery] = useState("")
+  const [collection, setCollection] = useState("")
   const [category, setCategory] = useState("")
-  const [activeId, setActiveId] = useState<string | null>(firstEntry?.id ?? null)
-  const [variantId, setVariantId] = useState(initial?.variantId ?? "")
-  const [choices, setChoices] = useState<StylingCatalogSelection[]>([])
+  const [activeId, setActiveId] = useState<string | null>(null)
+  const [variantId, setVariantId] = useState("")
+  const [sourceChoices, setSourceChoices] = useState<Partial<Record<StylingCatalogSource, StylingCatalogSelection[]>>>({})
+  const choices = sourceChoices[source] ?? EMPTY_CHOICES
   const [page, setPage] = useState(1)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const listRef = useRef<HTMLDivElement>(null)
+  const initialApplied = useRef(false)
 
   useEffect(() => {
-    if (builtin) {
-      setEntries(stylingCatalog)
-      setLoading(false)
+    let cancelled = false
+    setLoading(source !== "builtin")
+    setError("")
+    const applyEntries = (items: readonly StylingCatalogEntry[]) => {
+      setEntries(items)
+      if (source === initialSource && !initialApplied.current && initial?.catalogId) {
+        initialApplied.current = true
+        const first = items.find((entry) => entry.id === initial.catalogId && roles.includes(entry.role))
+        if (!first) return
+        const view = first.variants.find((variant) => variant.id === initial.variantId) ?? first.variants[0]
+        const nextRepresentation = view?.representation ?? "line"
+        const index = filterCatalogEntries(items, first.role, nextRepresentation).findIndex((entry) => entry.id === first.id)
+        setRole(first.role)
+        setRepresentation(nextRepresentation)
+        setActiveId(first.id)
+        setVariantId(view?.id ?? "")
+        setPage(Math.floor(Math.max(index, 0) / CATALOG_PAGE_SIZE) + 1)
+      }
+    }
+    if (source === "builtin") {
+      applyEntries(stylingCatalog)
       return
     }
-    let cancelled = false
-    setLoading(true)
-    setError("")
-    void loadPoseWearCatalog().then(({ entries: items, available, root }) => {
+    void loadStylingCatalog(source).then(({ entries: items, available, root }) => {
       if (cancelled) return
-      setEntries(items)
       setAvailability({ available, root })
-      const first = items.find((entry) => entry.id === initial?.catalogId && roles.includes(entry.role))
-      if (first) {
-        setRole(first.role)
-        setActiveId(first.id)
-        setVariantId(first.variants.find((variant) => variant.id === initial?.variantId)?.id ?? first.variants[0]?.id ?? "")
-      }
+      applyEntries(items)
     }).catch((failure) => {
-      if (!cancelled) setError(failure instanceof Error ? failure.message : "PoseWear 图库读取失败")
+      if (!cancelled) setError(failure instanceof Error ? failure.message : sourceLabel + "读取失败")
     }).finally(() => {
       if (!cancelled) setLoading(false)
     })
     return () => { cancelled = true }
-  }, [builtin, initial?.catalogId, initial?.variantId, rolesKey])
+  }, [source, sourceLabel, initialSource, initial?.catalogId, initial?.variantId, rolesKey])
 
-  const roleEntries = useMemo(() => filterCatalogEntries(entries, role, representation), [entries, role, representation])
+  const collections = useMemo(() => role === "garment"
+    ? [...new Set(entries.filter((entry) => entry.role === role).map(catalogGarmentCollection).filter(Boolean))]
+    : [], [entries, role])
+  const activeCollection = collections.includes(collection) ? collection : ""
+  const roleEntries = useMemo(() => filterCatalogEntries(entries, role, representation, "", "", activeCollection),
+    [entries, role, representation, activeCollection])
   const categories = useMemo(() => {
     const counts = new Map<string, number>()
     for (const entry of roleEntries) {
@@ -79,10 +112,9 @@ export default function StylingReferencePicker({ roles, multiple, initial, sourc
     }
     return [...counts].map(([value, count]) => ({ value, count }))
   }, [roleEntries])
-  const filtered = useMemo(
-    () => filterCatalogEntries(entries, role, representation, category, query),
-    [entries, role, representation, category, query],
-  )
+  const activeCategory = categories.some(({ value }) => value === category) ? category : ""
+  const filtered = useMemo(() => filterCatalogEntries(roleEntries, role, representation, activeCategory, query),
+    [roleEntries, role, representation, activeCategory, query])
   const viewCount = useMemo(() => role === "pose"
     ? filtered.reduce((count, entry) => count + stylingCatalogVariants(entry, representation).length, 0)
     : 0, [filtered, representation, role])
@@ -96,23 +128,26 @@ export default function StylingReferencePicker({ roles, multiple, initial, sourc
   const chosenVariants = useMemo(() => new Set(choices.map(selectionKey)), [choices])
   const selected = current ? chosenVariants.has(selectionKey(current)) : false
 
-  useEffect(() => { if (listRef.current) listRef.current.scrollTop = 0 }, [page, role, query, category, representation])
+  useEffect(() => { if (listRef.current) listRef.current.scrollTop = 0 }, [source, page, role, query, category, collection, representation])
 
-  useEffect(() => {
-    if (!entries.length) return
-    if (!entries.some((entry) => entry.role === role)) {
-      const nextRole = roles.find((item) => entries.some((entry) => entry.role === item))
-      if (nextRole) setRole(nextRole)
-    }
-  }, [entries, role, rolesKey])
+  const setChoices = (update: (previous: StylingCatalogSelection[]) => StylingCatalogSelection[]) =>
+    setSourceChoices((previous) => ({ ...previous, [source]: update(previous[source] ?? EMPTY_CHOICES) }))
+
+  const changeSource = (next: StylingCatalogSource) => {
+    setSource(next)
+    setEntries(next === "builtin" ? stylingCatalog : [])
+    setLoading(next !== "builtin")
+    setError("")
+    setActiveId(null)
+    setVariantId("")
+    setPage(1)
+  }
 
   const selectEntry = (entry: StylingCatalogEntry) => {
     setActiveId(entry.id)
     setVariantId(stylingCatalogVariants(entry, representation)[0]?.id ?? "")
   }
 
-  // 借鉴 PoseWear 原站交互：多选模式下点卡片直接勾选/取消；同一素材想换机位
-  // 再用右侧详情的「加入待选」补加其他视图。
   const toggleEntry = (entry: StylingCatalogEntry) => {
     const defaultVariant = stylingCatalogVariants(entry, representation)[0]
     if (!defaultVariant) return
@@ -153,7 +188,7 @@ export default function StylingReferencePicker({ roles, multiple, initial, sourc
     }
   }
 
-  const statusText = loading ? "正在读取 PoseWear 图库…" : role === "pose"
+  const statusText = loading ? `正在读取${sourceLabel}…` : role === "pose"
     ? `${filtered.length} 个姿势 · ${viewCount} 张${POSE_REPRESENTATION_LABELS[representation]}`
     : `${filtered.length} 项素材`
 
@@ -170,11 +205,13 @@ export default function StylingReferencePicker({ roles, multiple, initial, sourc
     footer={null}
   >
     {error && <Alert type="error" showIcon title={error} style={{ marginBottom: 10 }} />}
-    {!builtin && !loading && !error && entries.length === 0 && (
-      <Alert type="warning" showIcon title={catalogEmptyGuidance(availability)} style={{ marginBottom: 10 }} />
+    {source !== "builtin" && !loading && !error && entries.length === 0 && (
+      <Alert type="warning" showIcon title={catalogEmptyGuidance(source, availability)} style={{ marginBottom: 10 }} />
     )}
     <header className="styling-catalog-header">
-      <strong>{source === "posewear" ? "PoseWear 素材库" : roles.length === 1 ? `选择${STYLING_ROLE_LABELS[role]}参考` : "参考图库"}</strong>
+      <strong>{roles.length === 1 ? `选择${STYLING_ROLE_LABELS[role]}参考` : "参考图库"}</strong>
+      <Segmented<StylingCatalogSource> aria-label="图库来源" size="small" value={source}
+        options={CATALOG_SOURCES} disabled={busy} onChange={changeSource} />
       <Input autoFocus allowClear placeholder="搜索名称、分类或描述" prefix={<Search size={15} />} value={query}
         aria-label="搜索参考图库" onChange={(event) => { setQuery(event.target.value); setPage(1) }} />
       <Button type="primary" loading={busy} disabled={loading || (!current && !choices.length)} onClick={() => void confirm()}>
@@ -186,8 +223,11 @@ export default function StylingReferencePicker({ roles, multiple, initial, sourc
         aria-label="素材类型"
         value={role}
         options={roles.map((item) => ({ value: item, label: STYLING_ROLE_LABELS[item] }))}
-        onChange={(value) => { setRole(value); setCategory(""); setActiveId(null); setVariantId(""); setPage(1) }}
+        onChange={(value) => { setRole(value); setCollection(""); setCategory(""); setActiveId(null); setVariantId(""); setPage(1) }}
       />}
+      {collections.length > 1 && <Segmented<string> aria-label="服装系列" value={activeCollection}
+        options={[{ value: "", label: "全部服装" }, ...collections.map((value) => ({ value, label: value }))]}
+        onChange={(value) => { setCollection(value); setCategory(""); setActiveId(null); setVariantId(""); setPage(1) }} />}
       {role === "pose" && <Segmented<PoseRepresentation>
         aria-label="姿势图种"
         value={representation}
@@ -197,18 +237,18 @@ export default function StylingReferencePicker({ roles, multiple, initial, sourc
       <span className="styling-catalog-count" role="status">{statusText}</span>
     </div>
     {categories.length > 1 && <div className="styling-catalog-chips" aria-label="素材分类">
-      <Button size="small" className={`styling-catalog-chip${category === "" ? " is-active" : ""}`}
-        aria-pressed={category === ""} onClick={() => { setCategory(""); setPage(1) }}>
+      <Button size="small" className={`styling-catalog-chip${activeCategory === "" ? " is-active" : ""}`}
+        aria-pressed={activeCategory === ""} onClick={() => { setCategory(""); setPage(1) }}>
         全部<span className="styling-catalog-chip-count">{roleEntries.length}</span>
       </Button>
       {categories.map(({ value, count }) => <Button size="small" key={value}
-        className={`styling-catalog-chip${category === value ? " is-active" : ""}`}
-        aria-pressed={category === value}
-        onClick={() => { setCategory(category === value ? "" : value); setPage(1) }}>
+        className={`styling-catalog-chip${activeCategory === value ? " is-active" : ""}`}
+        aria-pressed={activeCategory === value}
+        onClick={() => { setCategory(activeCategory === value ? "" : value); setPage(1) }}>
         {value}<span className="styling-catalog-chip-count">{count}</span>
       </Button>)}
     </div>}
-    {loading ? <div className="styling-catalog-loading"><Spin /><span>正在读取 PoseWear 图库…</span></div>
+    {loading ? <div className="styling-catalog-loading"><Spin /><span>{statusText}</span></div>
       : current ? <div className="styling-catalog-content">
       <div className="styling-catalog-results">
         <div className="styling-catalog-list" ref={listRef}>
@@ -220,7 +260,7 @@ export default function StylingReferencePicker({ roles, multiple, initial, sourc
               key={entry.id}
               type="text"
               className={`styling-catalog-card${isActive ? " is-active" : ""}`}
-              aria-pressed={isActive}
+              aria-pressed={multiple ? isChosen : isActive}
               onClick={() => (multiple ? toggleEntry(entry) : selectEntry(entry))}
             >
               <span className="styling-catalog-thumb">
@@ -237,7 +277,9 @@ export default function StylingReferencePicker({ roles, multiple, initial, sourc
           onChange={(next) => { setPage(next); setActiveId(null); setVariantId("") }} />}
       </div>
       <div className="styling-catalog-detail">
-        <img className="styling-catalog-preview" src={current.variant.thumbnail} alt={current.entry.title} referrerPolicy="no-referrer" />
+        <Image className="styling-catalog-preview" width="100%" src={current.variant.thumbnail}
+          alt={`查看${current.entry.title}原图`}
+          preview={{ src: current.variant.image }} referrerPolicy="no-referrer" />
         <strong>{current.entry.title}</strong>
         {current.entry.category && <span className="styling-catalog-detail-tag">{current.entry.category}</span>}
         {variants.length > 1 && <Select
@@ -248,7 +290,11 @@ export default function StylingReferencePicker({ roles, multiple, initial, sourc
           onChange={setVariantId}
         />}
         {currentPrompt && <p className="styling-catalog-prompt">{currentPrompt}</p>}
-        <a href={current.entry.sourceUrl} target="_blank" rel="noreferrer">{current.entry.source}</a>
+        {current.entry.sourceUrl && <a href={current.entry.sourceUrl} target="_blank" rel="noreferrer">{current.entry.source}</a>}
+        {source === "zly" && <Collapse ghost size="small" items={[{
+          key: "generation-prompt", label: "出图提示词",
+          children: <GenerationPrompt key={current.variant.id} variantId={current.variant.id} />,
+        }]} />}
         {multiple && <Button size="small" block disabled={Boolean(selected) || busy}
           icon={selected ? <Check size={14} /> : undefined}
           onClick={() => setChoices((previous) => [...previous, current])}

@@ -24,6 +24,7 @@ from .cloud_video.dashscope import (
 from .cloud_video.dashscope_pixverse import PIXVERSE_I2V_MODELS, PIXVERSE_V56_I2V
 from .cloud_video.dashscope_profiles import DASHSCOPE_VIDEO_PROFILES, DashScopeVideoProfile
 from .grs_catalog import (
+    GRS_GPT_IMAGE_26_HIGH_RES_MODELS,
     GRS_PROFILE_GPT_IMAGE_2,
     GRS_PROFILE_GPT_IMAGE_2_VIP,
     GRS_PROFILE_GPT_IMAGE_2_5,
@@ -333,9 +334,14 @@ def grs_option_schema(
             unit="px", ui_control="input-number", ui_visible_when={"resolution": "CUSTOM"},
         )
     if profile == GRS_PROFILE_GPT_IMAGE_2_5_VIP:
-        quality_enum = [item for item in (quality_options or GPT_IMAGE_25_FLARE_QUALITY) if item]
+        if provider_model in GRS_GPT_IMAGE_26_HIGH_RES_MODELS:
+            quality_enum = ["auto", "low", "medium", "high"]
+            quality_default = "auto"
+        else:
+            quality_enum = [item for item in (quality_options or GPT_IMAGE_25_FLARE_QUALITY) if item]
+            quality_default = default_quality or GPT_IMAGE_25_FLARE_DEFAULT_QUALITY
         properties["quality"] = option(
-            "画质", "string", default_quality or GPT_IMAGE_25_FLARE_DEFAULT_QUALITY, group="advanced",
+            "画质", "string", quality_default, group="advanced",
             enum=quality_enum, ui_control="select",
         )
     return {"type": "object", "properties": properties}

@@ -1,5 +1,23 @@
 # ZLY AI Video Studio 架构快照
 
+## 2026-12-01 GRS GPT Image 2.6 Flare 与 Sunburst 分辨率
+
+- GRS 的 `/v1/models` 清单用于发现模型 ID。此前工作台按名称家族推断，将 `gpt-image-2.6-flare` 和 `gpt-image-2.6-sunburst` 归入 1K。两款型号的官方规格包含 1K、2K、4K，并通过 `aspectRatio` 接收对应像素尺寸。[GRS 模型目录](https://grsai.ai/zh/models) · [GRS 接口文档](https://qmy27nhsd9.apifox.cn/452409160e0)
+- `grs_catalog.py` 按精确型号匹配既有 `gpt_image_2_5_vip` 能力档，管理端显示「GPT Image 高画质（1K/2K/4K）」。`workflow_registry.py` 复用高分辨率映射表，默认 1K，画质为「更多设置」中的 `auto`、`low`、`medium`、`high`，默认 `auto`。16:9 的 2K 与 4K 分别提交 `2048x1152` 与 `3840x2160`。
+- `storage.py` 启动时幂等更新两款型号中沿用默认 1K 档的旧行。已有显示名、独立描述、显式分辨率、启用状态、顺序、默认模型和上游标价照常读取。任务沿用原 `workflow_id` 和参数快照。SQLite 和 MySQL 使用同一更新，沿用既有表与接口。
+- 验证运行 `python -X utf8 -m pytest backend/tests -q`（2,384 项通过、1 项跳过）和 `pnpm --dir frontend build`（1,176 项前端测试通过、构建成功）。`backend/tests/test_grs_platform_models.py` 覆盖拉取、导入、旧目录升级、参数分层和 2K/4K 像素映射。5173 桌面端使用隔离目录核对两款模型的能力档和分辨率选择。
+- 回滚可还原本节所列代码和测试。需要恢复旧目录行为时，可将升级前属于默认 1K 档的两行 `profile` 改回 `gpt_image_2_5`。原工作流标识和其他目录配置可直接保留。
+
+## 2026-11-30 ZLY 造型图库默认接入
+
+- 为造型工作台和普通画布生成节点统一接入新素材。图库选择器默认打开 ZLY 图库，顶部可切换 PoseWear 图库与内置 CC0 图库。替换已保存的图库参考时按编号打开其所属图库，并定位到原素材和机位。
+- 素材沿用 `settings.styling_assets_dir`。ZLY 数据位于其 `zly-styling-library/` 子目录，由 `catalog.json` 确定已生成的条目和视图，`generation-plan.jsonl` 按视图编号提供中英文参考描述和原始出图提示词。首批 5,394 个条目、7,762 个视图。服装保留写实、动画、历代服饰系列和原分类，姿势线稿与深度图沿用同素材同机位合组。Docker 从既有只读素材挂载读取该目录。
+- 已登录客户端使用 `GET /api/styling/catalog?source=zly` 获取新目录，`source=posewear` 与省略参数继续读取原 PoseWear 目录。两套目录按清单文件变更分别缓存，支持 ETag。完整出图提示词由 `GET /api/styling/prompts/zly/{variant_id}` 按需读取。原图和缩略图复用 `/api/styling/assets/{library}/{relative}`，ZLY 限定在图库的 `images/` 与 `thumbnails/`。
+- 选图复用 `/api/canvas/media` 保存到站内媒体，被选机位的中英文描述进入造型方案和发送提示词。保存的旧参考继续通过站内媒体读取，图库切换与待选状态在选择器内处理。
+- 受影响文件为 `backend/app/styling_assets.py`、`frontend/src/canvas/styling/{reference-catalog.ts,StylingReferencePicker.tsx,StylingWorkbench.tsx}`，定向回归位于 `backend/tests/test_styling_assets.py` 与 `frontend/src/canvas/styling/reference-catalog.test.ts`。
+- 验证运行 `python -X utf8 -m pytest backend/tests -q` 与 `pnpm --dir frontend build`。5173 桌面验证默认来源、原分类、来源切换、预览原图、出图提示词、选图与中英文发送描述。
+- 临时回查原图库可在选择器顶部切换。代码回滚还原本节所列文件增量，两套宿主机素材和画布中已保存的引用可继续保留。
+
 ## 2026-11-29 企业级 BYOK（自带 API Key）：LLM 与云端视频可切换企业自有 Key 且不扣积分
 
 - 变更原因：平台 LLM 与云端视频此前全部使用平台配置的供应商 Key，上游成本与额度由平台承担；企业客户需要用自有 Key 承担上游成本。新增按（企业, 渠道）配置的企业 BYOK：开关开启且 Key 齐备时，该企业成员的 LLM 调用与云端视频任务改走企业 Key 且**不扣积分**；其余情况行为与旧版完全一致（默认关闭）。

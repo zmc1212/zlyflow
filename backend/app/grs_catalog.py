@@ -10,6 +10,7 @@ GRS_PROFILE_GPT_IMAGE_2_5 = "gpt_image_2_5"
 GRS_PROFILE_GPT_IMAGE_2_5_VIP = "gpt_image_2_5_vip"
 GRS_PROFILE_NANO_BANANA = "nano_banana"
 GRS_PROFILE_NANO_BANANA_2 = "nano_banana_2"
+GRS_GPT_IMAGE_26_HIGH_RES_MODELS = ("gpt-image-2.6-flare", "gpt-image-2.6-sunburst")
 GRS_PROFILES = (
     GRS_PROFILE_GPT_IMAGE_2,
     GRS_PROFILE_GPT_IMAGE_2_VIP,
@@ -25,7 +26,7 @@ PROFILE_LABELS = {
     GRS_PROFILE_GPT_IMAGE_2: "GPT Image 2（1K）",
     GRS_PROFILE_GPT_IMAGE_2_VIP: "GPT Image 2 VIP（1K/2K/4K/自定义）",
     GRS_PROFILE_GPT_IMAGE_2_5: "GPT Image 2.5（1K）",
-    GRS_PROFILE_GPT_IMAGE_2_5_VIP: "GPT Image 2.5 高画质（1K/2K/4K）",
+    GRS_PROFILE_GPT_IMAGE_2_5_VIP: "GPT Image 高画质（1K/2K/4K）",
     GRS_PROFILE_NANO_BANANA: "Nano Banana（1K/2K/4K）",
     GRS_PROFILE_NANO_BANANA_2: "Nano Banana 2（含超长画幅）",
 }
@@ -300,16 +301,17 @@ def title_from_model_id(provider_model: str) -> str:
 def platform_entry(provider_model: str) -> dict[str, Any]:
     """平台 /v1/models 的模型 ID → 目录条目。
 
-    命中内置表时沿用内置的能力档、分辨率与画质参数（平台接口不提供这些字段）；
+    命中内置表或已核验的模型 ID 时沿用对应能力档（平台接口不提供这些字段）；
     未命中时按家族推断能力档，并标记 profile_source 让管理员在界面上确认。
     """
     value = validate_provider_model(provider_model)
     builtin = builtin_entry(provider_model=value)
     if builtin is not None:
         return {**builtin, "profile_source": "builtin"}
-    profile = guess_profile(value)
+    verified = value in GRS_GPT_IMAGE_26_HIGH_RES_MODELS
+    profile = GRS_PROFILE_GPT_IMAGE_2_5_VIP if verified else guess_profile(value)
     record = catalog_record(
         {"provider_model": value, "display_name": title_from_model_id(value), "profile": profile, "sort_order": 300},
         builtin=False,
     )
-    return {**record, "profile_source": "guess"}
+    return {**record, "profile_source": "builtin" if verified else "guess"}

@@ -14,10 +14,13 @@ from typing import Any
 from urllib.parse import quote
 
 from .grs_catalog import (
-
+    GRS_GPT_IMAGE_26_HIGH_RES_MODELS,
+    GRS_PROFILE_GPT_IMAGE_2_5,
+    GRS_PROFILE_GPT_IMAGE_2_5_VIP,
     builtin_catalog_records,
     builtin_entry,
     catalog_record,
+    model_description,
     split_model_list,
     validate_provider_model,
     workflow_id_for,
@@ -884,6 +887,7 @@ class JobStore:
             (self.DIRECTOR_OPERATIONS_MIGRATION, now()),
         )
         self._ensure_grs_image_models(connection)
+        self._repair_gpt_image_26_profiles(connection)
         self._seed_credit_price_rules(connection)
 
     def _seed_credit_price_rules(self, connection: DbConnection) -> None:
@@ -1311,6 +1315,20 @@ class JobStore:
         connection.execute(
             "INSERT OR IGNORE INTO schema_migrations(name, applied_at) VALUES (?, ?)",
             (self.GRS_CATALOG_MIGRATION, timestamp),
+        )
+
+    def _repair_gpt_image_26_profiles(self, connection: DbConnection) -> None:
+        """纠正曾按型号家族导入的 1K 档，保留显式配置的分辨率和描述。"""
+        placeholders = ", ".join("?" for _ in GRS_GPT_IMAGE_26_HIGH_RES_MODELS)
+        connection.execute(
+            f"""UPDATE grs_image_models
+            SET profile = ?, description = CASE WHEN description = ? THEN '' ELSE description END,
+                updated_at = ?
+            WHERE profile = ? AND resolutions_json IS NULL AND provider_model IN ({placeholders})""",
+            (
+                GRS_PROFILE_GPT_IMAGE_2_5_VIP, model_description(GRS_PROFILE_GPT_IMAGE_2_5), now(),
+                GRS_PROFILE_GPT_IMAGE_2_5, *GRS_GPT_IMAGE_26_HIGH_RES_MODELS,
+            ),
         )
 
     def _insert_grs_image_model(
