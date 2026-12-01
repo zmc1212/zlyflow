@@ -235,6 +235,7 @@ docs/design-ref-director/live-flow-20261103/workshop-queued.png
 !backend/tests/test_director_compact_script.py
 !backend/tests/test_storyboard_image_resume.py
 !backend/tests/test_media_studio_db_isolation.py
+!backend/tests/test_openai_image_provider.py
 
 !docs/design-ref-director/script-episodes-20261103/
 
