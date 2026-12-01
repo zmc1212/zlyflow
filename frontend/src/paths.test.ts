@@ -100,4 +100,17 @@ describe("guest browsing and sign-in return", () => {
       expect(loginRedirectFrom({ from: { pathname } })).toBe(PATHS.generateVideo)
     }
   })
+
+  it("uses the account's last generate type as the fallback destination", () => {
+    const auth = { ...guest, authenticated: true, csrf_token: "csrf", user: {
+      id: "u", username: "worker", display_name: "员工", role: "employee" as const,
+      is_active: true, must_change_password: false, created_at: "", updated_at: "",
+    } }
+    expect(loginRedirectFrom(null, PATHS.generateImage)).toBe(PATHS.generateImage)
+    expect(loginRedirectFrom({ from: { pathname: PATHS.login } }, PATHS.generateImage)).toBe(PATHS.generateImage)
+    // 显式返回地址始终优先于习惯落点。
+    expect(loginRedirectFrom({ from: { pathname: PATHS.assets } }, PATHS.generateImage)).toBe(PATHS.assets)
+    expect(resolveAuthRedirect(auth, location(PATHS.login), PATHS.generateImage)?.to).toBe(PATHS.generateImage)
+    expect(resolveAuthRedirect(auth, location(PATHS.adminAccounts), PATHS.generateImage)?.to).toBe(PATHS.generateImage)
+  })
 })

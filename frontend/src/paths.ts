@@ -258,11 +258,11 @@ function isSafeInternalPath(pathname: string) {
   return pathname.startsWith("/") && !pathname.startsWith("//")
 }
 
-export function loginRedirectFrom(state: unknown): string {
+export function loginRedirectFrom(state: unknown, fallback: string = PATHS.generateVideo): string {
   const from = (state as LoginRedirectState | null)?.from
   const pathname = from?.pathname
   if (!pathname || !isSafeInternalPath(pathname) || isAuthScreenPath(pathname)) {
-    return PATHS.generateVideo
+    return fallback
   }
   return `${pathname}${from.search ?? ""}${from.hash ?? ""}`
 }
@@ -274,6 +274,7 @@ export function locationFromState(location: Pick<Location, "pathname" | "search"
 export function resolveAuthRedirect(
   auth: AuthStatus,
   location: Pick<Location, "pathname" | "search" | "hash" | "state">,
+  defaultGeneratePath: string = PATHS.generateVideo,
 ): { to: string; state?: LoginRedirectState } | null {
   const { pathname } = location
   const fromState = locationFromState(location)
@@ -288,10 +289,10 @@ export function resolveAuthRedirect(
     return pathname === PATHS.password ? null : { to: PATHS.password, state: fromState }
   }
   if (isAuthScreenPath(pathname)) {
-    return { to: loginRedirectFrom(location.state) }
+    return { to: loginRedirectFrom(location.state, defaultGeneratePath) }
   }
   if (isAdminPath(pathname) && auth.user.role === "employee") {
-    return { to: PATHS.generateVideo }
+    return { to: defaultGeneratePath }
   }
   return null
 }

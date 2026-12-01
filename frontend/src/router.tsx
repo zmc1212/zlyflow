@@ -4,6 +4,7 @@ import AdminSettings from "./admin/AdminSettings"
 import type { AuthStatus } from "./api"
 import { CenteredStatus, CredentialScreen, PasswordChangeScreen } from "./auth/AuthScreens"
 import LoginModal from "./auth/LoginModal"
+import { initialGeneratePath } from "./generation/initial-route"
 import {
   DIRECTOR2_REDIRECT_ROUTE_PATHS,
   director2RedirectTarget,
@@ -62,6 +63,8 @@ export function AppRoutes({
   const studioSession = auth.authenticated && auth.user && auth.csrf_token && !auth.setup_required && !auth.user.must_change_password
     ? { user: auth.user, csrfToken: auth.csrf_token }
     : null
+  // 登录后没有显式返回地址时，按该账号最近使用的图片/视频落点；无记录仍是视频。
+  const defaultGeneratePath = initialGeneratePath(studioSession?.user.id)
 
   const requestLogin = (target?: string) => setLoginTarget(target || `${location.pathname}${location.search}${location.hash}`)
   const closeLogin = () => {
@@ -72,7 +75,8 @@ export function AppRoutes({
     }
   }
   const finishLogin = (nextAuth: AuthStatus) => {
-    const destination = loginTarget ?? loginRedirectFrom(location.state)
+    const fallback = initialGeneratePath(nextAuth.user?.id)
+    const destination = loginTarget ?? loginRedirectFrom(location.state, fallback)
     setLoginTarget(null)
     onAuthenticated(nextAuth)
     if (location.pathname === PATHS.login || loginTarget) navigate(destination, { replace: location.pathname === PATHS.login })
@@ -109,7 +113,7 @@ export function AppRoutes({
           )
         }
       />
-      <Route path={PATHS.home} element={<Navigate to={PATHS.generateVideo} replace />} />
+      <Route path={PATHS.home} element={<Navigate to={defaultGeneratePath} replace />} />
       <Route path={PATHS.mcp} element={studioSession ? <Suspense fallback={<CenteredStatus label="正在加载 MCP 连接" />}><McpPage user={studioSession.user} csrfToken={studioSession.csrfToken} onLogout={onLogout} logoutPending={logoutPending} /></Suspense> : <Navigate to={PATHS.login} replace />} />
       <Route path={PATHS.mcpAuthorize} element={studioSession ? <Suspense fallback={<CenteredStatus label="正在读取授权请求" />}><McpAuthorizePage user={studioSession.user} csrfToken={studioSession.csrfToken} /></Suspense> : <Navigate to={PATHS.login} replace />} />
       {DIRECTOR2_REDIRECT_ROUTE_PATHS.map((path) => (
@@ -150,7 +154,7 @@ export function AppRoutes({
           <Route key={path} path={path} element={<></>} />
         ))}
       </Route>
-      <Route path="*" element={<Navigate to={PATHS.generateVideo} replace />} />
+      <Route path="*" element={<Navigate to={defaultGeneratePath} replace />} />
     </Routes>
   )}</>
 }

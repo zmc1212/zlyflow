@@ -13,6 +13,7 @@ import { submitBlockReason as resolveSubmitBlockReason } from "./generation/subm
 import { apiErrorMessage, jsonMutation, notifyUnauthorized, requestJson, User } from "./api"
 import { PROMPT_INPUT_MAX_ROWS } from "./prompt-autosize"
 import { generateJobPath, isDirectorLegacyStudioPath, isGuestStudioPath, musicChatPath, parseGeneratePath, parseMusicPath, PATHS, studioWorkspaceFromPath, type GenerateMediaType } from "./paths"
+import { rememberGenerateMedia } from "./generation/initial-route"
 import { musicReadOnlyScope } from "./music/music-library"
 import { CreditDrawer } from "./credits/CreditDrawer"
 import { formatCredits, type CreditAccount, type CreditEstimate, type WorkflowBilling } from "./credits/credits"
@@ -829,6 +830,10 @@ export default function App({
   }
   if (workspaceView === "director") lastDirectorPathRef.current = location.pathname
   const mediaType: GenerateMediaType = generateRoute?.mediaType ?? lastMediaTypeRef.current
+  // 记住当前账号最近使用的生成类型，供下次从根路径或登录页进入时选择落点。
+  useEffect(() => {
+    rememberGenerateMedia(user?.id, mediaType)
+  }, [user?.id, mediaType])
   const headerUsesGrs = mediaType === "image" && (workspaceView === "generate" || workspaceView === "assets")
   const selectedJobId = workspaceView === "generate" ? generateRoute?.jobId : undefined
   const [workflowId, setWorkflowId] = useState(DEFAULT_VIDEO_WORKFLOW)

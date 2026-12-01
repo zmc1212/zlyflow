@@ -3,6 +3,7 @@ import { useEffect } from "react"
 import { Navigate, useLocation } from "react-router-dom"
 import { AuthStatus, jsonMutation, requestJson, setUnauthorizedHandler } from "./api"
 import { CenteredStatus } from "./auth/AuthScreens"
+import { initialGeneratePath } from "./generation/initial-route"
 import { PATHS, resolveAuthRedirect } from "./paths"
 import { AppRoutes } from "./router"
 
@@ -40,7 +41,7 @@ export default function Root() {
   const auth = authQuery.data
   if (!auth) return <CenteredStatus label="工作台未返回登录状态" />
 
-  const redirect = resolveAuthRedirect(auth, location)
+  const redirect = resolveAuthRedirect(auth, location, initialGeneratePath(auth.user?.id))
   if (redirect) return <Navigate to={redirect.to} replace state={redirect.state} />
 
   return <AppRoutes

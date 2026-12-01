@@ -8,6 +8,17 @@
 - 使用 `bash -n deploy-server-image.sh` 检查语法。在隔离 MySQL 环境复用已初始化数据卷，分别验证错误凭据得到 `1045`、正确凭据通过预检。在服务器使用 `curl -fsS http://127.0.0.1:18189/api/health` 验证部署。
 - 回滚时恢复上一版 `deploy-server-image.sh`。继续使用服务器现有的 `.env` 和数据卷。
 
+## 2026-12-01 按账号记忆生成类型作为初始路由
+
+- 变更原因：站点根路径与登录后兜底一直固定跳 `/generate/video`，长期只做图片生成的账号每次都要手动切页。
+- 存储：前端 `generation/initial-route.ts` 用 `localStorage` 键 `zly-last-generate-media:<user_id>` 记录 `image`/`video`，按账号隔离；只存在本机浏览器，不落库、不跨设备。无记录、值非法、`localStorage` 被禁用或隐私模式均降级为视频。
+- 写入：`App.tsx` 在 `mediaType` 或当前账号变化时调用 `rememberGenerateMedia(user.id, mediaType)`；进入生成页、切换图片/视频、打开某类型任务都会更新为最近使用。
+- 读取：`router.tsx` 的 `/` 与 404 通配改为 `initialGeneratePath(当前登录账号)`；已登录访问 `/login` 由 `resolveAuthRedirect` 的兜底参数处理；登录弹窗 `finishLogin` 在无显式 target 时使用同一落点。显式 `from`/`target` 始终优先；员工访问管理区被拦截时也回落到该落点；游客与退出登录后仍默认视频。
+- 受影响文件：`frontend/src/generation/initial-route.ts`、`initial-route.test.ts`、`frontend/src/paths.ts`、`paths.test.ts`、`frontend/src/router.tsx`、`frontend/src/Root.tsx`、`frontend/src/App.tsx`。
+- 兼容性：老账号无记录时行为与现在一致（视频）；深链、任务地址、登录回跳不受影响；不改后端与数据库。
+- 验证：前端 164 个测试文件 / 1,181 项通过，`pnpm --dir frontend build` 通过；5173 实查无记录进 `/` 落 `/generate/video`，进入图片页后回 `/` 落 `/generate/image`，已登录访问 `/login` 也回图片页，改看视频后回 `/` 落 `/generate/video`。
+- 回滚：删除 `initial-route.ts` 及其调用，把 `/`、404、登录兜底改回 `PATHS.generateVideo` 即可；残留的 localStorage 键无副作用。
+
 ## 2026-12-01 OpenAI 生图接入 /images/edits（参考图）
 
 - 变更原因：官方 `POST /images/generations` 只接收文本提示词，用户带参考图实测后误以为 OpenAI 通道支持参考图（实际是 GRS `grs-gpt-image-2.5` 任务）。官方另有 `POST /images/edits`（multipart），现在 OpenAI 工作流按是否上传参考图自动选接口：没传走 generations，传了走 edits。
