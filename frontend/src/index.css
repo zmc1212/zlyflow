@@ -1780,8 +1780,9 @@ button:not(:disabled),
 }
 #studio-composer .studio-generate-submit.ant-btn:disabled { background: var(--studio-hover); color: var(--studio-text-muted); }
 #studio-composer .studio-generate-submit svg { color: inherit; }
-/* 提交区说明与告警：统一用语义色随主题切换，浅色主题下不再出现浅琥珀色压白底的不可读文字。 */
-#studio-composer .studio-composer-hint {
+/* 提交区说明与告警：统一用语义色随主题切换，浅色主题下不再出现浅琥珀色压白底的不可读文字。
+   只作用于段落说明，避免覆盖工作流名旁的 .studio-composer-hint 徽标（会被撑高并下移 12px）。 */
+#studio-composer p.studio-composer-hint {
   margin-top: 12px;
   color: var(--studio-text-muted);
   font-size: 12px;
