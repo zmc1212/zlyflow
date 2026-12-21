@@ -13,7 +13,7 @@ from .llm_client import (
 )
 from .llm_provider import is_local_base_url, model_supports_vision
 from .storage import JobStore, now
-from .vision_runtime import overlay_vlm_credentials, resolve_analysis_endpoint
+from .vision_runtime import chat_on_endpoint, overlay_vlm_credentials, resolve_analysis_endpoint
 from .zhipu_catalog import ZHIPU_VISION_CATALOG, is_zhipu_official_base_url
 
 
@@ -236,6 +236,32 @@ class VlmProviderService:
             self.store.get_llm_settings(),
             self.store.get_vlm_settings(),
             self.credentials.decrypt,
+        )
+
+    def describe_image(self, image_data_url: str, *, name: str = "", focus: str = "") -> str:
+        """为对话助手生成图片的可读描述；结果由调用方缓存，避免重复计费。"""
+        endpoint = self._analysis_endpoint()
+        if endpoint is None:
+            raise LlmError(ANALYSIS_UNAVAILABLE_MESSAGE)
+        context = f"文件名：{name}\n" if name else ""
+        if focus:
+            context += f"用户随图片提出的问题：{focus[:500]}\n"
+        prompt = (
+            f"{context}请整理这张图片里客观可见的信息：\n"
+            "1. 主体、场景与数量关系；\n"
+            "2. 构图、色彩、光线、材质与风格；\n"
+            "3. 画面中的文字逐字转录（没有则写“无”）；\n"
+            "4. 对创作或分析有帮助的细节。\n"
+            "看不清或无法识别时如实说明，不要猜测画面外的信息。用简体中文写 200–600 字，不要寒暄。"
+        )
+        return chat_on_endpoint(
+            endpoint,
+            "你是图片理解助手。只描述图片中可见的事实，不编造品牌、人物身份或画面外背景。",
+            prompt,
+            [image_data_url],
+            max_tokens=1200,
+            temperature=0.2,
+            timeout=120.0,
         )
 
     def analyze_subject(

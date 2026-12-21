@@ -1,6 +1,6 @@
-import { Fragment, createContext, useCallback, useContext, useEffect, useRef, useState, type ComponentRef, type ReactNode } from "react"
+import { Fragment, createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ComponentRef, type ReactNode } from "react"
 import { Alert, Button, Collapse, Drawer, Dropdown, Input, Modal, Popconfirm, Popover, Progress, Select, Space, Spin, Tag, Tooltip, message } from "antd"
-import { ArrowDown, ArrowLeft, ArrowUp, AudioLines, BookOpen, Check, ChevronDown, Eye, FileText, Globe, History, Maximize2, Minimize2, Plus, RefreshCw, Sparkles, Square, Wand2, X, Zap } from "lucide-react"
+import { Activity, ArrowDown, ArrowLeft, ArrowUp, AudioLines, BookOpen, Check, ChevronDown, Copy, Download, Eye, FileText, Globe, History, Maximize2, Minimize2, Paperclip, Plus, RefreshCw, Sparkles, Square, Wand2, X, Zap } from "lucide-react"
 import { useNavigate } from "react-router-dom"
 import Markdown from "react-markdown"
 import remarkGfm from "remark-gfm"
@@ -19,12 +19,35 @@ import QuestionCard from "./QuestionCard"
 import ResourceMarket from "./ResourceMarket"
 import ResourcePicker from "./ResourcePicker"
 import ResourceCover from "./ResourceCover"
-import { ASSISTANT_API, artifactLabels, assistantGet, assistantMutate, emptySelections, isAssistantRunning, mediaLabels, mergeAssistantEvent, type AssistantArtifact, type AssistantCatalog, type AssistantDetail, type AssistantResource, type AssistantRun, type AssistantSelections, type AssistantSession, type MediaExecution, type MediaProposal } from "./api"
+import { ASSISTANT_API, artifactLabels, assistantGet, assistantMutate, emptySelections, loadAssistantTrajectory, isAssistantRunning, mediaLabels, mergeAssistantEvent, type AssistantArtifact, type AssistantCatalog, type AssistantDetail, type AssistantResource, type AssistantRun, type AssistantSelections, type AssistantSession, type MediaExecution, type MediaProposal } from "./api"
 import { releaseTerminalAssistantRun } from "./assistant-state"
 import { assistantReplyNotification, requestAssistantNotificationPermission, shouldNotifyReply, showAssistantReplyNotification } from "./assistant-notify"
 import { EDITING_TOOL_GROUPS, matchesAssistantScope, newestPendingEditingAction, type EditingContext, type EditingOperation, type EditorBridge, type HookStrategy } from "./editing-tools"
+import { composerKeyDown } from "../../chat/composer-keydown"
+import { buildSessionMenuItems, formatSessionTime } from "../../chat/session-list"
+import { AttachmentCard, AttachmentRail, type ChatAttachment } from "../../chat/attachments"
+import { uploadAssistantAttachment } from "./api"
+import ChatTrajectory from "../../chat/trajectory"
+import { MessageFoot } from "../../chat/message-foot"
+import { copyPlainText, downloadTextFile } from "../../chat/clipboard"
+import { formatMessageTime } from "../../chat/usage"
+import type { MessagePart } from "./api"
+import { subscribeRunStream } from "../../chat/run-stream"
+import type { ChatMergeEvent } from "../../chat/merge-event"
 import { confirmEditingAction, previewEditingAction, readEditingAction, readTranscript, readUnderstanding, reapplyEditingAction, reorderEditingAction, startTranscript, startUnderstanding, type EditingAction, type MediaTranscript, type MediaUnderstanding, type UnderstandingStatus } from "../../editing/api"
 import "./assistant.css"
+
+type AssistantMessage = AssistantDetail["messages"][number]
+
+/** 一条助手消息里所有 Markdown 正文（复制/下载用；问题卡、卡片等结构化 part 不参与）。 */
+function markdownTextOf(parts: AssistantMessage["parts"]): string {
+  return parts
+    .filter((part): part is Extract<AssistantMessage["parts"][number], { type: "markdown" }> => part.type === "markdown" && !!part.text?.trim())
+    .map(part => part.text)
+    .join("\n\n")
+}
+
+
 
 type AssistantControl = { enabled: boolean; ready: boolean; open: boolean; setOpen: (open: boolean) => void; prompt: (text: string) => void; registerEditor: (editor: EditorBridge) => () => void }
 const AssistantContext = createContext<AssistantControl>({ enabled: false, ready: false, open: false, setOpen: () => {}, prompt: () => {}, registerEditor: () => () => {} })
@@ -209,6 +232,33 @@ export default function DirectorAssistantProvider({ children, csrfToken, project
   const [expanded, setExpanded] = useState(false)
   const [catalogError, setCatalogError] = useState("")
   const [sid, setSid] = useState<string | null>(null)
+  const [trajectoryOpen, setTrajectoryOpen] = useState(false)
+  const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([])
+  const [uploadingAttachment, setUploadingAttachment] = useState(false)
+  const attachInput = useRef<HTMLInputElement>(null)
+  async function pickAttachments(files: FileList | null) {
+    if (!files?.length) return
+    const picked = Array.from(files)
+    const room = 5 - pendingAttachments.length
+    if (room <= 0) {
+      message.error("每条消息最多 5 个附件")
+      if (attachInput.current) attachInput.current.value = ""
+      return
+    }
+    if (picked.length > room) message.warning(`每条消息最多 5 个附件，已选取前 ${room} 个`)
+    setUploadingAttachment(true)
+    try {
+      for (const file of picked.slice(0, room)) {
+        const uploaded = await uploadAssistantAttachment(csrfToken, file)
+        setPendingAttachments(current => [...current, uploaded].slice(0, 5))
+      }
+    } catch (error) {
+      message.error(director2ErrorDetail(error, "附件上传失败"))
+    } finally {
+      setUploadingAttachment(false)
+      if (attachInput.current) attachInput.current.value = ""
+    }
+  }
   const [editor, setEditor] = useState<EditorBridge | null>(null)
   const registerEditor = useCallback((bridge: EditorBridge) => { setEditor(bridge); return () => setEditor(current => current === bridge ? null : current) }, [])
   const isEditing = !!editingContext
@@ -396,36 +446,28 @@ export default function DirectorAssistantProvider({ children, csrfToken, project
     if (!runId) return
     const run = detailRef.current?.run
     if (!run) return
-    const source = new EventSource(`${ASSISTANT_API}/runs/${runId}/events`)
-    let finished = false
-    const finish = () => {
-      if (finished) return
-      finished = true; source.close(); setPhase("")
-      const current = sidRef.current
-      if (current) loadDetail(current).then(next => {
-        if (!next || sidRef.current !== current) return
-        notifyReply(next)
-      }).catch(e => {
-        setDetail(state => state ? releaseTerminalAssistantRun(state, runId) : state)
-        if (sidRef.current === current) setError(director2ErrorDetail(e, "回复已完成，读取结果失败，请刷新"))
-      })
-    }
-    source.addEventListener("text", event => {
-      const data = JSON.parse((event as MessageEvent).data)
-      setDetail(current => current && current.run?.id === runId ? mergeAssistantEvent(current, data, run.message_id) : current)
+    return subscribeRunStream<ChatMergeEvent<MessagePart>>({
+      url: `${ASSISTANT_API}/runs/${runId}/events`,
+      onEvent: (data) => setDetail(current => current && current.run?.id === runId ? mergeAssistantEvent(current, data, run.message_id) : current),
+      onStatus: setPhase,
+      onFinish: () => {
+        setPhase("")
+        const current = sidRef.current
+        if (!current) return
+        loadDetail(current).then(next => {
+          if (!next || sidRef.current !== current) return
+          notifyReply(next)
+        }).catch(e => {
+          setDetail(state => state ? releaseTerminalAssistantRun(state, runId) : state)
+          if (sidRef.current === current) setError(director2ErrorDetail(e, "回复已完成，读取结果失败，请刷新"))
+        })
+      },
+      onRecovering: () => setPhase("连接暂时中断，正在恢复回复…"),
+      onFallback: () => {
+        const current = sidRef.current
+        if (current) void loadDetail(current).catch(() => {})
+      },
     })
-    source.addEventListener("snapshot", event => {
-      const data = JSON.parse((event as MessageEvent).data)
-      setDetail(current => current && current.run?.id === runId ? mergeAssistantEvent(current, data, run.message_id) : current)
-    })
-    source.addEventListener("status", event => setPhase(JSON.parse((event as MessageEvent).data).label))
-    source.addEventListener("done", finish)
-    source.addEventListener("terminal", finish)
-    source.onerror = () => { if (!finished) setPhase("连接暂时中断，正在恢复回复…") }
-    const fallback = window.setInterval(() => {
-      if (source.readyState !== EventSource.OPEN && sidRef.current) void loadDetail(sidRef.current).catch(() => {})
-    }, 5000)
-    return () => { finished = true; source.close(); window.clearInterval(fallback) }
   }, [runId, loadDetail])
   const executing = detail?.executions.some(e => ["queued", "running"].includes(e.status))
   useEffect(() => {
@@ -525,7 +567,8 @@ export default function DirectorAssistantProvider({ children, csrfToken, project
   }
 
   async function send(answer?: { question_id?: string; answer_values?: string[]; text?: string; skip?: boolean }) {
-    if (busy || editingFlight.current || (!answer && !draft.trim())) return
+    const readyAttachments = answer ? [] : pendingAttachments
+    if (busy || uploadingAttachment || editingFlight.current || (!answer && !draft.trim() && !readyAttachments.length)) return
     if (!catalog?.enabled || !catalog.available) return
     if (isHome) setHomeStarted(true)
     void requestAssistantNotificationPermission()
@@ -548,13 +591,16 @@ export default function DirectorAssistantProvider({ children, csrfToken, project
       const signature = JSON.stringify({ sid: currentSid, ...answer, text })
       if (submission.current?.signature !== signature) submission.current = { signature, id: crypto.randomUUID() }
       const answeredQuestion = answer?.question_id ? detail?.session.pending_question : undefined
-      await assistantMutate<AssistantRun>(csrfToken, `/sessions/${currentSid}/messages`, { ...answer, text, client_message_id: submission.current.id })
+      await assistantMutate<AssistantRun>(csrfToken, `/sessions/${currentSid}/messages`, { ...answer, text, client_message_id: submission.current.id, attachment_ids: readyAttachments.map(item => item.id) })
       if (projectId && answeredQuestion?.title?.includes("分辨率")) {
         window.dispatchEvent(new CustomEvent("director-assistant-project-updated", { detail: { projectId } }))
       }
       await loadDetail(currentSid)
       submission.current = null
-      if (!answer && scopeRef.current === targetScope) setDraft("")
+      if (!answer) {
+        setPendingAttachments([])
+        if (scopeRef.current === targetScope) setDraft("")
+      }
     } catch (e) { setError(director2ErrorDetail(e, "发送失败，输入内容已保留")) }
     finally { setSending(false) }
   }
@@ -636,7 +682,7 @@ export default function DirectorAssistantProvider({ children, csrfToken, project
     return execution ? ({ queued: "已排队", running: "正在提交生成", succeeded: "已提交 / 完成", failed: "执行失败", interrupted: "执行中断，请先核对任务中心" }[execution.status] || execution.status) : "待确认执行"
   }
   function renderProposal(proposal: MediaProposal, execution?: MediaExecution) {
-    return <section className="assistant-deliverable" key={proposal.id}><div><Sparkles size={17} /><strong>{proposal.title}</strong><Tag>{mediaLabels[proposal.media_type]}</Tag></div><p>{proposal.project_name} · {executionStatus(proposal)}</p>{execution?.error && <Alert type="error" title={execution.error} />}<Space><Button size="small" disabled={!!proposal.execution_id} onClick={() => setMedia(proposal)}>查看并确认执行</Button><Button size="small" type="text" onClick={() => navigate(director2ProjectPath(proposal.project_id, "jobs"))}>任务中心</Button></Space></section>
+    return <section className="chat-deliverable" key={proposal.id}><div><Sparkles size={17} /><strong>{proposal.title}</strong><Tag>{mediaLabels[proposal.media_type]}</Tag></div><p>{proposal.project_name} · {executionStatus(proposal)}</p>{execution?.error && <Alert type="error" title={execution.error} />}<Space><Button size="small" disabled={!!proposal.execution_id} onClick={() => setMedia(proposal)}>查看并确认执行</Button><Button size="small" type="text" onClick={() => navigate(director2ProjectPath(proposal.project_id, "jobs"))}>任务中心</Button></Space></section>
   }
 
   async function openEditingAction(proposal: EditingAction) {
@@ -745,26 +791,26 @@ export default function DirectorAssistantProvider({ children, csrfToken, project
     const sampled = understanding?.summary?.shot_count ?? 0
     const analyzed = understanding?.summary?.shot_analyzed_count ?? 0
     const analyzedAt = understanding?.finished_at ? new Date(understanding.finished_at).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : ""
-    return <section className={`assistant-understanding${active ? " is-running" : ""}`}>
-      <div className="assistant-understanding-head">
+    return <section className={`chat-understanding${active ? " is-running" : ""}`}>
+      <div className="chat-understanding-head">
         <span><Eye size={15} /><strong>视频理解</strong></span>
         <Tag color={stale ? "warning" : ANALYSIS_COLORS[status]}>{stale ? "素材已变化" : UNDERSTANDING_LABELS[status]}</Tag>
       </div>
-      <p className="assistant-understanding-summary">{understanding ? understandingText(understanding) : "正在读取视频理解状态…"}</p>
-      {active && <Progress className="assistant-understanding-progress" percent={understanding?.progress ?? 0} size="small" status="active" />}
-      {active && videos > 0 && <p className="assistant-understanding-meta">{sampled > 0 ? `共检测 ${detected} 个镜头 · 已采样 ${sampled} 个 · 已理解 ${analyzed} 个` : `共 ${videos} 条素材 · 正在检测镜头边界`}</p>}
-      {!!analyzedAt && !active && !stale && <p className="assistant-understanding-meta">{[understanding?.model, analyzedAt].filter(Boolean).join(" · ")}</p>}
-      {items.length > 0 && <Collapse ghost size="small" className="assistant-understanding-items" items={[{ key: "shots", label: `逐镜画面依据 · ${items.length} 条素材 · ${analyzed} 个镜头`, children: <div className="assistant-understanding-shots">{items.map((item, index) => {
+      <p className="chat-understanding-summary">{understanding ? understandingText(understanding) : "正在读取视频理解状态…"}</p>
+      {active && <Progress className="chat-understanding-progress" percent={understanding?.progress ?? 0} size="small" status="active" />}
+      {active && videos > 0 && <p className="chat-understanding-meta">{sampled > 0 ? `共检测 ${detected} 个镜头 · 已采样 ${sampled} 个 · 已理解 ${analyzed} 个` : `共 ${videos} 条素材 · 正在检测镜头边界`}</p>}
+      {!!analyzedAt && !active && !stale && <p className="chat-understanding-meta">{[understanding?.model, analyzedAt].filter(Boolean).join(" · ")}</p>}
+      {items.length > 0 && <Collapse ghost size="small" className="chat-understanding-items" items={[{ key: "shots", label: `逐镜画面依据 · ${items.length} 条素材 · ${analyzed} 个镜头`, children: <div className="chat-understanding-shots">{items.map((item, index) => {
         const shots = item.shots || []
         const subjects = item.subjects.map(subject => subject.name).join("、")
-        return <div key={`${item.asset_id}-${index}`} className="assistant-understanding-shot">
+        return <div key={`${item.asset_id}-${index}`} className="chat-understanding-shot">
           <div><strong>{item.name}</strong><span>{item.duration.toFixed(2)} 秒 · 检测 {item.detected_count ?? shots.length} 镜 / 采样 {item.sampled_count ?? shots.length} 镜</span></div>
           <p>{item.description}</p>
           {(item.camera || subjects) && <small>{[item.camera, subjects].filter(Boolean).join(" · ")}</small>}
           {item.detection_error && <small>镜头边界检测失败，已按整条视频分析：{item.detection_error}</small>}
-          {shots.length > 1 && <div className="assistant-understanding-subshots">{shots.map(shot => {
+          {shots.length > 1 && <div className="chat-understanding-subshots">{shots.map(shot => {
             const shotSubjects = shot.subjects.map(subject => subject.name).join("、")
-            return <div key={shot.index} className="assistant-understanding-subshot">
+            return <div key={shot.index} className="chat-understanding-subshot">
               <div><strong>镜头 {shot.index}</strong><span>{shot.start.toFixed(2)}–{shot.end.toFixed(2)} 秒{shot.status === "failed" ? " · 未理解" : ""}</span></div>
               <p>{shot.status === "succeeded" ? shot.description : shot.error || "镜头理解失败"}</p>
               {shot.status === "succeeded" && (shot.camera || shotSubjects) && <small>{[shot.camera, shotSubjects].filter(Boolean).join(" · ")}</small>}
@@ -772,9 +818,9 @@ export default function DirectorAssistantProvider({ children, csrfToken, project
           })}</div>}
         </div>
       })}</div> }]} />}
-      {failed.length > 0 && <p className="assistant-understanding-meta">未理解：{failed.map(item => item.name).join("、")}（可重新理解）</p>}
-      {!active && <div className="assistant-understanding-actions">{status === "missing" ? <Popconfirm title="开始视频理解？" description="将下载当前分集的视频素材，用 ffmpeg 检测内部镜头边界；每条素材最多采样 4 个镜头（单次最多 40 个），每个采样镜头抽取 2 个关键帧并调用视觉模型分析，可能消耗模型额度。不会转写音频，也不会改动时间线。" okText="开始分析" cancelText="取消" rootClassName="assistant-analysis-popconfirm" onConfirm={() => void runUnderstanding()}><Button size="small" icon={<Eye size={13} />} loading={understandingBusy}>开始视频理解</Button></Popconfirm> : <Popconfirm title="重新理解视频画面？" description="会重新检测镜头边界并抽取关键帧调用视觉模型，可能消耗模型额度。已有画面描述将被覆盖；时间线不会被改动。" okText="重新分析" cancelText="取消" rootClassName="assistant-analysis-popconfirm" onConfirm={() => void runUnderstanding(true)}><Button size="small" type={status === "succeeded" && !stale ? "text" : "default"} icon={<RefreshCw size={13} />} loading={understandingBusy}>重新理解</Button></Popconfirm>}</div>}
-      {understandingError && <Alert className="assistant-understanding-error" type="error" showIcon title={understandingError} />}
+      {failed.length > 0 && <p className="chat-understanding-meta">未理解：{failed.map(item => item.name).join("、")}（可重新理解）</p>}
+      {!active && <div className="chat-understanding-actions">{status === "missing" ? <Popconfirm title="开始视频理解？" description="将下载当前分集的视频素材，用 ffmpeg 检测内部镜头边界；每条素材最多采样 4 个镜头（单次最多 40 个），每个采样镜头抽取 2 个关键帧并调用视觉模型分析，可能消耗模型额度。不会转写音频，也不会改动时间线。" okText="开始分析" cancelText="取消" rootClassName="chat-analysis-popconfirm" onConfirm={() => void runUnderstanding()}><Button size="small" icon={<Eye size={13} />} loading={understandingBusy}>开始视频理解</Button></Popconfirm> : <Popconfirm title="重新理解视频画面？" description="会重新检测镜头边界并抽取关键帧调用视觉模型，可能消耗模型额度。已有画面描述将被覆盖；时间线不会被改动。" okText="重新分析" cancelText="取消" rootClassName="chat-analysis-popconfirm" onConfirm={() => void runUnderstanding(true)}><Button size="small" type={status === "succeeded" && !stale ? "text" : "default"} icon={<RefreshCw size={13} />} loading={understandingBusy}>重新理解</Button></Popconfirm>}</div>}
+      {understandingError && <Alert className="chat-understanding-error" type="error" showIcon title={understandingError} />}
     </section>
   }
   function transcriptCard() {
@@ -789,31 +835,31 @@ export default function DirectorAssistantProvider({ children, csrfToken, project
     const voiced = (transcript?.items || []).filter(item => item.status === "succeeded" && item.segments.length)
     const broken = (transcript?.items || []).filter(item => item.status === "failed" || item.status === "skipped")
     const finishedAt = transcript?.finished_at ? new Date(transcript.finished_at).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : ""
-    return <section className={`assistant-transcript${active ? " is-running" : ""}`}>
-      <div className="assistant-transcript-head">
+    return <section className={`chat-transcript${active ? " is-running" : ""}`}>
+      <div className="chat-transcript-head">
         <span><AudioLines size={15} /><strong>音频转写</strong></span>
         <Tag color={stale ? "warning" : ANALYSIS_COLORS[status]}>{stale ? "素材已变化" : TRANSCRIPT_LABELS[status]}</Tag>
       </div>
-      <p className="assistant-transcript-summary">{transcript ? transcriptText(transcript) : "正在读取音频转写状态…"}</p>
-      {active && <Progress className="assistant-transcript-progress" percent={transcript?.progress ?? 0} size="small" status="active" />}
-      {active && media > 0 && <p className="assistant-transcript-meta">共 {media} 条有声素材 · 已完成 {done} 条</p>}
-      {!!finishedAt && !active && !stale && <p className="assistant-transcript-meta">{[transcript?.model, `${segments} 段 / ${seconds.toFixed(1)} 秒音频`, finishedAt].filter(Boolean).join(" · ")}</p>}
-      {voiced.length > 0 && <Collapse ghost size="small" className="assistant-transcript-items" items={[{ key: "segments", label: `逐段语音依据 · ${voiced.length} 条素材 · ${segments} 段`, children: <div className="assistant-transcript-segments">{voiced.map((item, index) => <div key={`${item.asset_id}-${index}`} className="assistant-transcript-asset">
-        <div className="assistant-transcript-asset-head"><strong>{item.name}</strong><span>{typeof item.timeline_start === "number" ? `时间线 ${item.timeline_start.toFixed(2)} 秒 · ` : ""}{item.segments.length} 段 / {item.audio_seconds.toFixed(1)} 秒</span></div>
-        <div className="assistant-transcript-lines">{item.segments.map(segment => <div className="assistant-transcript-line" key={segment.id}><span>{segment.start.toFixed(2)}–{segment.end.toFixed(2)} 秒</span><p>{segment.text}</p></div>)}</div>
+      <p className="chat-transcript-summary">{transcript ? transcriptText(transcript) : "正在读取音频转写状态…"}</p>
+      {active && <Progress className="chat-transcript-progress" percent={transcript?.progress ?? 0} size="small" status="active" />}
+      {active && media > 0 && <p className="chat-transcript-meta">共 {media} 条有声素材 · 已完成 {done} 条</p>}
+      {!!finishedAt && !active && !stale && <p className="chat-transcript-meta">{[transcript?.model, `${segments} 段 / ${seconds.toFixed(1)} 秒音频`, finishedAt].filter(Boolean).join(" · ")}</p>}
+      {voiced.length > 0 && <Collapse ghost size="small" className="chat-transcript-items" items={[{ key: "segments", label: `逐段语音依据 · ${voiced.length} 条素材 · ${segments} 段`, children: <div className="chat-transcript-segments">{voiced.map((item, index) => <div key={`${item.asset_id}-${index}`} className="chat-transcript-asset">
+        <div className="chat-transcript-asset-head"><strong>{item.name}</strong><span>{typeof item.timeline_start === "number" ? `时间线 ${item.timeline_start.toFixed(2)} 秒 · ` : ""}{item.segments.length} 段 / {item.audio_seconds.toFixed(1)} 秒</span></div>
+        <div className="chat-transcript-lines">{item.segments.map(segment => <div className="chat-transcript-line" key={segment.id}><span>{segment.start.toFixed(2)}–{segment.end.toFixed(2)} 秒</span><p>{segment.text}</p></div>)}</div>
       </div>)}</div> }]} />}
-      {!active && broken.length > 0 && <p className="assistant-transcript-meta">未转成功：{broken.map(item => `${item.name}（${item.error || "转写失败"}）`).join("、")}</p>}
-      {!active && <div className="assistant-transcript-actions">{status === "missing" ? <Popconfirm title="开始音频转写？" description="会下载时间线上仍在发声的素材，在本地提取 16kHz 单声道音轨，再提交给已配置的第三方转写服务，按音频秒计费；单次最多 40 条素材、600 秒音频，未上时间线的素材不会外发，临时音轨用完即删。转写只生成段落依据，不改动时间线。" okText="开始转写" cancelText="取消" rootClassName="assistant-analysis-popconfirm" onConfirm={() => void runTranscript()}><Button size="small" icon={<AudioLines size={13} />} loading={transcriptBusy}>转写音频</Button></Popconfirm> : <Popconfirm title="重新转写音轨？" description="会重新提取音轨并提交第三方转写服务，按音频秒计费，已有转写段落将被覆盖。时间线不会被改动。" okText="重新转写" cancelText="取消" rootClassName="assistant-analysis-popconfirm" onConfirm={() => void runTranscript(true)}><Button size="small" type={status === "succeeded" && !stale ? "text" : "default"} icon={<RefreshCw size={13} />} loading={transcriptBusy}>重新转写</Button></Popconfirm>}</div>}
-      {transcriptError && <Alert className="assistant-transcript-error" type="error" showIcon title={transcriptError} />}
+      {!active && broken.length > 0 && <p className="chat-transcript-meta">未转成功：{broken.map(item => `${item.name}（${item.error || "转写失败"}）`).join("、")}</p>}
+      {!active && <div className="chat-transcript-actions">{status === "missing" ? <Popconfirm title="开始音频转写？" description="会下载时间线上仍在发声的素材，在本地提取 16kHz 单声道音轨，再提交给已配置的第三方转写服务，按音频秒计费；单次最多 40 条素材、600 秒音频，未上时间线的素材不会外发，临时音轨用完即删。转写只生成段落依据，不改动时间线。" okText="开始转写" cancelText="取消" rootClassName="chat-analysis-popconfirm" onConfirm={() => void runTranscript()}><Button size="small" icon={<AudioLines size={13} />} loading={transcriptBusy}>转写音频</Button></Popconfirm> : <Popconfirm title="重新转写音轨？" description="会重新提取音轨并提交第三方转写服务，按音频秒计费，已有转写段落将被覆盖。时间线不会被改动。" okText="重新转写" cancelText="取消" rootClassName="chat-analysis-popconfirm" onConfirm={() => void runTranscript(true)}><Button size="small" type={status === "succeeded" && !stale ? "text" : "default"} icon={<RefreshCw size={13} />} loading={transcriptBusy}>重新转写</Button></Popconfirm>}</div>}
+      {transcriptError && <Alert className="chat-transcript-error" type="error" showIcon title={transcriptError} />}
     </section>
   }
   function editingTools() {
-    return <div className="assistant-edit-tools"><p className="assistant-edit-group-label">剪辑工具</p><div className="assistant-edit-tool-buttons">{EDITING_TOOL_GROUPS.map(group => {
+    return <div className="chat-edit-tools"><p className="chat-edit-group-label">剪辑工具</p><div className="chat-edit-tool-buttons">{EDITING_TOOL_GROUPS.map(group => {
       const tool = group.tools[0]
       const Icon = tool.Icon
       if (group.tools.length === 1) return <Button key={group.id} icon={<Icon size={14} />} disabled={busy || !activeEditor} loading={editingBusy && editingOperation === tool.id} onClick={() => void previewEditing(tool.id)}>{tool.label}</Button>
       return <Dropdown key={group.id} trigger={["click"]} disabled={busy || !activeEditor} menu={{
-        items: group.tools.map(item => ({ key: item.id, label: item.label, icon: <item.Icon size={14} />, children: item.strategies?.map(strategy => ({ key: `${item.id}:${strategy.id}`, label: <span className="assistant-edit-strategy"><strong>{strategy.label}</strong><small>{strategy.description}</small></span> })) })),
+        items: group.tools.map(item => ({ key: item.id, label: item.label, icon: <item.Icon size={14} />, children: item.strategies?.map(strategy => ({ key: `${item.id}:${strategy.id}`, label: <span className="chat-edit-strategy"><strong>{strategy.label}</strong><small>{strategy.description}</small></span> })) })),
         onClick: ({ key }) => {
           const [operation, strategy] = key.split(":")
           const selectedTool = group.tools.find(item => item.id === operation)
@@ -823,81 +869,108 @@ export default function DirectorAssistantProvider({ children, csrfToken, project
     })}</div></div>
   }
 
-  function historyControl() { return <Dropdown trigger={["click"]} onOpenChange={value => { if (value) assistantGet<AssistantSession[]>("/sessions").then(sessions => setHistory(sessions.filter(s => matchesAssistantScope(s, projectId, editingContext)))).catch(e => message.error(director2ErrorDetail(e, "读取历史失败"))) }} menu={{ items: scopedHistory.length ? scopedHistory.map(s => ({ key: s.id, label: <span className="assistant-history-title">{s.title}<small>{s.project_id ? "工程对话" : "独立创作"}</small></span> })) : [{ key: "empty", label: "还没有历史对话", disabled: true }], onClick: ({ key }) => selectHistorySession(key), style: { maxWidth: 360, maxHeight: 420, overflowY: "auto" } }}><Button type="text" size="small" aria-label="历史对话" disabled={busy} icon={<History size={isHome ? 13 : 15} />}>{isHome ? "历史对话" : null}</Button></Dropdown> }
+  function AssistantMessageFoot({ message }: { message: AssistantMessage }) {
+    const text = useMemo(() => markdownTextOf(message.parts), [message.parts])
+    const [copied, setCopied] = useState(false)
+    const time = formatMessageTime(message.created_at)
+    if (!time && !text) return null
+    async function copyReply() {
+      if (!text || !await copyPlainText(text)) return
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1600)
+    }
+    return <MessageFoot
+      className="chat-message-foot"
+      time={time}
+      dateTime={message.created_at}
+      actionsClassName="chat-foot-actions"
+      actions={text ? <>
+        <Tooltip classNames={{ root: "director-assistant-tooltip" }} title={copied ? "已复制" : "复制回复"}><Button type="text" size="small" aria-label="复制回复" icon={copied ? <Check size={13} /> : <Copy size={13} />} onClick={() => void copyReply()} /></Tooltip>
+        <Tooltip classNames={{ root: "director-assistant-tooltip" }} title="下载为 .md"><Button type="text" size="small" aria-label="下载回复 Markdown" icon={<Download size={13} />} onClick={() => downloadTextFile("助手回复.md", text, "text/markdown;charset=utf-8")} /></Tooltip>
+      </> : null}
+    />
+  }
+  function trajectoryControl() { return <Tooltip classNames={{ root: "director-assistant-tooltip" }} title="运行轨迹：模型每轮看到的上下文与工具调用"><Button type="text" size="small" aria-label="运行轨迹" disabled={!sid} icon={<Activity size={15} />} onClick={() => setTrajectoryOpen(true)} /></Tooltip> }
+  function historyControl() { return <Dropdown trigger={["click"]} onOpenChange={value => { if (value) assistantGet<AssistantSession[]>("/sessions").then(sessions => setHistory(sessions.filter(s => matchesAssistantScope(s, projectId, editingContext)))).catch(e => message.error(director2ErrorDetail(e, "读取历史失败"))) }} menu={{ items: buildSessionMenuItems(scopedHistory, s => `${s.project_id ? "工程对话" : "独立创作"}${formatSessionTime(s.updated_at) ? ` · ${formatSessionTime(s.updated_at)}` : ""}`, "还没有历史对话"), onClick: ({ key }) => selectHistorySession(key), style: { maxWidth: 360, maxHeight: 420, overflowY: "auto" } }}><Button type="text" size="small" aria-label="历史对话" disabled={busy} icon={<History size={isHome ? 13 : 15} />}>{isHome ? "历史对话" : null}</Button></Dropdown> }
   const workspace = (
-      <div className={`assistant-workspace${isHome ? ` director-assistant-home ${homeStarted ? "is-conversation" : "is-start"}` : ""}`}>
-        {isHome && homeStarted && <div className="assistant-home-nav">
+      <div className={`chat-workspace${isHome ? ` director-assistant-home ${homeStarted ? "is-conversation" : "is-start"}` : ""}`}>
+        {isHome && homeStarted && <div className="chat-home-nav">
           <Button type="text" icon={<ArrowLeft size={14} />} disabled={busy} onClick={resetHomeDraft}>返回首页</Button>
           <strong title={detail?.session.title}>{detail?.session.title || "新的创作"}</strong>
           <div><Button type="text" icon={<Plus size={14} />} disabled={busy} onClick={newConversation}>新对话</Button>{historyControl()}</div>
         </div>}
         {(!isHome || homeStarted) && <>
-        <div className="assistant-project-link"><BookOpen size={13} /><span>{isEditing ? `${projectName || "当前工程"} · ${activeEditor?.sequenceName || "加载剪辑中…"}` : detail?.session.project_id ? `关联工程：${projectName || detail.session.project_id}` : projectId && !detail ? "新对话将关联当前工程" : "独立创作 · 采纳时选择工程"}</span>{detail?.session.project_id && <Button type="link" size="small" onClick={() => navigate(director2ProjectPath(detail.session.project_id!, "content"))}>查看</Button>}</div>
+        <div className="chat-project-link"><BookOpen size={13} /><span>{isEditing ? `${projectName || "当前工程"} · ${activeEditor?.sequenceName || "加载剪辑中…"}` : detail?.session.project_id ? `关联工程：${projectName || detail.session.project_id}` : projectId && !detail ? "新对话将关联当前工程" : "独立创作 · 采纳时选择工程"}</span>{detail?.session.project_id && <Button type="link" size="small" onClick={() => navigate(director2ProjectPath(detail.session.project_id!, "content"))}>查看</Button>}</div>
         {workflowProjectId && <WorkflowProgressCard projectId={workflowProjectId} csrfToken={csrfToken} open={open} busy={busy} canPrompt={!!catalog?.available} onPrompt={text => { void send({ text }) }} onNavigate={(menu, episodeId) => navigate(director2ProjectPath(workflowProjectId, menu, episodeId))} />}
-        {!!legacy && <Alert className="assistant-legacy-notice" type="info" title="此工程有待继续的旧版 AI 任务" action={<Button size="small" onClick={() => setLegacyOpen(true)}>继续旧任务</Button>} />}
-        <div ref={feed} className="assistant-feed" onScroll={() => { const node = feed.current; if (node) followTail.current = node.scrollHeight - node.scrollTop - node.clientHeight < 80 }} aria-live="polite">
-          {loading && <Spin className="assistant-loading" />}
-          {!isHome && !loading && !detail?.messages.length && (isEditing ? <div className="assistant-welcome assistant-edit-welcome"><div className="assistant-welcome-symbol"><Sparkles size={25} /></div><h2>Hi，我是您的智能剪辑助手</h2><p>铺轨、废片清理、精剪、速剪、高光合集、引流剪辑、自动字幕、音轨字幕与字幕翻译，<br />先读取画面理解或音轨转写依据，再预览清单，确认后写入时间线。</p>{understandingCard()}{transcriptCard()}{editingTools()}<p className="assistant-welcome-example">也可以直接说：“按分镜帮我铺轨”、“做一版3秒进冲突的引流剪辑”或“转写音频后按真实声音上字幕”。</p></div> : <div className="assistant-welcome"><div className="assistant-welcome-symbol"><Sparkles size={25} /></div><h2>{isProject ? "继续完善你的故事" : "从一个想法开始"}</h2><p>{isProject ? "告诉我想调整的情节或人物，我会先给出草稿，采纳后写入当前剧本。" : <>选一个 Skill，带上专家和参考资料，<br />我们一步步把故事做出来。</>}</p>{!isProject && <div className="assistant-welcome-skills">{catalog?.resources.filter(r => r.resource_type === "skill" && r.builtin).map(r => <Button key={r.id} className="assistant-welcome-skill" disabled={busy} onClick={() => selectResource(r)}><ResourceCover resource={r} variant="picker" /><span><strong>{r.name}</strong><small>{r.category}</small></span></Button>)}</div>}<p className="assistant-welcome-example">也可以直接说：“我想做一个西游悬疑故事，帮我找方向。”</p></div>)}
-          {isEditing && !!detail?.messages.length && <Collapse className="assistant-edit-toolbox" ghost size="small" items={[{ key: "tools", label: "剪辑工具", children: editingTools() }]} />}
+        {!!legacy && <Alert className="chat-legacy-notice" type="info" title="此工程有待继续的旧版 AI 任务" action={<Button size="small" onClick={() => setLegacyOpen(true)}>继续旧任务</Button>} />}
+        <div ref={feed} className="chat-feed" onScroll={() => { const node = feed.current; if (node) followTail.current = node.scrollHeight - node.scrollTop - node.clientHeight < 80 }} aria-live="polite">
+          {loading && <Spin className="chat-loading" />}
+          {!isHome && !loading && !detail?.messages.length && (isEditing ? <div className="chat-welcome chat-edit-welcome"><div className="chat-welcome-symbol"><Sparkles size={25} /></div><h2>Hi，我是您的智能剪辑助手</h2><p>铺轨、废片清理、精剪、速剪、高光合集、引流剪辑、自动字幕、音轨字幕与字幕翻译，<br />先读取画面理解或音轨转写依据，再预览清单，确认后写入时间线。</p>{understandingCard()}{transcriptCard()}{editingTools()}<p className="chat-welcome-example">也可以直接说：“按分镜帮我铺轨”、“做一版3秒进冲突的引流剪辑”或“转写音频后按真实声音上字幕”。</p></div> : <div className="chat-welcome"><div className="chat-welcome-symbol"><Sparkles size={25} /></div><h2>{isProject ? "继续完善你的故事" : "从一个想法开始"}</h2><p>{isProject ? "告诉我想调整的情节或人物，我会先给出草稿，采纳后写入当前剧本。" : <>选一个 Skill，带上专家和参考资料，<br />我们一步步把故事做出来。</>}</p>{!isProject && <div className="chat-welcome-skills">{catalog?.resources.filter(r => r.resource_type === "skill" && r.builtin).map(r => <Button key={r.id} className="chat-welcome-skill" disabled={busy} onClick={() => selectResource(r)}><ResourceCover resource={r} variant="picker" /><span><strong>{r.name}</strong><small>{r.category}</small></span></Button>)}</div>}<p className="chat-welcome-example">也可以直接说：“我想做一个西游悬疑故事，帮我找方向。”</p></div>)}
+          {isEditing && !!detail?.messages.length && <Collapse className="chat-edit-toolbox" ghost size="small" items={[{ key: "tools", label: "剪辑工具", children: editingTools() }]} />}
           {isEditing && !!detail?.messages.length && understandingCard()}
           {isEditing && !!detail?.messages.length && transcriptCard()}
-          {detail?.messages.map(m => <article className={`assistant-message is-${m.role}`} key={m.id}>
-            {m.role === "assistant" && <div className="assistant-speaker"><Sparkles size={13} /><span>{m.resource_names?.expert || "智能助手"}</span></div>}
+          {detail?.messages.map(m => <article className={`chat-message is-${m.role}`} key={m.id}>
+            {m.role === "assistant" && <div className="chat-speaker"><Sparkles size={13} /><span>{m.resource_names?.expert || "智能助手"}</span></div>}
             {m.parts.map((part, index) => {
-              if (part.type === "markdown") return part.text ? <div key={index} className="assistant-markdown"><Markdown remarkPlugins={[remarkGfm]} skipHtml disallowedElements={["img"]}>{part.text}</Markdown></div> : null
-              if (part.type === "tool") return <div key={index} className="assistant-tool-trace">{part.status === "failed" ? <X size={12} /> : <Check size={12} />}<span>{part.label}</span>{part.detail && <small>{part.detail}</small>}</div>
+              if (part.type === "markdown") return part.text ? <div key={index} className="chat-markdown"><Markdown remarkPlugins={[remarkGfm]} skipHtml disallowedElements={["img"]}>{part.text}</Markdown></div> : null
+              if (part.type === "attachment") return <div key={index} className="chat-attach-part"><AttachmentCard attachment={part.attachment} /></div>
+              if (part.type === "tool") return <div key={index} className="chat-tool-trace">{part.status === "failed" ? <X size={12} /> : <Check size={12} />}<span>{part.label}</span>{part.detail && <small>{part.detail}</small>}</div>
               if (part.type === "question") return <QuestionCard key={part.question.id} question={part.question} active={detail.session.pending_question?.id === part.question.id} busy={busy} onAnswer={send} />
               if (part.type === "artifact") {
                 const a = detail.artifacts.find(a => a.id === part.artifact_id)
-                return a ? <section className="assistant-deliverable" key={index}><div><FileText size={17} /><strong>{a.title}</strong><Tag>{artifactLabels[a.artifact_type]}</Tag></div><p>第 {a.revision} 版 · {a.application_id ? "已采纳到工程" : "会话草稿，尚未写入工程"}</p><Button size="small" onClick={() => setArtifact(a)}>查看{a.application_id ? "内容" : "并采纳"}</Button></section> : <Spin key={index} size="small" />
+                return a ? <section className="chat-deliverable" key={index}><div><FileText size={17} /><strong>{a.title}</strong><Tag>{artifactLabels[a.artifact_type]}</Tag></div><p>第 {a.revision} 版 · {a.application_id ? "已采纳到工程" : "会话草稿，尚未写入工程"}</p><Button size="small" onClick={() => setArtifact(a)}>查看{a.application_id ? "内容" : "并采纳"}</Button></section> : <Spin key={index} size="small" />
               }
               if (part.type === "approval") { const proposal = detail.proposals.find(p => p.id === part.proposal_id); return proposal ? <Fragment key={index}>{renderProposal(proposal, detail.executions.find(e => e.id === proposal.execution_id))}</Fragment> : null }
               if (part.type === "edit_action") {
                 const action = detail.edit_proposals?.find(p => p.id === part.action_id)
-                return action ? <section className="assistant-deliverable" key={index}><div><Wand2 size={17} /><strong>{action.title}</strong><Tag>{action.status === "succeeded" ? "已完成并保存" : action.count ? "待确认" : "无需执行"}</Tag></div><p>{actionSummary(action)}</p>{action.operation === "video_arrange" && (action.missing_video_count || 0) > 0 && <p>{action.missing_video_count} 个分镜尚无视频，未用分镜图替代。</p>}{action.status === "pending" && <Button size="small" disabled={busy || !activeEditor} onClick={() => void openEditingAction(action)}>{ACTION_BUTTONS[action.operation]}</Button>}{action.status === "succeeded" && action.operation === "subtitle_translate" && !!action.count && <Button size="small" disabled={busy || !activeEditor || confirmingAction} onClick={() => void reapplyEditing(action)}>重新应用字幕</Button>}</section> : null
+                return action ? <section className="chat-deliverable" key={index}><div><Wand2 size={17} /><strong>{action.title}</strong><Tag>{action.status === "succeeded" ? "已完成并保存" : action.count ? "待确认" : "无需执行"}</Tag></div><p>{actionSummary(action)}</p>{action.operation === "video_arrange" && (action.missing_video_count || 0) > 0 && <p>{action.missing_video_count} 个分镜尚无视频，未用分镜图替代。</p>}{action.status === "pending" && <Button size="small" disabled={busy || !activeEditor} onClick={() => void openEditingAction(action)}>{ACTION_BUTTONS[action.operation]}</Button>}{action.status === "succeeded" && action.operation === "subtitle_translate" && !!action.count && <Button size="small" disabled={busy || !activeEditor || confirmingAction} onClick={() => void reapplyEditing(action)}>重新应用字幕</Button>}</section> : null
               }
-              if (part.type === "citations") return <Collapse key={index} ghost size="small" items={[{ key: "sources", label: `参考资料 · ${part.items.length} 处出处`, children: part.items.map(c => <blockquote className="assistant-citation" key={c.id}><strong>{c.filename} · {c.section}</strong><p>{c.text}</p></blockquote>) }]} />
-              if (part.type === "web_search") return <Collapse key={index} ghost size="small" items={[{ key: "web", label: `联网来源 · ${part.results.length} 处`, children: part.results.map((item, i) => <a className="assistant-web-result" key={`${item.url}-${i}`} href={item.url} target="_blank" rel="noreferrer noopener"><strong>{item.title}</strong>{item.site && <small>{item.site}</small>}</a>) }]} />
+              if (part.type === "citations") return <Collapse key={index} ghost size="small" items={[{ key: "sources", label: `参考资料 · ${part.items.length} 处出处`, children: part.items.map(c => <blockquote className="chat-citation" key={c.id}><strong>{c.filename} · {c.section}</strong><p>{c.text}</p></blockquote>) }]} />
+              if (part.type === "web_search") return <Collapse key={index} ghost size="small" items={[{ key: "web", label: `联网来源 · ${part.results.length} 处`, children: part.results.map((item, i) => <a className="chat-web-result" key={`${item.url}-${i}`} href={item.url} target="_blank" rel="noreferrer noopener"><strong>{item.title}</strong>{item.site && <small>{item.site}</small>}</a>) }]} />
               if (part.type === "usage") {
                 const usage = part.usage
                 const cached = usage.cached_tokens || 0
                 const requests = usage.requests || 0
                 const cost = typeof usage.cost_cny === "number" ? usage.cost_cny : null
                 const credits = typeof usage.unit_credits === "number" ? usage.unit_credits : null
-                return <div key={index} className="assistant-usage-line">输入 {usage.prompt_tokens.toLocaleString("zh-CN")} · 输出 {usage.completion_tokens.toLocaleString("zh-CN")} tokens{cached > 0 && ` · 缓存命中 ${cached.toLocaleString("zh-CN")}`}{cost !== null && ` · ≈${formatCny(cost, 6)}${usage.cost_basis === "estimated" ? "（估算）" : ""}`}{credits !== null && ` · ${credits} 积分`}{requests > 1 && ` · ${requests} 次请求`}</div>
+                return <div key={index} className="chat-usage-line">输入 {usage.prompt_tokens.toLocaleString("zh-CN")} · 输出 {usage.completion_tokens.toLocaleString("zh-CN")} tokens{cached > 0 && ` · 缓存命中 ${cached.toLocaleString("zh-CN")}`}{cost !== null && ` · ≈${formatCny(cost, 6)}${usage.cost_basis === "estimated" ? "（估算）" : ""}`}{credits !== null && ` · ${credits} 积分`}{requests > 1 && ` · ${requests} 次请求`}</div>
               }
               return null
             })}
             {m.error && <Alert type="error" title={m.error} action={<Button size="small" disabled={busy} onClick={() => retry(m.run_id)}>重试继续</Button>} />}
-            {["cancelled", "interrupted"].includes(m.status) && <div className="assistant-stopped">{m.status === "cancelled" ? "已停止本轮回复" : "本轮已中断"}<Button type="link" size="small" disabled={busy} onClick={() => retry(m.run_id)}>继续创作</Button></div>}
+            {["cancelled", "interrupted"].includes(m.status) && <div className="chat-stopped">{m.status === "cancelled" ? "已停止本轮回复" : "本轮已中断"}<Button type="link" size="small" disabled={busy} onClick={() => retry(m.run_id)}>继续创作</Button></div>}
+            {m.role === "assistant" && <AssistantMessageFoot message={m} />}
           </article>)}
-          {busy && <div className="assistant-phase"><Spin size="small" /><span>{editingBusy && editingOperation ? `正在准备${OPERATION_TITLES[editingOperation]}…` : confirmingAction && editingOperation ? `正在应用${OPERATION_TITLES[editingOperation]}并保存…` : phase || "正在准备回复…"}</span></div>}
-          {isEditing && actionFeedback && !detail?.edit_proposals?.some(p => p.id === actionFeedback.id) && <Alert className="assistant-edit-feedback" showIcon type={actionFeedback.status === "succeeded" ? "success" : "info"} title={actionFeedback.status === "succeeded" ? successText(actionFeedback) : emptyHint(actionFeedback.operation, actionFeedback.reapplied_from != null)} description={actionFeedback.status === "succeeded" ? feedbackDetail(actionFeedback) : "请先完成对应素材准备后重试。"} />}
+          {busy && <div className="chat-phase"><Spin size="small" /><span>{editingBusy && editingOperation ? `正在准备${OPERATION_TITLES[editingOperation]}…` : confirmingAction && editingOperation ? `正在应用${OPERATION_TITLES[editingOperation]}并保存…` : phase || "正在准备回复…"}</span></div>}
+          {isEditing && actionFeedback && !detail?.edit_proposals?.some(p => p.id === actionFeedback.id) && <Alert className="chat-edit-feedback" showIcon type={actionFeedback.status === "succeeded" ? "success" : "info"} title={actionFeedback.status === "succeeded" ? successText(actionFeedback) : emptyHint(actionFeedback.operation, actionFeedback.reapplied_from != null)} description={actionFeedback.status === "succeeded" ? feedbackDetail(actionFeedback) : "请先完成对应素材准备后重试。"} />}
         </div>
         </>}
-        {error && <Alert className="assistant-error" type="error" showIcon title={error} action={sid ? <Button size="small" onClick={() => { setError(""); void restoreSession(sid) }}>重新加载</Button> : undefined} closable onClose={() => setError("")} />}
+        {error && <Alert className="chat-error" type="error" showIcon title={error} action={sid ? <Button size="small" onClick={() => { setError(""); void restoreSession(sid) }}>重新加载</Button> : undefined} closable onClose={() => setError("")} />}
         {catalogError && <Alert type="error" title={catalogError} action={<Button size="small" onClick={() => refreshCatalog().catch(e => setCatalogError(director2ErrorDetail(e, "加载失败")))}>重试</Button>} />}
         {catalog && (!catalog.enabled || !catalog.available) && <Alert type="warning" title={catalog.unavailable_reason || "请管理员配置大模型服务后开始对话"} />}
-        <div className="assistant-composer-shell">
-          <div className="assistant-composer">
-            {isHome && <div className="assistant-home-composer-heading"><span><Sparkles size={13} />{chosenSkillName || "短剧创作"}{chosenSkillName && <Button type="text" size="small" aria-label="移除 Skill" disabled={busy} icon={<X size={11} />} onClick={() => void select({ ...selections, skill_id: null })} />}</span>{!homeStarted && historyControl()}</div>}
-            <div className="assistant-composer-body">
-            {!isHome && chosenSkillName && <div className="assistant-selection-chips"><Tooltip classNames={{ root: "director-assistant-tooltip" }} title={chosenSkillName}><Tag className="assistant-skill-tag" icon={<Zap size={11} />} closable={!busy} closeIcon={<X size={11} aria-label="移除 Skill" />} onClose={e => { e.preventDefault(); if (!busy) void select({ ...selections, skill_id: null }) }}><span className="assistant-chip-label">{chosenSkillName}</span></Tag></Tooltip></div>}
-            <Input.TextArea ref={composerInput} value={draft} onChange={e => setDraft(e.target.value)} placeholder={isHome && !homeStarted ? "说说你的故事想法，也可以粘贴已有剧本…" : isEditing ? "试试说：“按分镜帮我铺轨”、“先转写音频”或“按真实声音上字幕”…" : "说说你的想法，或告诉我接下来想做什么…"} aria-label="给智能助手发送消息" autoSize={isHome ? false : { minRows: 2, maxRows: 10 }} maxLength={50000} disabled={sending || confirmingAction} onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); if (!busy && enabled && catalog?.available) void send() } }} variant="borderless" />
-            <div className="assistant-composer-toolbar">
-              <Popover trigger="click" placement="topLeft" destroyOnHidden open={picker === "skill"} onOpenChange={value => setPicker(value ? "skill" : null)} classNames={{ root: "director-assistant-tooltip assistant-picker-popover" }} content={resourcePicker("skill")}><Button type="text" size="small" disabled={busy} icon={<Zap size={14} />}>Skill{isHome && <ChevronDown size={10} />}</Button></Popover>
-              <Popover trigger="click" placement="topLeft" destroyOnHidden open={picker === "expert"} onOpenChange={value => setPicker(value ? "expert" : null)} classNames={{ root: "director-assistant-tooltip assistant-picker-popover" }} content={resourcePicker("expert")}><Tooltip classNames={{ root: "director-assistant-tooltip" }} title={chosenExpertName || "选择专家"}><Button type="text" size="small" aria-label="专家" aria-pressed={!!chosenExpertName} className={chosenExpertName ? "assistant-tool-selected" : undefined} disabled={busy} icon={<Wand2 size={14} />}><span className="assistant-expert-label">{chosenExpertName || "专家"}</span></Button></Tooltip></Popover>
-              <Popover trigger="click" placement="topLeft" content={<div className="assistant-picker"><Select aria-label="选择知识库" mode="multiple" showSearch filterOption={searchFilterOption} placeholder="选择参考知识库" value={selections.knowledge_ids} disabled={busy} options={catalog?.knowledge.map(k => ({ label: k.name, value: k.id, disabled: !k.documents.some(d => d.status === "ready") }))} onChange={v => { void select({ ...selections, knowledge_ids: v }) }} /><Button type="text" block onClick={() => setKnowledgeOpen(true)}>管理知识库与资料</Button></div>}><Tooltip classNames={{ root: "director-assistant-tooltip" }} title={chosenKnowledgeNames.length ? <div>{chosenKnowledgeNames.map((name, i) => <div key={selections.knowledge_ids[i]}>{name}</div>)}</div> : "选择知识库"}><Button type="text" size="small" aria-label="知识库" aria-pressed={selections.knowledge_ids.length > 0} className={selections.knowledge_ids.length ? "assistant-tool-selected" : undefined} disabled={busy} icon={<BookOpen size={14} />}>{isHome ? "参考资料" : "知识库"}{selections.knowledge_ids.length > 0 && <span className="assistant-knowledge-count">{selections.knowledge_ids.length}</span>}</Button></Tooltip></Popover>
-              <Popover trigger="click" placement="topRight" content={<div className="assistant-picker"><strong>推理模型</strong><Select aria-label="选择助手模型" showSearch filterOption={searchFilterOption} value={selections.model_id || undefined} options={catalog?.models.map(m => ({ label: m.label, value: m.id }))} disabled={busy} onChange={v => { void select({ ...selections, model_id: v }) }} /><p className="assistant-secondary">由管理员开放，切换仅影响本会话后续任务。</p></div>}><Button type="text" size="small" disabled={busy} icon={<Sparkles size={13} />}>模型<ChevronDown size={10} /></Button></Popover>
-              <Tooltip classNames={{ root: "director-assistant-tooltip" }} title={webSearchSupported ? (selections.web_search ? "已开启联网搜索，本轮可获取实时信息" : "开启联网搜索，获取实时信息并标注来源") : "当前模型未开放联网搜索"}><Button type="text" size="small" aria-label="联网搜索" aria-pressed={!!selections.web_search} className={selections.web_search && webSearchSupported ? "assistant-tool-selected" : undefined} disabled={busy || !webSearchSupported} icon={<Globe size={14} />} onClick={() => { if (!busy) void select({ ...selections, web_search: !selections.web_search }) }}>联网</Button></Tooltip>
-              <span className="assistant-toolbar-spacer" />
-              {isAssistantRunning(detail?.run) ? <Tooltip classNames={{ root: "director-assistant-tooltip" }} title="停止回复"><Button className="assistant-send" type="primary" shape="circle" aria-label="停止回复" icon={<Square size={12} />} onClick={stop} /></Tooltip> : <Button className="assistant-send" type="primary" shape="circle" aria-label="发送消息" loading={sending} disabled={!draft.trim() || !enabled || !catalog?.available || busy || (isEditing && !activeEditor)} icon={<ArrowUp size={16} />} onClick={() => send()} />}
+        <div className="chat-composer-shell">
+          <div className="chat-composer">
+            {isHome && <div className="chat-home-composer-heading"><span><Sparkles size={13} />{chosenSkillName || "短剧创作"}{chosenSkillName && <Button type="text" size="small" aria-label="移除 Skill" disabled={busy} icon={<X size={11} />} onClick={() => void select({ ...selections, skill_id: null })} />}</span>{!homeStarted && historyControl()}</div>}
+            <div className="chat-composer-body">
+            <AttachmentRail items={pendingAttachments} onRemove={id => setPendingAttachments(current => current.filter(item => item.id !== id))} />
+            <input ref={attachInput} type="file" multiple hidden accept=".txt,.md,.markdown,.json,.csv,.docx,.pdf,.png,.jpg,.jpeg,.webp,.gif,.bmp,.py,.ts,.tsx,.js,.sh,.sql,.log,.yml,.yaml" onChange={event => void pickAttachments(event.target.files)} />
+            {!isHome && chosenSkillName && <div className="chat-selection-chips"><Tooltip classNames={{ root: "director-assistant-tooltip" }} title={chosenSkillName}><Tag className="chat-skill-tag" icon={<Zap size={11} />} closable={!busy} closeIcon={<X size={11} aria-label="移除 Skill" />} onClose={e => { e.preventDefault(); if (!busy) void select({ ...selections, skill_id: null }) }}><span className="chat-chip-label">{chosenSkillName}</span></Tag></Tooltip></div>}
+            <Input.TextArea ref={composerInput} value={draft} onChange={e => setDraft(e.target.value)} placeholder={isHome && !homeStarted ? "说说你的故事想法，也可以粘贴已有剧本…" : isEditing ? "试试说：“按分镜帮我铺轨”、“先转写音频”或“按真实声音上字幕”…" : "说说你的想法，或告诉我接下来想做什么…"} aria-label="给智能助手发送消息" autoSize={isHome ? false : { minRows: 2, maxRows: 10 }} maxLength={50000} disabled={sending || confirmingAction} onKeyDown={composerKeyDown(() => void send(), () => busy || !enabled || !catalog?.available || uploadingAttachment)} variant="borderless" />
+            <div className="chat-composer-toolbar">
+              <Tooltip classNames={{ root: "director-assistant-tooltip" }} title="添加附件：文本、Markdown、DOCX、PDF 或图片（单文件 ≤20MB，最多 5 个）"><Button type="text" size="small" aria-label="添加附件" disabled={busy || uploadingAttachment} loading={uploadingAttachment} icon={<Paperclip size={14} />} onClick={() => attachInput.current?.click()} /></Tooltip>
+              <Popover trigger="click" placement="topLeft" destroyOnHidden open={picker === "skill"} onOpenChange={value => setPicker(value ? "skill" : null)} classNames={{ root: "director-assistant-tooltip chat-picker-popover" }} content={resourcePicker("skill")}><Button type="text" size="small" disabled={busy} icon={<Zap size={14} />}>Skill{isHome && <ChevronDown size={10} />}</Button></Popover>
+              <Popover trigger="click" placement="topLeft" destroyOnHidden open={picker === "expert"} onOpenChange={value => setPicker(value ? "expert" : null)} classNames={{ root: "director-assistant-tooltip chat-picker-popover" }} content={resourcePicker("expert")}><Tooltip classNames={{ root: "director-assistant-tooltip" }} title={chosenExpertName || "选择专家"}><Button type="text" size="small" aria-label="专家" aria-pressed={!!chosenExpertName} className={chosenExpertName ? "chat-tool-selected" : undefined} disabled={busy} icon={<Wand2 size={14} />}><span className="chat-expert-label">{chosenExpertName || "专家"}</span></Button></Tooltip></Popover>
+              <Popover trigger="click" placement="topLeft" content={<div className="chat-picker"><Select aria-label="选择知识库" mode="multiple" showSearch filterOption={searchFilterOption} placeholder="选择参考知识库" value={selections.knowledge_ids} disabled={busy} options={catalog?.knowledge.map(k => ({ label: k.name, value: k.id, disabled: !k.documents.some(d => d.status === "ready") }))} onChange={v => { void select({ ...selections, knowledge_ids: v }) }} /><Button type="text" block onClick={() => setKnowledgeOpen(true)}>管理知识库与资料</Button></div>}><Tooltip classNames={{ root: "director-assistant-tooltip" }} title={chosenKnowledgeNames.length ? <div>{chosenKnowledgeNames.map((name, i) => <div key={selections.knowledge_ids[i]}>{name}</div>)}</div> : "选择知识库"}><Button type="text" size="small" aria-label="知识库" aria-pressed={selections.knowledge_ids.length > 0} className={selections.knowledge_ids.length ? "chat-tool-selected" : undefined} disabled={busy} icon={<BookOpen size={14} />}>{isHome ? "参考资料" : "知识库"}{selections.knowledge_ids.length > 0 && <span className="chat-knowledge-count">{selections.knowledge_ids.length}</span>}</Button></Tooltip></Popover>
+              <Popover trigger="click" placement="topRight" content={<div className="chat-picker"><strong>推理模型</strong><Select aria-label="选择助手模型" showSearch filterOption={searchFilterOption} value={selections.model_id || undefined} options={catalog?.models.map(m => ({ label: m.label, value: m.id }))} disabled={busy} onChange={v => { void select({ ...selections, model_id: v }) }} /><p className="chat-secondary">由管理员开放，切换仅影响本会话后续任务。</p></div>}><Button type="text" size="small" disabled={busy} icon={<Sparkles size={13} />}>模型<ChevronDown size={10} /></Button></Popover>
+              <Tooltip classNames={{ root: "director-assistant-tooltip" }} title={webSearchSupported ? (selections.web_search ? "已开启联网搜索，本轮可获取实时信息" : "开启联网搜索，获取实时信息并标注来源") : "当前模型未开放联网搜索"}><Button type="text" size="small" aria-label="联网搜索" aria-pressed={!!selections.web_search} className={selections.web_search && webSearchSupported ? "chat-tool-selected" : undefined} disabled={busy || !webSearchSupported} icon={<Globe size={14} />} onClick={() => { if (!busy) void select({ ...selections, web_search: !selections.web_search }) }}>联网</Button></Tooltip>
+              <span className="chat-toolbar-spacer" />
+              {isAssistantRunning(detail?.run) ? <Tooltip classNames={{ root: "director-assistant-tooltip" }} title="停止回复"><Button className="chat-send" type="primary" shape="circle" aria-label="停止回复" icon={<Square size={12} />} onClick={stop} /></Tooltip> : <Button className="chat-send" type="primary" shape="circle" aria-label="发送消息" loading={sending} disabled={(!draft.trim() && pendingAttachments.length === 0) || !enabled || !catalog?.available || busy || uploadingAttachment || (isEditing && !activeEditor)} icon={<ArrowUp size={16} />} onClick={() => send()} />}
             </div>
             </div>
           </div>
-          {(!isHome || homeStarted) && <p className="assistant-composer-hint" title={selections.model_id}>{selections.model_id || "尚未选择模型"} · Enter 发送，Shift+Enter 换行</p>}
+          {(!isHome || homeStarted) && <p className="chat-composer-hint" title={selections.model_id}>{selections.model_id || "尚未选择模型"} · Enter 发送，Shift+Enter 换行</p>}
         </div>
-        {isHome && !homeStarted && <div className="assistant-home-suggestions">
+        {isHome && !homeStarted && <div className="chat-home-suggestions">
           {[
             ["写一个短剧", "帮我写一个短剧，先和我确认故事方向。"],
             ["修改剧本", "我想修改一个剧本，请先了解我希望调整的内容。"],
@@ -910,11 +983,12 @@ export default function DirectorAssistantProvider({ children, csrfToken, project
 
   return <AssistantContext.Provider value={{ enabled, ready: !!catalog || !!catalogError, open, setOpen: changeOpen, prompt: text => { setDraft(text); changeOpen(true, true); composerInput.current?.focus() }, registerEditor }}>
     <AssistantHomeContext.Provider value={{ active: homeStarted, surface: isHome ? workspace : null, creating: creatingProject, available: !!catalog?.available && enabled, startProject }}>
-    <div className={`assistant-app-host${isEditing && open ? " has-editing-assistant" : ""}${isProject && open ? " has-project-assistant" : ""}`} style={isEditing && open ? { paddingRight: dockWidth } : undefined}>{children}{isProject && open && <aside className="director-assistant-drawer director-project-assistant" aria-label="短剧助手"><header><span className="assistant-title"><Sparkles size={16} />短剧助手</span><Space size={2}>{historyControl()}<Button type="text" size="small" aria-label="新对话" disabled={busy} icon={<Plus size={16} />} onClick={newConversation}/><Button type="text" size="small" aria-label="关闭智能助手" icon={<X size={16} />} onClick={() => changeOpen(false, true)}/></Space></header>{workspace}</aside>}</div>
+    <div className={`chat-app-host${isEditing && open ? " has-editing-assistant" : ""}${isProject && open ? " has-project-assistant" : ""}`} style={isEditing && open ? { paddingRight: dockWidth } : undefined}>{children}{isProject && open && <aside className="director-assistant-drawer director-project-assistant" aria-label="短剧助手"><header><span className="chat-title"><Sparkles size={16} />短剧助手</span><Space size={2}>{trajectoryControl()}{historyControl()}<Button type="text" size="small" aria-label="新对话" disabled={busy} icon={<Plus size={16} />} onClick={newConversation}/><Button type="text" size="small" aria-label="关闭智能助手" icon={<X size={16} />} onClick={() => changeOpen(false, true)}/></Space></header>{workspace}</aside>}</div>
     </AssistantHomeContext.Provider>
     {!isHome && (enabled || catalogError) && !open && <Tooltip classNames={{ root: "director-assistant-tooltip" }} title={catalogError || "打开智能助手"}><Button className="director-assistant-launcher" type="primary" icon={<Sparkles size={18} />} onClick={() => { if (catalogError) void refreshCatalog().catch(e => setCatalogError(director2ErrorDetail(e, "助手加载失败"))); changeOpen(true, true) }}>智能助手</Button></Tooltip>}
-    {!isHome && !isProject && <Drawer title={<span className="assistant-title"><Sparkles size={16} />{isEditing ? "智能剪辑助手" : "智能助手"}</span>} open={open} onClose={() => changeOpen(false, true)} closable={false} mask={false} autoFocus={false} size={isEditing ? dockWidth : expanded ? Math.min(800, window.innerWidth - 100) : 480} rootClassName={`director-assistant-drawer${isEditing ? " is-editing-assistant" : ""}`} zIndex={1000} styles={{ root: { pointerEvents: "none" }, wrapper: { pointerEvents: "auto" }, body: { padding: 0, overflow: "hidden" }, header: { padding: "10px 14px" } }} extra={<Space size={2}>
+    {!isHome && !isProject && <Drawer title={<span className="chat-title"><Sparkles size={16} />{isEditing ? "智能剪辑助手" : "智能助手"}</span>} open={open} onClose={() => changeOpen(false, true)} closable={false} mask={false} autoFocus={false} size={isEditing ? dockWidth : expanded ? Math.min(800, window.innerWidth - 100) : 480} rootClassName={`director-assistant-drawer${isEditing ? " is-editing-assistant" : ""}`} zIndex={1000} styles={{ root: { pointerEvents: "none" }, wrapper: { pointerEvents: "auto" }, body: { padding: 0, overflow: "hidden" }, header: { padding: "10px 14px" } }} extra={<Space size={2}>
       <Tooltip classNames={{ root: "director-assistant-tooltip" }} title="新对话"><Button type="text" size="small" aria-label="新对话" disabled={busy} icon={<Plus size={16} />} onClick={newConversation} /></Tooltip>
+      {trajectoryControl()}
       {historyControl()}
       {!isEditing && <Tooltip classNames={{ root: "director-assistant-tooltip" }} title={expanded ? "收起宽度" : "展开宽度"}><Button type="text" size="small" aria-label={expanded ? "收起宽度" : "展开宽度"} icon={expanded ? <Minimize2 size={15} /> : <Maximize2 size={15} />} onClick={() => setExpanded(v => !v)} /></Tooltip>}
       <ThemeToggle tooltipClassName="director-assistant-tooltip" />
@@ -922,14 +996,15 @@ export default function DirectorAssistantProvider({ children, csrfToken, project
     </Space>}>
       {workspace}
     </Drawer>}
-    <Modal title={editingAction ? `${editingAction.title} · 需要你的授权` : "需要你的授权"} open={!!editingAction} onCancel={() => { if (!confirmingAction) { setEditingAction(null); setEditingOrder([]) } }} onOk={() => void confirmEditing()} confirmLoading={confirmingAction} okText={editingAction ? CONFIRM_LABELS[editingAction.operation] : "确认"} cancelText="关闭" width={480} centered zIndex={1200} maskClosable={!confirmingAction} keyboard={!confirmingAction} closable={!confirmingAction} cancelButtonProps={{ disabled: confirmingAction }} rootClassName="director-assistant-drawer assistant-edit-approval">
-      {editingAction && <><p className="assistant-edit-approval-intro">{editingAction.operation === "video_arrange" ? `将按以下顺序把 ${editingAction.count} 条视频铺到画面主轨：` : editingAction.operation === "subtitle_arrange" ? `将从分集对白生成 ${editingAction.count} 条字幕，放入时间线文字轨：` : editingAction.operation === "audio_subtitle" ? `将从音轨转写的 ${editingAction.transcript?.segment_count ?? 0} 段真实语音生成 ${editingAction.count} 条字幕，放入时间线文字轨：` : editingAction.operation === "subtitle_translate" ? `将把文字轨 ${editingAction.count} 条字幕翻译成简体中文，只改文本、不动时间：` : editingAction.operation === "hook_cut" ? `将按「${editingAction.strategy_title || "引流剪辑"}」重建画面与配音，保留 ${editingAction.count} 个镜头：` : editingAction.operation === "remove_waste" ? `将依据画面理解从画面轨移除 ${editingAction.count} 个废片镜头：` : `将按策略重建画面与配音，保留 ${editingAction.count} 个镜头：`}</p>{(isCutOperation(editingAction.operation) || isWasteOperation(editingAction.operation)) && <p className="assistant-edit-approval-evidence">理解依据：{understandingEvidence(editingAction)}</p>}{editingAction.operation === "audio_subtitle" && <p className="assistant-edit-approval-evidence">语音依据：{transcriptEvidence(editingAction)}</p>}{isCutOperation(editingAction.operation) && editingAction.transcript && <p className="assistant-edit-approval-evidence">语音依据：{transcriptEvidence(editingAction)}</p>}<ol className="assistant-edit-approval-list">{orderedEditingItems.map((item, i) => <li key={`${item.asset_id || item.beat_id || item.name}-${i}`}><span title={item.name}>{item.name}</span>{editingAction.operation === "video_arrange" ? <span className="assistant-edit-approval-order"><small>{item.duration?.toFixed(2)} 秒</small><Button size="small" type="text" aria-label="上移" disabled={i === 0 || confirmingAction} icon={<ArrowUp size={12} />} onClick={() => moveEditingItem(i, -1)} /><Button size="small" type="text" aria-label="下移" disabled={i === orderedEditingItems.length - 1 || confirmingAction} icon={<ArrowDown size={12} />} onClick={() => moveEditingItem(i, 1)} /></span> : <span className="assistant-edit-approval-meta"><small>{editingAction.operation === "audio_subtitle" ? `${item.start?.toFixed(2)}–${((item.start ?? 0) + (item.duration ?? 0)).toFixed(2)} 秒` : isCutOperation(editingAction.operation) ? `${item.action === "trim" ? "截取" : "保留"} ${item.duration?.toFixed(2)} 秒` : isWasteOperation(editingAction.operation) ? `移除 ${item.duration?.toFixed(2)} 秒` : `${item.duration?.toFixed(2)} 秒`}</small>{item.reason && <small className="assistant-edit-approval-reason" title={item.reason}>{item.reason}</small>}</span>}</li>)}</ol>{editingAction.operation === "hook_cut" && editingAction.principle && <p className="assistant-secondary">策略原则：{editingAction.principle}</p>}{editingAction.operation === "video_arrange" ? <p className="assistant-secondary">从 {(editingAction.append_at || 0).toFixed(2)} 秒处追加，共 {editingAction.total_duration.toFixed(2)} 秒。已有剪辑、文字和独立音频保留。</p> : editingAction.operation === "subtitle_arrange" ? <p className="assistant-secondary">共 {editingAction.total_duration.toFixed(2)} 秒。会替换上次自动生成的字幕，手动文字保留。</p> : editingAction.operation === "audio_subtitle" ? <p className="assistant-secondary">共 {editingAction.total_duration.toFixed(2)} 秒字幕时长。只替换上次自动生成的字幕，手动文字与画面剪辑保持不变。{editingAction.inaudible_count ? `${editingAction.inaudible_count} 段语音落在镜头外，本次未使用。` : ""}{editingAction.skipped_count ? `${editingAction.skipped_count} 处位置已有文字，已跳过。` : ""}</p> : editingAction.operation === "remove_waste" ? <p className="assistant-secondary">共移除 {editingAction.total_duration.toFixed(2)} 秒。只有画面理解给出明确废片证据的镜头会被清理；被移除镜头的配音一并移除，文字与音乐轨保留，执行后可在工具栏一次撤销。</p> : <p className="assistant-secondary">共 {editingAction.total_duration.toFixed(2)} 秒{editingAction.dropped_count ? `，略过 ${editingAction.dropped_count} 个镜头` : ""}{editingAction.trimmed_count ? `，截短 ${editingAction.trimmed_count} 个镜头` : ""}。手动文字与音乐轨保留，执行后可在工具栏一次撤销。</p>}{editingAction.operation === "video_arrange" && (editingAction.skipped_count || 0) > 0 && <p className="assistant-secondary">跳过 {editingAction.skipped_count} 项已铺轨或重复视频。</p>}{editingAction.operation === "video_arrange" && (editingAction.missing_video_count || 0) > 0 && <p className="assistant-secondary">{editingAction.missing_video_count} 个分镜尚无视频，未用分镜图替代。</p>}{isCaptionOperation(editingAction.operation) && !!editingAction.replaced_count && <p className="assistant-secondary">替换 {editingAction.replaced_count} 条上次自动字幕{editingAction.skipped_count ? `，跳过 ${editingAction.skipped_count} 处无对白或占用位置` : ""}。</p>}{actionError && <Alert showIcon type="error" title={actionError} />}</>}
+    <ChatTrajectory open={trajectoryOpen} onClose={() => setTrajectoryOpen(false)} load={() => sid ? loadAssistantTrajectory(sid) : Promise.reject(new Error("还没有会话"))} emptyHint="发送一条消息后即可查看模型收到的上下文与工具调用" />
+    <Modal title={editingAction ? `${editingAction.title} · 需要你的授权` : "需要你的授权"} open={!!editingAction} onCancel={() => { if (!confirmingAction) { setEditingAction(null); setEditingOrder([]) } }} onOk={() => void confirmEditing()} confirmLoading={confirmingAction} okText={editingAction ? CONFIRM_LABELS[editingAction.operation] : "确认"} cancelText="关闭" width={480} centered zIndex={1200} mask={{ closable: !confirmingAction }} keyboard={!confirmingAction} closable={!confirmingAction} cancelButtonProps={{ disabled: confirmingAction }} rootClassName="director-assistant-drawer chat-edit-approval">
+      {editingAction && <><p className="chat-edit-approval-intro">{editingAction.operation === "video_arrange" ? `将按以下顺序把 ${editingAction.count} 条视频铺到画面主轨：` : editingAction.operation === "subtitle_arrange" ? `将从分集对白生成 ${editingAction.count} 条字幕，放入时间线文字轨：` : editingAction.operation === "audio_subtitle" ? `将从音轨转写的 ${editingAction.transcript?.segment_count ?? 0} 段真实语音生成 ${editingAction.count} 条字幕，放入时间线文字轨：` : editingAction.operation === "subtitle_translate" ? `将把文字轨 ${editingAction.count} 条字幕翻译成简体中文，只改文本、不动时间：` : editingAction.operation === "hook_cut" ? `将按「${editingAction.strategy_title || "引流剪辑"}」重建画面与配音，保留 ${editingAction.count} 个镜头：` : editingAction.operation === "remove_waste" ? `将依据画面理解从画面轨移除 ${editingAction.count} 个废片镜头：` : `将按策略重建画面与配音，保留 ${editingAction.count} 个镜头：`}</p>{(isCutOperation(editingAction.operation) || isWasteOperation(editingAction.operation)) && <p className="chat-edit-approval-evidence">理解依据：{understandingEvidence(editingAction)}</p>}{editingAction.operation === "audio_subtitle" && <p className="chat-edit-approval-evidence">语音依据：{transcriptEvidence(editingAction)}</p>}{isCutOperation(editingAction.operation) && editingAction.transcript && <p className="chat-edit-approval-evidence">语音依据：{transcriptEvidence(editingAction)}</p>}<ol className="chat-edit-approval-list">{orderedEditingItems.map((item, i) => <li key={`${item.asset_id || item.beat_id || item.name}-${i}`}><span title={item.name}>{item.name}</span>{editingAction.operation === "video_arrange" ? <span className="chat-edit-approval-order"><small>{item.duration?.toFixed(2)} 秒</small><Button size="small" type="text" aria-label="上移" disabled={i === 0 || confirmingAction} icon={<ArrowUp size={12} />} onClick={() => moveEditingItem(i, -1)} /><Button size="small" type="text" aria-label="下移" disabled={i === orderedEditingItems.length - 1 || confirmingAction} icon={<ArrowDown size={12} />} onClick={() => moveEditingItem(i, 1)} /></span> : <span className="chat-edit-approval-meta"><small>{editingAction.operation === "audio_subtitle" ? `${item.start?.toFixed(2)}–${((item.start ?? 0) + (item.duration ?? 0)).toFixed(2)} 秒` : isCutOperation(editingAction.operation) ? `${item.action === "trim" ? "截取" : "保留"} ${item.duration?.toFixed(2)} 秒` : isWasteOperation(editingAction.operation) ? `移除 ${item.duration?.toFixed(2)} 秒` : `${item.duration?.toFixed(2)} 秒`}</small>{item.reason && <small className="chat-edit-approval-reason" title={item.reason}>{item.reason}</small>}</span>}</li>)}</ol>{editingAction.operation === "hook_cut" && editingAction.principle && <p className="chat-secondary">策略原则：{editingAction.principle}</p>}{editingAction.operation === "video_arrange" ? <p className="chat-secondary">从 {(editingAction.append_at || 0).toFixed(2)} 秒处追加，共 {editingAction.total_duration.toFixed(2)} 秒。已有剪辑、文字和独立音频保留。</p> : editingAction.operation === "subtitle_arrange" ? <p className="chat-secondary">共 {editingAction.total_duration.toFixed(2)} 秒。会替换上次自动生成的字幕，手动文字保留。</p> : editingAction.operation === "audio_subtitle" ? <p className="chat-secondary">共 {editingAction.total_duration.toFixed(2)} 秒字幕时长。只替换上次自动生成的字幕，手动文字与画面剪辑保持不变。{editingAction.inaudible_count ? `${editingAction.inaudible_count} 段语音落在镜头外，本次未使用。` : ""}{editingAction.skipped_count ? `${editingAction.skipped_count} 处位置已有文字，已跳过。` : ""}</p> : editingAction.operation === "remove_waste" ? <p className="chat-secondary">共移除 {editingAction.total_duration.toFixed(2)} 秒。只有画面理解给出明确废片证据的镜头会被清理；被移除镜头的配音一并移除，文字与音乐轨保留，执行后可在工具栏一次撤销。</p> : <p className="chat-secondary">共 {editingAction.total_duration.toFixed(2)} 秒{editingAction.dropped_count ? `，略过 ${editingAction.dropped_count} 个镜头` : ""}{editingAction.trimmed_count ? `，截短 ${editingAction.trimmed_count} 个镜头` : ""}。手动文字与音乐轨保留，执行后可在工具栏一次撤销。</p>}{editingAction.operation === "video_arrange" && (editingAction.skipped_count || 0) > 0 && <p className="chat-secondary">跳过 {editingAction.skipped_count} 项已铺轨或重复视频。</p>}{editingAction.operation === "video_arrange" && (editingAction.missing_video_count || 0) > 0 && <p className="chat-secondary">{editingAction.missing_video_count} 个分镜尚无视频，未用分镜图替代。</p>}{isCaptionOperation(editingAction.operation) && !!editingAction.replaced_count && <p className="chat-secondary">替换 {editingAction.replaced_count} 条上次自动字幕{editingAction.skipped_count ? `，跳过 ${editingAction.skipped_count} 处无对白或占用位置` : ""}。</p>}{actionError && <Alert showIcon type="error" title={actionError} />}</>}
     </Modal>
     {market && <ResourceMarket key={market} open tab={market} resources={catalog?.resources || []} csrfToken={csrfToken} canManagePlatform={!!catalog?.can_manage_platform} selectedVersions={{ skill: selections.skill_id, expert: selections.expert_id }} onClose={() => setMarket(null)} onRefresh={refreshCatalog} onSelect={selectResource} />}
     <KnowledgeManager open={knowledgeOpen} libraries={catalog?.knowledge || []} csrfToken={csrfToken} onClose={() => setKnowledgeOpen(false)} onRefresh={refreshCatalog} />
     <ArtifactDialog artifact={artifact} projectId={detail?.session.project_id || null} csrfToken={csrfToken} onClose={() => setArtifact(null)} onApplied={async () => { if (sid) await loadDetail(sid) }} />
     <Modal title="确认媒体任务" open={!!media} onCancel={() => { if (!confirmingMedia) setMedia(null) }} onOk={confirmMedia} confirmLoading={confirmingMedia} okText="确认并执行" cancelText="取消" zIndex={1200}>
-      {media && <><h3>{media.title}</h3><p>目标工程：{media.project_name}</p><p>任务类型：{mediaLabels[media.media_type]} · {media.quantity} 份任务</p><p>生成模型：{media.model_name}</p><p>目标：{media.target_name || media.asset_id || media.episode_id}</p>{media.creation_parameters?.map((p, i) => <p key={i}>{p.label}：{String(p.value ?? "默认")}</p>)}<Collapse items={[{ key: "options", label: "运行参数", children: <pre className="assistant-reference-text">{JSON.stringify(media.options, null, 2)}</pre> }]} /><Alert type="info" showIcon title="确认后提交生成" description="图片、视频与配音按当前供应商配置执行，可能消耗供应商额度。" /></>}
+      {media && <><h3>{media.title}</h3><p>目标工程：{media.project_name}</p><p>任务类型：{mediaLabels[media.media_type]} · {media.quantity} 份任务</p><p>生成模型：{media.model_name}</p><p>目标：{media.target_name || media.asset_id || media.episode_id}</p>{media.creation_parameters?.map((p, i) => <p key={i}>{p.label}：{String(p.value ?? "默认")}</p>)}<Collapse items={[{ key: "options", label: "运行参数", children: <pre className="chat-reference-text">{JSON.stringify(media.options, null, 2)}</pre> }]} /><Alert type="info" showIcon title="确认后提交生成" description="图片、视频与配音按当前供应商配置执行，可能消耗供应商额度。" /></>}
     </Modal>
     <Modal title="继续旧版 AI 任务" open={legacyOpen} onCancel={() => setLegacyOpen(false)} footer={<Button danger onClick={async () => { if (!legacy || !detail?.session.project_id) return; try { await cancelAiOperation(csrfToken, detail.session.project_id, legacy.id); setLegacyOpen(false); setLegacy(null) } catch (e) { message.error(director2ErrorDetail(e, "取消失败")) } }}>取消旧任务</Button>} width={1160} zIndex={1200} destroyOnHidden>
       {legacyOpen && detail?.session.project_id && <Director2AiStudioPane csrfToken={csrfToken} projectId={detail.session.project_id} onNavigate={menu => { setLegacyOpen(false); navigate(director2ProjectPath(detail.session.project_id!, menu)) }} />}

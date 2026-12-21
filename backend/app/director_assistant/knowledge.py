@@ -83,29 +83,48 @@ def split_sections(pages: list[tuple[str, str]]) -> list[dict]:
 
 
 class KnowledgeService:
-    def __init__(self, repo: AssistantRepository, upload_dir: Path):
+    def __init__(self, repo: AssistantRepository, upload_dir: Path, *, app: str = "director", seed: bool = True):
         self.repo, self.upload_dir = repo, upload_dir.resolve()
+        self.app = app
         existing = repo.list("", "knowledge")
-        if not any(x["id"] == "builtin-kb-journey" for x in existing):
+        if seed and app == "director" and not any(x["id"] == "builtin-kb-journey" for x in existing):
             kb = repo.insert("", "knowledge", {"name": "西游记设定示例", "description": "工作台编写的创作参考摘要，非原著全文或引文。", "builtin": True}, record_id="builtin-kb-journey")
             doc = repo.insert("", "knowledge_document", {"filename": "西游记人物与世界观示例.md", "knowledge_id": kb["id"], "builtin": True}, parent=kb["id"])
             for chunk in split_sections([("示例摘要", "# 取经与师徒\n《西游记》的取经主线围绕唐僧、孙悟空、猪八戒、沙僧西行展开。孙悟空曾大闹天宫，后护送唐僧取经；猪八戒与沙僧也各有天界往事。师徒在旅途中遭遇妖怪、考验与价值冲突。\n# 三界与人物关系\n故事包含天界、人间与幽冥等空间。天庭、佛门、地方神祇和妖怪形成复杂关系。进行悬疑二创时可围绕身份、动机、隐情和取经途中事件展开；新增阴谋和人物关系属于创作设定，应与原著事实区分。\n# 使用说明\n本库是工作台整理的简短入门示例。具体回目、人物细节和原文引句请导入对应原著资料后查证，不能把本摘要当成原著引文。")]):
                 repo.insert("", "knowledge_chunk", {**chunk, "knowledge_id": kb["id"], "filename": doc["filename"]}, parent=doc["id"])
 
+    def in_module(self, record: dict) -> bool:
+        value = record.get("app")
+        return value == self.app or (self.app == "director" and not value)
+
+    def ensure_builtin(self, record_id: str, name: str, description: str, filename: str, text: str) -> None:
+        existing = self.repo.list("", "knowledge")
+        if any(x["id"] == record_id for x in existing):
+            return
+        kb = self.repo.insert("", "knowledge", {"name": name, "description": description, "builtin": True, "app": self.app}, record_id=record_id)
+        doc = self.repo.insert("", "knowledge_document", {"filename": filename, "knowledge_id": kb["id"], "builtin": True}, parent=kb["id"])
+        for chunk in split_sections([("示例摘要", text)]):
+            self.repo.insert("", "knowledge_chunk", {**chunk, "knowledge_id": kb["id"], "filename": doc["filename"]}, parent=doc["id"])
+
     def catalog(self, owner: str) -> list[dict]:
         output = []
         for kb in self.repo.list(owner, "knowledge", shared=True):
+            if not self.in_module(kb):
+                continue
             docs = self.repo.list(owner, "knowledge_document", parent=kb["id"], shared=True)
             output.append({**kb, "documents": [{k: v for k, v in d.items() if k != "source_path"} for d in docs]})
         return output
 
     def upload(self, owner: str, knowledge_id: str, filename: str, data: bytes) -> dict:
-        self.repo.get(owner, knowledge_id, "knowledge")
+        knowledge = self.repo.get(owner, knowledge_id, "knowledge")
+        if not self.in_module(knowledge):
+            raise ValueError("该知识库不属于当前模块")
         suffix = Path(filename).suffix.lower()
         if suffix not in {".txt", ".md", ".docx", ".pdf"} or len(data) > MAX_UPLOAD or not data:
             raise ValueError("请选择20MB以内的 TXT、Markdown、DOCX 或文字型 PDF")
         doc_id = identifier("akd")
-        path = self.upload_dir / "director-assistant" / (doc_id + suffix)
+        folder = "workspace-assistant" if self.app == "workspace" else "director-assistant"
+        path = self.upload_dir / folder / (doc_id + suffix)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         doc = self.repo.insert(owner, "knowledge_document", {"knowledge_id": knowledge_id, "filename": Path(filename).name[:255], "source_path": str(path), "error": None}, parent=knowledge_id, record_id=doc_id, status="parsing")
@@ -140,7 +159,9 @@ class KnowledgeService:
     def search(self, owner: str, knowledge_ids: list[str], query: str, *, limit=5) -> list[dict]:
         chunks = []
         for kid in knowledge_ids:
-            self.repo.get(owner, kid, "knowledge", shared=True)
+            knowledge = self.repo.get(owner, kid, "knowledge", shared=True)
+            if not self.in_module(knowledge):
+                raise ValueError("只能检索当前模块选择的知识库")
             for doc in self.repo.list(owner, "knowledge_document", parent=kid, shared=True):
                 if doc["status"] == "ready":
                     chunks.extend(self.repo.list(owner, "knowledge_chunk", parent=doc["id"], shared=True, limit=15000))
@@ -167,5 +188,7 @@ class KnowledgeService:
         chunk = self.repo.get(owner, chunk_id, "knowledge_chunk", shared=True)
         if chunk["knowledge_id"] not in knowledge_ids:
             raise ValueError("只能读取当前会话选择的知识库")
-        self.repo.get(owner, chunk["knowledge_id"], "knowledge", shared=True)
+        knowledge = self.repo.get(owner, chunk["knowledge_id"], "knowledge", shared=True)
+        if not self.in_module(knowledge):
+            raise ValueError("只能读取当前模块选择的知识库")
         return {k: chunk[k] for k in ("id", "knowledge_id", "filename", "section", "page", "text")}

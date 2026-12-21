@@ -1,0 +1,39 @@
+/* Markdown 表格卡片（创作空间 / 导演台 / 画布共用）。
+   颜色走 --director-* → --studio-* 降级链：在导演台与画布助手内取到前者，
+   在创作空间取到后者，两套主题都由根变量切换。 */
+
+.chat-table-block {
+  position: relative;
+  margin: 12px 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--director-inset, var(--studio-surface-raised));
+}
+.chat-table-block:first-child { margin-top: 0; }
+.chat-table-block:last-child { margin-bottom: 0; }
+.chat-table-block > table { margin: 0; }
+
+.chat-table-toolbar {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 2;
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--director-line, var(--studio-border));
+  border-radius: 8px;
+  background: var(--director-surface, var(--studio-surface));
+  box-shadow: 0 1px 4px var(--studio-hover);
+  opacity: 0;
+  transition: opacity .15s ease;
+}
+.chat-table-block:hover .chat-table-toolbar,
+.chat-table-block:focus-within .chat-table-toolbar { opacity: 1; }
+.chat-table-toolbar .ant-btn { color: var(--director-ink-2, var(--studio-text-muted)); }
+.chat-table-toolbar .ant-btn:hover { color: var(--director-ink, var(--studio-text)); }
+
+.chat-table-preview table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; font-size: 15px; }
+.chat-table-preview th,
+.chat-table-preview td { padding: 7px 10px; border: 1px solid var(--director-line, var(--studio-border)); }
+.chat-table-preview pre { margin: 0; white-space: pre-wrap; font-size: 13px; }

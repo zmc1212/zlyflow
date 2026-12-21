@@ -920,7 +920,7 @@ export default function Director2AiStudioPane({
           </div>
         </section>
       </div>
-      <Drawer title={viewingStage ? STAGES.find((stage) => stage.key === viewingStage)?.label : "阶段结果"} open={Boolean(viewingStage)} onClose={() => setViewingStage(null)} width={520}>
+      <Drawer title={viewingStage ? STAGES.find((stage) => stage.key === viewingStage)?.label : "阶段结果"} open={Boolean(viewingStage)} onClose={() => setViewingStage(null)} size={520}>
         {viewingStage ? <Space direction="vertical" size={18} style={{ width: "100%" }}>
           {viewingChoices ? <DirectorLiveStepChoices items={viewingChoices.choices} fallback={viewingChoices.choiceFallback} inset={false} /> : null}
           {stageContent(viewingStage) || <p>{stagePreview(viewingStage)}</p>}

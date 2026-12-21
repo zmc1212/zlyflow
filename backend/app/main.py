@@ -170,10 +170,12 @@ from .media_studio.routers.featured_music_router import register_featured_music_
 from .media_studio.routers.showcase_router import register_showcase_routes
 from .director_assistant.routes import register_assistant_routes
 from .canvas_assistant.routes import register_canvas_assistant_routes
+from .workspace_assistant.routes import register_workspace_assistant_routes
 from .script_diagnosis.routes import register_diagnosis_routes
 from .script_diagnosis.service import DiagnosisService
 from .director_assistant.service import AssistantService
 from .canvas_assistant.service import CanvasAssistantService
+from .workspace_assistant.service import WorkspaceAssistantService
 from .media_studio.services.ai_generation_service import AiGenerationService
 from .media_studio.services.asset_extraction_job_service import AssetExtractionJobService
 from .media_studio.services.episode_video_service import EpisodeVideoService
@@ -193,6 +195,7 @@ from .music_yue2_client import YuE2Error
 from .qiniu_provider import QiniuProviderService
 from .request_log import RequestLogMiddleware, write_request_log
 from .mcp_gateway.routes import register_mcp_routes
+from .dsh_gateway import register_dsh_routes
 from .mcp_gateway.store import McpStore
 from .styling_assets import register_styling_asset_routes
 
@@ -1015,6 +1018,10 @@ async def lifespan(app: FastAPI):
         AiGenerationService.recover_orphaned_jobs()
     app.state.director_assistant = AssistantService(store, llm_provider, settings.uploads_dir, vlm_provider, credits=app.state.credits)
     app.state.director_assistant.recover()
+    app.state.workspace_assistant = WorkspaceAssistantService(
+        store, llm_provider, settings.uploads_dir, credits=app.state.credits, vlm_provider=vlm_provider,
+    )
+    app.state.workspace_assistant.recover()
 
     def canvas_workflows_for(owner: str) -> list:
         return filter_workflow_definitions(app.state.store, owner, listed_workflows())
@@ -1036,6 +1043,8 @@ async def lifespan(app: FastAPI):
         workflows_for=canvas_workflows_for,
         workflow_availability=canvas_workflow_availability,
         library_provider=canvas_library_entries,
+        uploads_dir=settings.uploads_dir,
+        vlm_provider=vlm_provider,
     )
     app.state.canvas_assistant.recover()
     app.state.script_diagnosis = DiagnosisService(store, llm_provider)
@@ -1087,6 +1096,7 @@ app = FastAPI(
         {"name": "导演台2", "description": "AI Media Studio：按项目组织的内容库、资产库、剧集工坊与全部任务（复刻自 dev0914）。"},
         {"name": "灵感示例", "description": "示例库：管理员把真实出片冻结成可复现配方，所有用户浏览并一键回填创作台。"},
         {"name": "音乐", "description": "远端 YuE2 Studio 音乐生成：任务提交、状态轮询与成品曲库。"},
+        {"name": "创作空间", "description": "独立于剧本工程的自由创作对话：自定义专家、通用 Skill 包、知识库与联网检索。"},
         {"name": "积分", "description": "用户积分账户、流水与提交预估；管理端充值调整与价格表。"},
     ],
     lifespan=lifespan,
@@ -1112,8 +1122,10 @@ register_showcase_routes(
 )
 register_assistant_routes(app, current_user=current_user, mutating_user=mutating_user)
 register_canvas_assistant_routes(app, current_user=current_user, mutating_user=mutating_user)
+register_workspace_assistant_routes(app, current_user=current_user, mutating_user=mutating_user)
 register_styling_asset_routes(app, current_user=current_user, root=settings.styling_assets_dir)
 register_diagnosis_routes(app, current_user=current_user, mutating_user=mutating_user)
+register_dsh_routes(app)
 app.add_middleware(RequestLogMiddleware)
 
 

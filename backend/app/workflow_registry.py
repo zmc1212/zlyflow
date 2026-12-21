@@ -3022,6 +3022,20 @@ WORKFLOWS: tuple[WorkflowDefinition, ...] = (
         result_compare="overlay",
     ),
     WorkflowDefinition(
+        JobMode.MINIMAX_H3_IMAGE_UPSCALE.value,
+        "MiniMax H3 图像高清修复",
+        "上传 1 张待修复图片，用 MiniMax H3 官方 3D latent upscaler 直接在 latent 空间"
+        "放大 2x 再解码回像素，清晰度、细节和纹理保真度均高于像素插值。纯本地免费。"
+        "references[0] 为待修复原图，输出约 4-6 MP 高清图（按原图宽高比缩放）。",
+        "single",
+        1,
+        1,
+        ("待修复原图",),
+        media_type="image",
+        executor="comfyui",
+        catalog_group=CATALOG_GROUP_IMAGE,
+    ),
+    WorkflowDefinition(
         JobMode.MINIMAX_H3_AVATAR.value,
         "H3 数字人口播",
         "上传人物形象图与口播音频，生成口型与语音精确同步的说话视频：H3 原生音画一体驱动，"
@@ -3970,6 +3984,10 @@ COMFY_IMAGE_WORKFLOW_IDS = {
 # media_type=image、executor=comfyui，跑在当前连接的视频服务实例上）。
 H3_IMAGE_WORKFLOWS = {JobMode.MINIMAX_H3_IMAGE_T2I, JobMode.MINIMAX_H3_IMAGE_EDIT}
 H3_IMAGE_WORKFLOW_IDS = {item.value for item in H3_IMAGE_WORKFLOWS}
+
+# MiniMax H3 latent 图像高清修复（单张图 → latent upscale → 高清输出），
+# 独立于文生图/编辑的专用 builder，走 ComfyUI 本地节点。
+H3_IMAGE_UPSCALE_WORKFLOW_IDS = {JobMode.MINIMAX_H3_IMAGE_UPSCALE.value}
 
 # 图片服务生成 + 本地合成的复合图片工作流（executor=grs，但不是图片服务目录模型）。
 COMPOSITE_IMAGE_WORKFLOW_IDS = {

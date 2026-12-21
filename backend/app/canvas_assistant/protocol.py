@@ -159,6 +159,7 @@ class MessageCreate(StrictModel):
     question_id: str | None = Field(default=None, max_length=96)
     answer_values: list[str] = Field(default_factory=list, max_length=12)
     skip: bool = False
+    attachment_ids: list[str] = Field(default_factory=list, max_length=5)
     context: MessageContext | None = None
 
 

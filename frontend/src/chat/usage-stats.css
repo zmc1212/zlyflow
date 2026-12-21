@@ -1,0 +1,40 @@
+/* 会话用量卡（创作空间 / 画布助手共用）。
+   颜色走 --director-* → --studio-* 降级链，两处宿主与两套主题都能取到值。 */
+
+.chat-usage-stats {
+  display: flex;
+  flex-direction: column;
+  min-width: 250px;
+  color: var(--director-ink, var(--studio-text));
+  font-size: 13px;
+}
+.chat-usage-stats > strong { font-size: 13px; font-weight: 600; }
+.chat-usage-stats > p {
+  margin: 2px 0 6px;
+  color: var(--director-ink-2, var(--studio-text-muted));
+  font-size: 12px;
+  line-height: 1.6;
+}
+.chat-usage-stats > p:last-child { margin: 6px 0 0; }
+.chat-usage-stats .chat-usage-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 6px 0;
+  border-bottom: 1px dashed var(--director-line, var(--studio-border));
+}
+.chat-usage-stats .chat-usage-row:last-of-type { border-bottom: 0; }
+.chat-usage-stats .chat-usage-row span { flex-shrink: 0; color: var(--director-ink-2, var(--studio-text-muted)); }
+.chat-usage-stats .chat-usage-row b {
+  font-weight: 600;
+  color: var(--director-ink, var(--studio-text));
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.chat-usage-stats .chat-usage-row small {
+  display: block;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--director-ink-3, var(--studio-text-subtle));
+}

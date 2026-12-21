@@ -3,7 +3,7 @@ import { Alert, Button, Space, Tag, Tooltip } from "antd"
 import { Check, Coins, FilePenLine, Link2, ListPlus, PenLine, Play, Replace, Shirt, Sparkles, Trash2, Upload } from "lucide-react"
 import { canvasAssistantMutate, describeOp, formatOptionChips, OP_LABELS, type CanvasAssistantOp, type CanvasProposal } from "./api"
 
-// 画布方案卡与导演台的产物卡/媒体审批卡同构：assistant-deliverable 容器 + ops 清单。
+// 画布方案卡与导演台的产物卡/媒体审批卡同构：chat-deliverable 容器 + ops 清单。
 // 注意：不能用裸 tone-orange 类名——index.css 里有导演台海报 mockup 的全局
 // .tone-orange 渐变背景，会类名冲突涂满整行；submit/delete 行用 tone-submit。
 
@@ -173,7 +173,7 @@ export default function CanvasProposalCard({ proposal, modes, csrfToken, apply, 
       ? <Tag className="canvas-assistant-status-tag">已忽略</Tag>
       : <Tag className="canvas-assistant-status-tag">待确认</Tag>
 
-  return <section className={`assistant-deliverable canvas-assistant-proposal${settled ? " is-settled" : ""}`} aria-label="画布操作方案">
+  return <section className={`chat-deliverable canvas-assistant-proposal${settled ? " is-settled" : ""}`} aria-label="画布操作方案">
     <div><Sparkles size={17} /><strong>{proposal.title}</strong>{statusTag}</div>
     {superseded && !settled && <div className="canvas-assistant-superseded-hint">画布上已有更新的待确认方案，请先处理新方案，或忽略本卡避免重复创建节点。</div>}
     {reverted === "partial" && <div className="canvas-assistant-superseded-hint">本方案应用的节点有一部分已被撤销或删除，卡片状态可能与画布不一致。</div>}

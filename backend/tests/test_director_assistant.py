@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from backend.app.director_assistant.knowledge import extract_document, split_sections
 from backend.app.director_assistant.protocol import NATIVE_SYSTEM_PROMPT, SYSTEM_PROMPT, ArtifactDraft, AssistantTurn, Question
 from backend.app.director_assistant.repository import AssistantConflict, AssistantNotFound, dumps
+from backend.app.director_assistant.repository import identifier
 from backend.app.director_assistant.routes import register_assistant_routes
 from backend.app.director_assistant.service import AssistantService
 from backend.app.director_assistant.resources import ResourceService
@@ -197,6 +198,141 @@ class AssistantTests(unittest.TestCase):
         self.assertTrue(all(len(c["text"]) <= 1401 for c in chunks))
         with self.assertRaises(ValueError):
             split_sections([("空白页", "")])
+
+    def test_attachment_text_enters_context_and_image_without_vlm_degrades(self):
+        """附件：文本进上下文；没有视觉模型时图片如实标成读不到，不假装看过。"""
+        note = self.service.attachments.upload("alice", "设定.md", "# 深海\n主色调是深海蓝".encode("utf-8"), identifier="att-text")
+        self.assertEqual(note["kind"], "text")
+        self.assertIn("深海蓝", note["preview"])
+        image = self.service.attachments.upload("alice", "参考.png", b"\x89PNG\r\n\x1a\n" + b"0" * 32, identifier="att-img")
+        self.assertEqual(image["kind"], "image")
+
+        self.llm.assistant_chat.side_effect = lambda messages, model, callback=None: self.reply({"text": "收到。"}, callback)
+        session = self.session()
+        with patch("backend.app.director_assistant.service._EXECUTOR.submit"):
+            run = self.service.send("alice", session["id"], {
+                "text": "", "client_message_id": "attach-00001",
+                "attachment_ids": ["att-text", "att-img"],
+            })
+        self.service.run("alice", run["id"])
+        detail = self.service.detail("alice", session["id"])
+        parts = detail["messages"][0]["parts"]
+        kinds = [part["type"] for part in parts]
+        self.assertIn("attachment", kinds)
+        sent = self.llm.assistant_chat.call_args.args[0]
+        joined = "\n".join(str(message.get("content") or "") for message in sent)
+        self.assertIn("深海蓝", joined)
+        self.assertIn("未配置可用的视觉模型", joined)
+        assistant_parts = detail["messages"][-1]["parts"]
+        tools = [part for part in assistant_parts if part.get("type") == "tool"]
+        self.assertTrue(any(part.get("name") == "vision_describe" and part.get("status") == "failed" for part in tools))
+        # 图片附件自身的 text 被替换成「读不到」的说明，而不是空的或伪造的描述
+        self.assertIn("无法读取画面内容", self.attachments_detail(detail, "att-img"))
+
+    @staticmethod
+    def attachments_detail(detail, attachment_id):
+        for message in detail["messages"]:
+            for part in message.get("parts") or []:
+                if part.get("type") == "attachment" and (part.get("attachment") or {}).get("id") == attachment_id:
+                    return str(part.get("text") or "")
+        return "missing"
+
+    def test_long_history_is_compacted_and_early_facts_survive(self):
+        """长会话先压成检查点：早期确认进摘要，被覆盖的原文不再重复注入。"""
+        session = self.session(project_id="p")
+        for index in range(30):
+            self.repo.insert("alice", "message", {
+                "role": "user", "run_id": "",
+                "parts": [{"type": "markdown", "text": f"第{index}轮确认：横屏 16:9，主角叫憨宝。"}],
+                "selections": {},
+            }, parent=session["id"])
+            self.repo.insert("alice", "message", {
+                "role": "assistant", "run_id": "",
+                "parts": [{"type": "markdown", "text": "很长的回复正文。" * 300}],
+                "selections": {},
+            }, parent=session["id"])
+        self.service.assembler.context_tokens = 6_000
+        self.service.assembler.output_reserve = 1_000
+        self.service.assembler.history_chars = 500
+        captured: list[dict] = []
+        self.llm.assistant_chat.side_effect = lambda messages, model, callback=None: (
+            captured.extend(messages) or self.reply({"text": "好的。"}, callback)
+        )
+        with patch("backend.app.director_assistant.service._EXECUTOR.submit"):
+            run = self.service.send("alice", session["id"], {"text": "继续", "client_message_id": "budget-1234"})
+        self.service.run("alice", run["id"])
+
+        # 1) 压缩事件只追加到轨迹，原始消息一条不少
+        trajectory = self.service.trajectory("alice", session["id"])
+        kinds = [event["kind"] for event in trajectory["events"]]
+        for kind in ("compaction", "context_assembled", "model_response", "run_finished"):
+            self.assertIn(kind, kinds)
+        self.assertEqual(len(self.repo.list("alice", "message", parent=session["id"], limit=10000)), 62)
+
+        # 2) 检查点覆盖了早期消息，且被覆盖的原文不再作为历史注入
+        compaction = next(event for event in trajectory["events"] if event["kind"] == "compaction")
+        covered = set(compaction["payload"]["covered_message_ids"])
+        self.assertGreaterEqual(len(covered), 12)
+        checkpoint_text = next(
+            message for message in captured
+            if message["role"] == "system" and "较早对话的检查点" in message["content"]
+        )
+        self.assertIn("第0轮确认", checkpoint_text["content"])
+        # 摘要里带上早期事实：真实模型摘要或规则摘要都不允许丢掉开头这轮确认
+        self.assertIn("横屏 16:9", checkpoint_text["content"])
+
+        assembled = [event for event in trajectory["events"] if event["kind"] == "context_assembled"]
+        snapshot = assembled[0]["payload"]
+        self.assertIsNotNone(snapshot.get("checkpoint"))
+        self.assertGreaterEqual(snapshot["checkpoint"]["covered_sequence"], 12)
+        self.assertLess(snapshot["layers"][0]["count"], 20)
+        self.assertLessEqual(snapshot["layers"][0]["tokens"], snapshot["available_tokens"])
+
+        # 3) 本轮问题仍在上下文里，且不会重复塞一份被压缩的旧原文
+        user_messages = [m for m in captured if m["role"] == "user"]
+        self.assertTrue(any("继续" in str(m.get("content") or "") for m in user_messages))
+        self.assertLessEqual(len(user_messages), 10)
+
+    def test_short_history_keeps_early_confirmations_as_decisions(self):
+        """未到压缩阈值时仍走「丢弃 + 已确认决策」的老路径，早期确认不丢。"""
+        session = self.session(project_id="p")
+        for index in range(4):
+            self.repo.insert("alice", "message", {
+                "role": "user", "run_id": "",
+                "parts": [{"type": "markdown", "text": f"第{index}轮确认：横屏 16:9。"}],
+                "selections": {},
+            }, parent=session["id"])
+            self.repo.insert("alice", "message", {
+                "role": "assistant", "run_id": "",
+                "parts": [{"type": "markdown", "text": "很长的回复正文。" * 400}],
+                "selections": {},
+            }, parent=session["id"])
+        self.service.assembler.context_tokens = 5_000
+        self.service.assembler.output_reserve = 1_500
+        captured: list[dict] = []
+        self.llm.assistant_chat.side_effect = lambda messages, model, callback=None: (
+            captured.extend(messages) or self.reply({"text": "好的。"}, callback)
+        )
+        with patch("backend.app.director_assistant.service._EXECUTOR.submit"):
+            run = self.service.send("alice", session["id"], {"text": "继续", "client_message_id": "budget-5678"})
+        self.service.run("alice", run["id"])
+
+        kinds = [event["kind"] for event in self.service.trajectory("alice", session["id"])["events"]]
+        self.assertNotIn("compaction", kinds)
+        decisions = next(message for message in captured if message["role"] == "system" and "已确认对话记录" in message["content"])
+        self.assertIn("第0轮确认", decisions["content"])
+
+    def test_trajectory_endpoint_lists_events_for_owner_only(self):
+        session = self.session()
+        with patch("backend.app.director_assistant.service._EXECUTOR.submit"):
+            run = self.service.send("alice", session["id"], {"text": "先聊人物。", "client_message_id": "trace-1234"})
+        self.service.run("alice", run["id"])
+        payload = self.service.trajectory("alice", session["id"], 0, 50, True)
+        self.assertEqual(payload["checkpoint"], None)
+        self.assertGreaterEqual(payload["event_count"], 3)
+        self.assertEqual(payload["session"]["id"], session["id"])
+        with self.assertRaises(AssistantNotFound):
+            self.service.trajectory("bob", session["id"])
 
     def test_selected_model_is_per_run_not_global(self):
         session = self.session(selections={"model_id": "model-b"})

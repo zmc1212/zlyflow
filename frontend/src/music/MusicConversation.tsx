@@ -147,7 +147,7 @@ export default function MusicConversation({ chatId, jobs, csrfToken, currentUser
       {isSending && !streamingReply && <div className="studio-music-chat-typing" aria-label="音乐助手正在思考"><span /><span /><span /></div>}
       {isSending && streamingReply !== null && <div className="studio-music-stream-message is-assistant is-streaming">
         <p className="studio-music-chat-reply">{streamingReply || "…"}</p>
-        <p className="studio-music-stream-hint"><Spin size="small" /> 正在整理修改提案…</p>
+        <div className="studio-music-stream-hint"><Spin size="small" /> 正在整理修改提案…</div>
       </div>}
       <div ref={bottomRef} />
     </div>

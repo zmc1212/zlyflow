@@ -85,7 +85,7 @@ export default function SkillPackPickerModal({
       cancelText="取消"
       confirmLoading={Boolean(confirming)}
       okButtonProps={{ disabled: Boolean(loading) }}
-      destroyOnClose
+      destroyOnHidden
       wrapClassName="dh-pack-picker-modal"
       width={680}
     >

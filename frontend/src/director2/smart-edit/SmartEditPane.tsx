@@ -736,7 +736,7 @@ function EditWorkspace({
           <span className="studio-skeleton-bar" style={{ width: "46%" }} />
           <span className="studio-skeleton-bar" style={{ width: "28%" }} />
         </div>
-        <p className="se-skeleton-status"><Spin size="small" /><span>正在打开剪辑工程…</span></p>
+        <div className="se-skeleton-status"><Spin size="small" /><span>正在打开剪辑工程…</span></div>
       </div>
     )
   if (loadError)

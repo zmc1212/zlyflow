@@ -508,7 +508,7 @@ export default function WorkbenchPane({ csrfToken, projectId, episodeId }: { csr
       </ReactFlowProvider>
       {payload.beats.length === 0 && <div className="wb-stage-hint">本集还没有分镜 —— 在「剧本」阶段完成拆解后，这里会把镜头串成节点链。</div>}
     </div>
-    <Drawer open={Boolean(inspectedBeat)} onClose={() => setInspectId(null)} width={420} title={inspectedBeat ? `第 ${inspectedBeat.sequence} 镜 · ${inspectedBeat.heading || inspectedBeat.title}` : "镜头详情"}
+    <Drawer open={Boolean(inspectedBeat)} onClose={() => setInspectId(null)} size={420} title={inspectedBeat ? `第 ${inspectedBeat.sequence} 镜 · ${inspectedBeat.heading || inspectedBeat.title}` : "镜头详情"}
       rootClassName="wb-drawer">
       {inspectedBeat && <div className="wb-detail">
         {inspectedBeat.video_url && <video className="wb-detail-video" src={inspectedBeat.video_url} controls muted preload="metadata" />}

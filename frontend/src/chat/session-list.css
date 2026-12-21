@@ -1,0 +1,28 @@
+/* 会话下拉条目（导演台助手 / 画布助手共用）。颜色走 --director-* → --studio-* 降级链。 */
+
+.chat-session-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  max-width: 300px;
+  line-height: 1.5;
+}
+.chat-session-item strong {
+  display: block;
+  overflow: hidden;
+  color: var(--director-ink, var(--studio-text));
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.chat-session-item small {
+  display: block;
+  overflow: hidden;
+  color: var(--director-ink-2, var(--studio-text-muted));
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.chat-session-item[data-active="true"] strong { font-weight: 600; }

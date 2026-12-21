@@ -21,6 +21,12 @@ describe("assistant event recovery", () => {
     expect(snapshot.messages[0].parts[0].type).toBe("question")
     expect(mergeAssistantEvent(state, { index: 0, text: "other" }, "other").messages[0].parts).toEqual([])
   })
+  it("pads skipped indexes so reconnect snapshots never leave holes", () => {
+    const parts = mergeAssistantEvent(detail(), { index: 2, text: "late chunk" }, "m").messages[0].parts
+    expect(parts).toHaveLength(3)
+    expect(parts.every(part => part && typeof part.type === "string")).toBe(true)
+    expect(parts[2]).toEqual({ type: "markdown", text: "late chunk" })
+  })
   it("releases controls while waiting for a question and locks active runs", () => {
     expect(isAssistantRunning(detail().run)).toBe(true)
     expect(isAssistantRunning({ ...detail().run!, status: "succeeded" })).toBe(false)

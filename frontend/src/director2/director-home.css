@@ -74,9 +74,9 @@
   text-align: center;
   color: var(--studio-text);
 }
-.director-assistant-home.assistant-workspace { background: transparent; height: auto; }
-.director-assistant-home .assistant-composer-shell { width: min(100%, 1200px, calc(100vw / 1.4 - 40px)); margin-inline: auto; padding: 0; border: 0; background: transparent; }
-.director-assistant-home .assistant-composer {
+.director-assistant-homechat-workspace { background: transparent; height: auto; }
+.director-assistant-home .chat-composer-shell { width: min(100%, 1200px, calc(100vw / 1.4 - 40px)); margin-inline: auto; padding: 0; border: 0; background: transparent; }
+.director-assistant-home .chat-composer {
   display: flex;
   flex-direction: column;
   height: 303px;
@@ -89,29 +89,29 @@
   box-shadow: none;
   transition: border-color 150ms;
 }
-.director-assistant-home .assistant-composer:focus-within { border-color: var(--director-line-strong); box-shadow: none; }
-.assistant-home-composer-heading { display: flex; flex-shrink: 0; height: 36px; align-items: center; justify-content: space-between; padding-inline: 16px; background: var(--director-home-heading-strip); }
-.assistant-home-composer-heading > span { display: inline-flex; align-items: center; gap: 6px; color: var(--director-ink); font-size: 12px; font-weight: 500; line-height: 20px; }
-.assistant-home-composer-heading .ant-btn { height: 28px; padding: 0 8px; color: var(--director-home-secondary); font-size: 12px; box-shadow: none; }
-.assistant-home-composer-heading > span > .ant-btn { width: 20px; height: 20px; padding: 2px; }
-.director-assistant-home .assistant-composer-body { display: flex; flex: 1; min-height: 0; flex-direction: column; padding: 16px; gap: 16px; }
-.director-assistant-home .assistant-composer .ant-input {
+.director-assistant-home .chat-composer:focus-within { border-color: var(--director-line-strong); box-shadow: none; }
+.chat-home-composer-heading { display: flex; flex-shrink: 0; height: 36px; align-items: center; justify-content: space-between; padding-inline: 16px; background: var(--director-home-heading-strip); }
+.chat-home-composer-heading > span { display: inline-flex; align-items: center; gap: 6px; color: var(--director-ink); font-size: 13px; font-weight: 500; line-height: 20px; }
+.chat-home-composer-heading .ant-btn { height: 28px; padding: 0 8px; color: var(--director-home-secondary); font-size: 13px; box-shadow: none; }
+.chat-home-composer-heading > span > .ant-btn { width: 20px; height: 20px; padding: 2px; }
+.director-assistant-home .chat-composer-body { display: flex; flex: 1; min-height: 0; flex-direction: column; padding: 16px; gap: 16px; }
+.director-assistant-home .chat-composer .ant-input {
   flex: 1;
   min-height: 0;
   height: auto;
   padding: 0;
   color: var(--director-ink);
-  font-size: 14px;
+  font-size: 16px;
   font-weight: 400;
-  line-height: 21px;
+  line-height: 24px;
   border: 0;
   box-shadow: none;
   background: transparent;
   resize: none;
 }
-.director-assistant-home .assistant-composer .ant-input::placeholder { color: var(--director-home-muted); }
-.director-assistant-home .assistant-composer-toolbar { flex-shrink: 0; height: 32px; min-height: 32px; margin: 0; padding: 0; gap: 0; border: 0; }
-.director-assistant-home .assistant-composer-toolbar > .ant-btn {
+.director-assistant-home .chat-composer .ant-input::placeholder { color: var(--director-home-muted); }
+.director-assistant-home .chat-composer-toolbar { flex-shrink: 0; height: 32px; min-height: 32px; margin: 0; padding: 0; gap: 0; border: 0; }
+.director-assistant-home .chat-composer-toolbar > .ant-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -122,20 +122,20 @@
   background: transparent;
   color: var(--director-ink);
   box-shadow: none;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
   line-height: 20px;
 }
-.director-assistant-home .assistant-composer-toolbar > .ant-btn:not(:disabled):hover, .assistant-home-composer-heading .ant-btn:not(:disabled):hover { background: var(--director-home-hover); color: var(--director-ink); }
-.director-assistant-home .assistant-composer-toolbar > .ant-btn.assistant-tool-selected { background: var(--director-accent-tint); color: var(--director-accent-ink); }
-.director-assistant-home .assistant-composer-toolbar .ant-btn:disabled { color: var(--director-ink-3); }
-.director-assistant-home .assistant-composer-toolbar .assistant-send { width: 32px; min-width: 32px; height: 32px; padding: 6px; border-radius: 50%; background: var(--director-ink); color: var(--director-page); }
-.director-assistant-home .assistant-composer-toolbar .assistant-send:not(:disabled):hover { background: var(--director-ink-2); color: var(--director-page); }
-.director-assistant-home .assistant-composer-toolbar .assistant-send:disabled { background: var(--director-home-send-disabled); color: var(--director-home-send-ink); }
-.assistant-home-suggestions { display: flex; justify-content: center; gap: 8px; margin-top: 16px; height: 36px; }
-.assistant-home-suggestions .ant-btn { height: 36px; padding: 4px 20px; border: 0; border-radius: 40px; background: var(--director-home-suggestion); color: var(--director-ink); box-shadow: inset 0 0 0 1px var(--director-home-suggestion-line); font-size: 14px; font-weight: 400; line-height: 21px; }
-.assistant-home-suggestions .ant-btn:not(:disabled):hover { background: var(--director-home-hover); color: var(--director-ink); }
-.assistant-home-suggestions .ant-btn > span[aria-hidden] { margin-right: 0; }
+.director-assistant-home .chat-composer-toolbar > .ant-btn:not(:disabled):hover, .chat-home-composer-heading .ant-btn:not(:disabled):hover { background: var(--director-home-hover); color: var(--director-ink); }
+.director-assistant-home .chat-composer-toolbar > .ant-btnchat-tool-selected { background: var(--director-accent-tint); color: var(--director-accent-ink); }
+.director-assistant-home .chat-composer-toolbar .ant-btn:disabled { color: var(--director-ink-3); }
+.director-assistant-home .chat-composer-toolbar .chat-send { width: 34px; min-width: 34px; height: 34px; padding: 7px; border-radius: 50%; background: var(--director-ink); color: var(--director-page); }
+.director-assistant-home .chat-composer-toolbar .chat-send:not(:disabled):hover { background: var(--director-ink-2); color: var(--director-page); }
+.director-assistant-home .chat-composer-toolbar .chat-send:disabled { background: var(--director-home-send-disabled); color: var(--director-home-send-ink); }
+.chat-home-suggestions { display: flex; justify-content: center; gap: 8px; margin-top: 16px; height: 36px; }
+.chat-home-suggestions .ant-btn { height: 36px; padding: 4px 20px; border: 0; border-radius: 40px; background: var(--director-home-suggestion); color: var(--director-ink); box-shadow: inset 0 0 0 1px var(--director-home-suggestion-line); font-size: 15px; font-weight: 400; line-height: 22px; }
+.chat-home-suggestions .ant-btn:not(:disabled):hover { background: var(--director-home-hover); color: var(--director-ink); }
+.chat-home-suggestions .ant-btn > span[aria-hidden] { margin-right: 0; }
 .director-assistant-home > .ant-alert { width: min(100%, 1200px, calc(100vw / 1.4 - 40px)); margin: 0 auto 12px; }
 .dh-projects { margin-top: 36px; }
 .dh-projects-heading { display: flex; align-items: center; justify-content: space-between; height: 24px; margin: 0 12px 16px; }
@@ -201,18 +201,18 @@
 .dh-featured-source span { color: var(--studio-text-secondary); font-size: 12px; line-height: 18px; }
 .director-agent-home.has-conversation { padding-top: 16px; }
 .director-assistant-home.is-conversation { width: min(100%, 1200px, calc(100vw / 1.4 - 40px)); height: calc(100dvh - 176px); min-height: 540px; margin-inline: auto; }
-.assistant-home-nav { display: flex; flex: none; align-items: center; gap: 20px; height: 32px; margin-bottom: 12px; }
-.assistant-home-nav .ant-btn { height: 28px; padding: 0 8px; color: var(--director-ink-2); font-size: 12px; }
-.assistant-home-nav > strong { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--director-ink); font-size: 14px; font-weight: 500; }
-.assistant-home-nav > div { display: flex; gap: 4px; }
-.director-assistant-home.is-conversation .assistant-project-link { padding: 0 8px 8px; min-height: 30px; font-size: 12px; }
-.director-assistant-home.is-conversation .assistant-workflow { margin: 12px 0 0; }
-.director-assistant-home.is-conversation .assistant-feed { padding: 20px 52px 10px; }
-.director-assistant-home.is-conversation .assistant-markdown { font-size: 14px; line-height: 25px; }
-.director-assistant-home.is-conversation .assistant-composer-shell { flex: none; width: 100%; margin-top: 12px; }
-.director-assistant-home.is-conversation .assistant-composer { height: 132px; }
-.director-assistant-home.is-conversation .assistant-composer-body { padding-top: 8px; gap: 8px; }
-.director-assistant-home.is-conversation .assistant-composer-hint { font-size: 11px; line-height: 16px; }
+.chat-home-nav { display: flex; flex: none; align-items: center; gap: 20px; height: 32px; margin-bottom: 12px; }
+.chat-home-nav .ant-btn { height: 28px; padding: 0 8px; color: var(--director-ink-2); font-size: 13px; }
+.chat-home-nav > strong { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--director-ink); font-size: 15px; font-weight: 500; }
+.chat-home-nav > div { display: flex; gap: 4px; }
+.director-assistant-home.is-conversation .chat-project-link { padding: 0 8px 8px; min-height: 30px; font-size: 12.5px; }
+.director-assistant-home.is-conversation .chat-workflow { margin: 12px 0 0; }
+.director-assistant-home.is-conversation .chat-feed { padding: 20px 52px 10px; }
+.director-assistant-home.is-conversation .chat-markdown { font-size: 16px; line-height: 28px; }
+.director-assistant-home.is-conversation .chat-composer-shell { flex: none; width: 100%; margin-top: 12px; }
+.director-assistant-home.is-conversation .chat-composer { height: 132px; }
+.director-assistant-home.is-conversation .chat-composer-body { padding-top: 8px; gap: 8px; }
+.director-assistant-home.is-conversation .chat-composer-hint { font-size: 12px; line-height: 19px; }
 .has-conversation .dh-projects { margin-top: 20px; }
 .dh-projects.is-collapsed { width: min(100%, 1200px, calc(100vw / 1.4 - 40px)); margin-inline: auto; padding-top: 8px; border-top: 1px solid var(--studio-border); }
 .dh-projects.is-collapsed .dh-projects-heading { margin: 0; }

@@ -157,10 +157,15 @@ from .stem_split_workflow import (
     build_stem_split_workflow,
 )
 from .minimax_h3_image_workflow import H3_IMAGE_OUTPUT_NODE, build_minimax_h3_image_workflow
+from .h3_image_upscale_workflow import (
+    H3_IMAGE_UPSCALE_OUTPUT_NODE,
+    build_h3_image_upscale_workflow,
+)
 from .workflow_registry import (
     ACTION_WORKFLOWS,
     DIRECTOR_ACCEL_WORKFLOWS,
     DUAL_ACCEL_WORKFLOWS,
+    H3_IMAGE_UPSCALE_WORKFLOW_IDS,
     H3_IMAGE_WORKFLOWS,
     H3_WORKFLOWS,
     LIGHTX2V_WORKFLOWS,
@@ -1821,6 +1826,65 @@ class ComfyService:
         )
         return [self.output_payload(output, "image", "去背景图片")]
 
+    def _run_h3_image_upscale(
+        self, mode: JobMode, references: list[str], options: dict | None,
+        update_stage: Callable[[str, int | None], None],
+        on_submitted: Callable[[str, str, str], None] | None,
+        is_cancelled: Callable[[], bool] | None,
+    ) -> list[dict]:
+        """MiniMax H3 latent 图像高清修复：单张原图 → latent upscale → 高清输出。
+
+        不走标准 LoadImage（远端 ultralytics monkey-patch PIL 后缺 pi_heif 会崩），
+        而是把原图 base64 直接嵌进 workflow JSON 用 Easy-Use 的 easy loadImageBase64 解码。
+        输出 2x 高清图（宽高各乘 2，保持原比例）。
+        """
+        if len(references) != 1:
+            raise legacy.ComfyError("H3 图像高清修复需要上传 1 张待修复原图。")
+        if is_cancelled is not None and is_cancelled():
+            raise ComfyCancelled("任务已停止")
+
+        source_path = references[0]
+        update_stage("正在读取原图")
+
+        # 用本地 Pillow 读尺寸和像素数据（本地 Python 不受远端 ultralytics 影响）
+        from PIL import Image as _PILImage  # noqa: PLC0415
+        import base64 as _b64  # noqa: PLC0415
+        import io as _io  # noqa: PLC0415
+
+        with _PILImage.open(source_path) as img:
+            orig_w, orig_h = img.size
+            # 转成 PNG 再 base64（比原格式更稳，ComfyUI Image.fromarray 接 RGB）
+            buf = _io.BytesIO()
+            if img.mode in ("RGBA", "LA", "P"):
+                img.convert("RGBA").save(buf, format="PNG")
+            else:
+                img.convert("RGB").save(buf, format="PNG")
+            image_base64 = _b64.b64encode(buf.getvalue()).decode("ascii")
+
+        # 2x 目标尺寸，latent 对齐
+        target_w = max(32, (orig_w * 2) // 32 * 32)
+        target_h = max(32, (orig_h * 2) // 32 * 32)
+
+        if is_cancelled is not None and is_cancelled():
+            raise ComfyCancelled("任务已停止")
+
+        update_stage("正在构建高清修复工作流")
+        workflow = build_h3_image_upscale_workflow(
+            image_base64, width=target_w, height=target_h,
+        )
+        record = self.run_workflow(
+            workflow, f"正在高清修复图片（{orig_w}×{orig_h} → {target_w}×{target_h}）",
+            update_stage, on_submitted=on_submitted, is_cancelled=is_cancelled,
+        )
+        return self._h3_image_upscale_outputs(record)
+
+    def _h3_image_upscale_outputs(self, record: dict) -> list[dict]:
+        output = self.download(
+            legacy.output_file(record, H3_IMAGE_UPSCALE_OUTPUT_NODE, ("images",)),
+            "h3_image_upscale",
+        )
+        return [self.output_payload(output, "image", "H3 高清修复图")]
+
     def _run_h3_image(
         self, mode: JobMode, references: list[str], prompt: str, options: dict,
         update_stage: Callable[[str, int | None], None],
@@ -2080,6 +2144,8 @@ class ComfyService:
             return self._stem_split_outputs(record)
         if is_comfy_image_workflow(mode):
             return self._image_edit_outputs(mode, record)
+        if mode.value in H3_IMAGE_UPSCALE_WORKFLOW_IDS:
+            return self._h3_image_upscale_outputs(record)
         raise legacy.ComfyError(f"不支持恢复工作流模式: {mode}")
 
     def run_refine_continuation(
@@ -2235,6 +2301,10 @@ class ComfyService:
         if is_comfy_image_workflow(mode):
             return self._run_image_edit(
                 mode, references, prompt, options, update_stage, on_submitted, is_cancelled,
+            )
+        if mode.value in H3_IMAGE_UPSCALE_WORKFLOW_IDS:
+            return self._run_h3_image_upscale(
+                mode, references, options, update_stage, on_submitted, is_cancelled,
             )
         if mode in H3_IMAGE_WORKFLOWS:
             return self._run_h3_image(

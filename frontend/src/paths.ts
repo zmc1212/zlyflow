@@ -38,6 +38,7 @@ export const PATHS = {
   toolImageOutpaint: "/tools/image-outpaint",
   director: "/director",
   director2: "/director2",
+  workspace: "/workspace",
   canvas: "/canvas",
   assets: "/assets",
   admin: "/admin",
@@ -70,6 +71,7 @@ export const ROUTE_PATTERNS = {
   directorFeaturedProcess: "/director/featured/:featuredId/process",
   director2: "/director2",
   director2Splat: "/director2/*",
+  workspaceSession: "/workspace/:sessionId",
   canvasProject: "/canvas/:canvasId",
   director2Project: "/director2/projects/:projectId",
   director2ProjectMenu: "/director2/projects/:projectId/:menu",
@@ -125,6 +127,8 @@ export const STUDIO_ROUTE_PATHS = [
   ROUTE_PATTERNS.directorFeatured,
   ROUTE_PATTERNS.directorFeaturedProcess,
   PATHS.director,
+  PATHS.workspace,
+  ROUTE_PATTERNS.workspaceSession,
   PATHS.canvas,
   ROUTE_PATTERNS.canvasProject,
   PATHS.assets,
@@ -142,7 +146,7 @@ export type LoginRedirectState = {
   from?: Pick<Location, "pathname" | "search" | "hash">
 }
 
-export type StudioWorkspace = "generate" | "inspiration" | "music" | "tools" | "director" | "canvas" | "assets" | "pricing"
+export type StudioWorkspace = "generate" | "inspiration" | "music" | "tools" | "director" | "workspace" | "canvas" | "assets" | "pricing"
 export type GenerateMediaType = "image" | "video"
 
 const DIRECTOR_LEGACY_STUDIO_SEGMENTS = new Set(["batch", "replication"])
@@ -165,6 +169,7 @@ export function parseMusicPath(pathname: string): { chatId?: string } {
 }
 
 export function studioWorkspaceFromPath(pathname: string): StudioWorkspace {
+  if (pathname === PATHS.workspace || pathname.startsWith(`${PATHS.workspace}/`)) return "workspace"
   if (pathname === PATHS.assets) return "assets"
   if (pathname === PATHS.pricing) return "pricing"
   if (pathname === PATHS.inspiration) return "inspiration"
@@ -212,6 +217,10 @@ export function parseGeneratePath(pathname: string): { mediaType: GenerateMediaT
 
 export function canvasProjectPath(canvasId: string) {
   return `${PATHS.canvas}/${encodeURIComponent(canvasId)}`
+}
+
+export function workspaceSessionPath(sessionId?: string | null) {
+  return sessionId ? `${PATHS.workspace}/${encodeURIComponent(sessionId)}` : PATHS.workspace
 }
 
 export function directorProjectPath(projectId: string) {

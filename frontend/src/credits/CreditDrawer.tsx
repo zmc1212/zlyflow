@@ -54,7 +54,7 @@ export function CreditDrawer({ open, onClose }: Props) {
       open={open}
       onClose={onClose}
       title="我的积分"
-      width={560}
+      size={560}
       className="studio-credit-drawer"
       extra={
         <Button

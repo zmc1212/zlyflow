@@ -5,7 +5,7 @@ import { searchFilterOption } from "./search-match"
 import {
   ArrowUp, ArrowUpDown, AudioLines, Check, CheckCircle2, CircleAlert, Coins, ChevronDown, ChevronLeft, ChevronRight, Clapperboard, Clock3, Frame,
   Download, ExternalLink, Filter, FolderOpen, Gauge, HardDrive, History, ImagePlus, LayoutGrid, Link2, ListChecks, LoaderCircle, Maximize2,
-  Languages, Lightbulb, LockKeyhole, KeyRound, Minus, MoreHorizontal, Music, PanelLeftClose, PanelLeftOpen, Pencil, Pin, Plus, RotateCw, Search, Send, Settings2, SlidersHorizontal, Sparkles, CircleStop, Trash2, UserRound, Video, WalletCards, WandSparkles, X,
+  Languages, Lightbulb, LockKeyhole, KeyRound, MessagesSquare, Minus, MoreHorizontal, Music, PanelLeftClose, PanelLeftOpen, Pencil, Pin, Plus, RotateCw, Search, Send, Settings2, SlidersHorizontal, Sparkles, CircleStop, Trash2, UserRound, Video, WalletCards, WandSparkles, X,
 } from "lucide-react"
 import { Fragment, FormEvent, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import { NavLink, useLocation, useNavigate } from "react-router-dom"
@@ -18,6 +18,7 @@ import { musicReadOnlyScope } from "./music/music-library"
 import { CreditDrawer } from "./credits/CreditDrawer"
 import { formatCredits, type CreditAccount, type CreditEstimate, type WorkflowBilling } from "./credits/credits"
 import { elapsedCaption, executionCaption, isLiveStatus, jobElapsedMs, useNow } from "./job-elapsed"
+import WorkspaceErrorBoundary from "./workspace/WorkspaceErrorBoundary"
 import type { ImageResult } from "./media/ImageStudioModule"
 import { mediaActions, type MediaActionHost, type MediaActionItem } from "./media/media-actions"
 import VideoRoundHeader from "./media/VideoRoundHeader"
@@ -68,6 +69,7 @@ const ImageStudioModule = lazy(() => import("./media/ImageStudioModule"))
 const VideoStudioModule = lazy(() => import("./media/VideoStudioModule"))
 const DirectorStudioModule = lazy(() => import("./director/DirectorStudioModule"))
 const Director2App = lazy(() => import("./director2/Director2App"))
+const WorkspacePage = lazy(() => import("./workspace/WorkspacePage"))
 const DirectorAssetLibrary = lazy(() => import("./director/DirectorAssetLibrary"))
 const CanvasWorkspace = lazy(() => import("./canvas/CanvasWorkspace"))
 const ToolsWorkspace = lazy(() => import("./tools/ToolsWorkspace"))
@@ -2572,13 +2574,15 @@ export default function App({
         compact={false}
         user={user}
         onRequestLogin={() => onRequestLogin()}
-        provider={workspaceView === "music" ? "音乐服务" : workspaceView === "pricing" ? "价格说明" : headerUsesGrs ? "图片服务" : "视频服务"}
-        providerStatus={workspaceView === "pricing"
+        provider={workspaceView === "workspace" ? "智能助手" : workspaceView === "music" ? "音乐服务" : workspaceView === "pricing" ? "价格说明" : headerUsesGrs ? "图片服务" : "视频服务"}
+        providerStatus={workspaceView === "workspace"
+          ? user ? "online" : "offline"
+          : workspaceView === "pricing"
           ? "online"
           : workspaceView === "music"
             ? musicStatusQuery.isPending ? "checking" : !musicStatusQuery.isError && musicStatusQuery.data?.configured ? "online" : "offline"
             : healthQuery.isPending ? "checking" : (headerUsesGrs ? healthQuery.data?.grs?.available : healthQuery.data?.comfy?.reachable) ? "online" : "offline"}
-        providerStatusLabel={workspaceView === "pricing" ? "价格公开" : workspaceView === "music" ? musicStatusQuery.isPending ? "检查中" : musicStatusQuery.isError ? "状态未知" : musicStatusQuery.data?.configured ? "已配置" : "未配置" : undefined}
+        providerStatusLabel={workspaceView === "workspace" ? (user ? "已登录" : "需登录") : workspaceView === "pricing" ? "价格公开" : workspaceView === "music" ? musicStatusQuery.isPending ? "检查中" : musicStatusQuery.isError ? "状态未知" : musicStatusQuery.data?.configured ? "已配置" : "未配置" : undefined}
         providerMessage={workspaceView !== "music" && headerUsesGrs ? healthQuery.data?.grs?.message : undefined}
         onOpenMcp={() => navigate(PATHS.mcp)}
         onOpenAdmin={onOpenAdmin}
@@ -2587,12 +2591,13 @@ export default function App({
         logoutPending={logoutPending}
       />
 
-      <div className={`studio-workspace studio-floating-workspace relative mt-14 flex min-h-[calc(100vh-56px)] bg-[#f8f9fa] ${taskRailCollapsed || (workspaceView !== "generate" && workspaceView !== "music") ? "studio-task-rail-collapsed" : ""} ${workspaceView === "assets" ? "studio-asset-view" : ""} ${workspaceView === "canvas" ? "studio-canvas-view" : ""} ${directorLegacyStudio ? "studio-director-view" : ""} ${workspaceView === "director" && !directorLegacyStudio ? "studio-director2-view" : ""}`}>
+      <div className={`studio-workspace studio-floating-workspace relative mt-14 flex min-h-[calc(100vh-56px)] bg-[#f8f9fa] ${workspaceView === "workspace" ? "studio-workspace-view" : ""} ${taskRailCollapsed || (workspaceView !== "generate" && workspaceView !== "music") ? "studio-task-rail-collapsed" : ""} ${workspaceView === "assets" ? "studio-asset-view" : ""} ${workspaceView === "canvas" ? "studio-canvas-view" : ""} ${directorLegacyStudio ? "studio-director-view" : ""} ${workspaceView === "director" && !directorLegacyStudio ? "studio-director2-view" : ""}`}>
         <nav className="studio-mobile-nav" aria-label="工作区导航">
           <NavLink to={lastGeneratePathRef.current} className={() => workspaceView === "generate" ? "is-active" : ""}><Sparkles size={16} />生成</NavLink>
           <NavLink onClick={(event) => guardGuestNavigation(event, PATHS.inspiration)} to={PATHS.inspiration} className={() => workspaceView === "inspiration" ? "is-active" : ""}><Lightbulb size={16} />灵感</NavLink>
           <NavLink onClick={(event) => guardGuestNavigation(event, PATHS.music)} to={PATHS.music} className={() => workspaceView === "music" ? "is-active" : ""}><Music size={16} />音乐</NavLink>
           <NavLink onClick={(event) => guardGuestNavigation(event, lastDirectorPathRef.current)} to={lastDirectorPathRef.current} className={() => workspaceView === "director" ? "is-active" : ""}><Clapperboard size={16} />导演台</NavLink>
+          <NavLink onClick={(event) => guardGuestNavigation(event, PATHS.workspace)} to={PATHS.workspace} className={() => workspaceView === "workspace" ? "is-active" : ""}><MessagesSquare size={16} />创作空间</NavLink>
           <NavLink onClick={(event) => guardGuestNavigation(event, PATHS.canvas)} to={PATHS.canvas} className={() => workspaceView === "canvas" ? "is-active" : ""}><Frame size={16} />画布</NavLink>
           <NavLink onClick={(event) => guardGuestNavigation(event, PATHS.tools)} to={PATHS.tools} className={() => workspaceView === "tools" ? "is-active" : ""}><LayoutGrid size={16} />工具</NavLink>
           <NavLink to={PATHS.pricing} className={() => workspaceView === "pricing" ? "is-active" : ""}><Coins size={16} />价格</NavLink>
@@ -2604,6 +2609,7 @@ export default function App({
             <NavLink onClick={(event) => guardGuestNavigation(event, PATHS.inspiration)} to={PATHS.inspiration} title="灵感" aria-label="灵感" className={() => `studio-global-nav-item ${workspaceView === "inspiration" ? "studio-global-nav-item-active" : ""}`}><StudioNavigationSymbol name="inspiration" className="studio-global-nav-symbol" /><span>灵感</span></NavLink>
             <NavLink onClick={(event) => guardGuestNavigation(event, PATHS.music)} to={PATHS.music} title="音乐" aria-label="音乐" className={() => `studio-global-nav-item ${workspaceView === "music" ? "studio-global-nav-item-active" : ""}`}><StudioNavigationSymbol name="music" className="studio-global-nav-symbol" /><span>音乐</span></NavLink>
             <NavLink onClick={(event) => guardGuestNavigation(event, lastDirectorPathRef.current)} to={lastDirectorPathRef.current} title="导演台" aria-label="导演台" className={() => `studio-global-nav-item ${workspaceView === "director" ? "studio-global-nav-item-active" : ""}`}><StudioNavigationSymbol name="director" className="studio-global-nav-symbol" /><span>导演台</span></NavLink>
+          <NavLink onClick={(event) => guardGuestNavigation(event, PATHS.workspace)} to={PATHS.workspace} title="创作空间" aria-label="创作空间" className={() => `studio-global-nav-item ${workspaceView === "workspace" ? "studio-global-nav-item-active" : ""}`}><StudioNavigationSymbol name="workspace" className="studio-global-nav-symbol" /><span>创作</span></NavLink>
           <NavLink onClick={(event) => guardGuestNavigation(event, PATHS.canvas)} to={PATHS.canvas} title="无限画布" aria-label="画布" className={() => `studio-global-nav-item ${workspaceView === "canvas" ? "studio-global-nav-item-active" : ""}`}><StudioNavigationSymbol name="canvas" className="studio-global-nav-symbol" /><span>画布</span></NavLink>
           <NavLink onClick={(event) => guardGuestNavigation(event, PATHS.tools)} to={PATHS.tools} title="AI 工具" aria-label="工具" className={() => `studio-global-nav-item ${workspaceView === "tools" ? "studio-global-nav-item-active" : ""}`}><StudioNavigationSymbol name="tools" className="studio-global-nav-symbol" /><span>工具</span></NavLink>
           <NavLink to={PATHS.pricing} title="价格" aria-label="价格" className={() => `studio-global-nav-item ${workspaceView === "pricing" ? "studio-global-nav-item-active" : ""}`}><StudioNavigationSymbol name="pricing" className="studio-global-nav-symbol" /><span>价格</span></NavLink>
@@ -2654,6 +2660,8 @@ export default function App({
           ? "director-workspace-main relative flex !h-full !max-h-full !min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden p-0"
           : workspaceView === "director"
           ? "director2-workspace-main relative flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden p-0"
+          : workspaceView === "workspace"
+          ? "workspace-workspace-main relative flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden p-0"
           : workspaceView === "canvas"
           ? "canvas-workspace-main relative flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden p-0"
           : `relative mx-auto min-h-[calc(100vh-56px)] w-full min-w-0 ${workspaceView === "tools" && location.pathname === PATHS.tools ? "max-w-[1680px]" : "max-w-[1180px]"} px-4 pb-10 pt-[112px] sm:px-8 lg:pt-12 ${workspaceView === "assets" ? "studio-asset-main" : ""} ${workspaceView === "pricing" ? "studio-pricing-main" : ""} ${workspaceView === "inspiration" ? "studio-inspiration-main" : ""} ${workspaceView === "tools" ? "studio-tools-main" : ""} ${workspaceView === "music" ? `studio-music-main ${parseMusicPath(location.pathname).chatId && !musicReadOnly ? "studio-music-chat-open" : "studio-music-home"}` : ""} ${workspaceView === "generate" ? "studio-generate-main" : ""} ${workspaceView === "generate" && !selectedJob ? "studio-generate-empty" : ""} ${isGenerationHome ? "studio-generation-home" : ""}`
@@ -2669,6 +2677,12 @@ export default function App({
           ) : workspaceView === "director" ? (
             <Suspense fallback={<div className="py-24 text-center text-sm text-[#6b7280]"><LoaderCircle className="mx-auto mb-3 animate-spin text-[#7047f6]" size={24} />正在加载导演台...</div>}>
               <Director2App csrfToken={csrfToken} isAdmin={isAdminViewer} onExitDirector={() => navigate(lastGeneratePathRef.current)} />
+            </Suspense>
+          ) : workspaceView === "workspace" ? (
+            <Suspense fallback={<div className="py-24 text-center text-sm text-[#6b7280]"><LoaderCircle className="mx-auto mb-3 animate-spin text-[#7047f6]" size={24} />正在加载创作空间...</div>}>
+              <WorkspaceErrorBoundary>
+                <WorkspacePage user={user} csrfToken={csrfToken} onRequestLogin={() => onRequestLogin()} />
+              </WorkspaceErrorBoundary>
             </Suspense>
           ) : workspaceView === "canvas" ? (
             <Suspense fallback={<div className="py-24 text-center text-sm text-[#6b7280]"><LoaderCircle className="mx-auto mb-3 animate-spin text-[#7047f6]" size={24} />正在加载无限画布...</div>}>

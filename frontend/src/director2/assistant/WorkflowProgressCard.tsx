@@ -32,7 +32,7 @@ function warnShootBlocked(blocking: string[], episodeLabel: string): Promise<boo
       title: "出片前置还需要处理",
       width: 520,
       centered: true,
-      content: <div className="assistant-shoot-confirm">
+      content: <div className="chat-shoot-confirm">
         <p>{episodeLabel || "当前分集"}还不能提交分段出片：</p>
         {blocking.slice(0, 8).map((item) => <p key={item}>· {item}</p>)}
         {blocking.length > 8 ? <p>…等 {blocking.length} 项</p> : null}
@@ -228,7 +228,7 @@ export default function WorkflowProgressCard({
         maxShotDurationSec,
         plan,
       })
-      const confirmed = await confirmShoot(<div className="assistant-shoot-confirm">
+      const confirmed = await confirmShoot(<div className="chat-shoot-confirm">
         {prepLines.map((line) => <p key={line}>{line}</p>)}
         {videoLines.map((line) => <p key={line}>{line}</p>)}
         {promptPrepCount ? <p>其中 {promptPrepCount} 个镜头缺少 H3 提示词，提交视频任务前会先调用大模型生成官方六段式提示词。</p> : null}
@@ -451,31 +451,31 @@ export default function WorkflowProgressCard({
     || (action?.kind === "open-workshop" && shootReady && busy)
     || ((action?.kind === "plan-shots" || action?.kind === "sync-episodes") && busy)
 
-  return <section className="assistant-workflow" aria-label="创作流程进度">
-    <div className="assistant-workflow-head">
+  return <section className="chat-workflow" aria-label="创作流程进度">
+    <div className="chat-workflow-head">
       <strong><Route size={13} />创作流程</strong>
-      <span className="assistant-workflow-count">{progress ? `${progress.completed}/${progress.total}` : ""}</span>
+      <span className="chat-workflow-count">{progress ? `${progress.completed}/${progress.total}` : ""}</span>
       <Tooltip classNames={{ root: "director-assistant-tooltip" }} title="刷新进度"><Button type="text" size="small" aria-label="刷新创作流程" loading={loading} disabled={acting} icon={<RefreshCw size={12} />} onClick={() => void load()} /></Tooltip>
     </div>
-    {!progress ? <div className={`assistant-workflow-status${error ? " is-error" : ""}`}>
+    {!progress ? <div className={`chat-workflow-status${error ? " is-error" : ""}`}>
       {error || (loading ? <><Spin size="small" />正在读取创作流程…</> : "正在读取创作流程…")}
       {error && <Button type="link" size="small" onClick={() => void load()}>重试</Button>}
     </div> : <>
       <Steps
-        className="assistant-workflow-steps"
+        className="chat-workflow-steps"
         size="small"
         responsive={false}
         items={progress.steps.map(step => ({
-          title: <Tooltip classNames={{ root: "director-assistant-tooltip" }} title={step.detail}><span className="assistant-workflow-step-label">{step.label}</span></Tooltip>,
+          title: <Tooltip classNames={{ root: "director-assistant-tooltip" }} title={step.detail}><span className="chat-workflow-step-label">{step.label}</span></Tooltip>,
           status: step.state === "done" ? "finish" : step.state === "current" ? "process" : "wait",
         }))}
       />
-      {action && <div className="assistant-workflow-next">
-        <div className="assistant-workflow-copy">
+      {action && <div className="chat-workflow-next">
+        <div className="chat-workflow-copy">
           <strong>{actionTitle}</strong>
           <span>{actionDetail}</span>
         </div>
-        <div className="assistant-workflow-actions">
+        <div className="chat-workflow-actions">
           {action.kind === "open-workshop" && action.episodeId && shootReady && (
             <Button type="text" size="small" disabled={acting} onClick={() => onNavigate("workshop", action.episodeId || undefined)}>进入工坊</Button>
           )}
@@ -490,25 +490,25 @@ export default function WorkflowProgressCard({
           >{actionButtonLabel}</Button>
         </div>
       </div>}
-      {shootReady && promptFailure && !promptProgress && <div className="assistant-shoot-prep is-error" role="status">
+      {shootReady && promptFailure && !promptProgress && <div className="chat-shoot-prep is-error" role="status">
         <strong>有 {promptFailure.lines.length} 个镜头缺少 H3 提示词</strong>
         {promptFailure.lines.slice(0, 3).map((line, index) => <span key={`${index}-${line}`}>{line.length > 180 ? `${line.slice(0, 180)}…` : line}</span>)}
         {promptFailure.lines.length > 3 ? <span>…等 {promptFailure.lines.length} 项</span> : null}
         <em>{promptFailure.prepared ? `已准备的 ${promptFailure.prepared} 个提示词会保留，视频任务尚未提交；再次点击只重试缺少的提示词。` : "视频任务尚未提交；再次点击会重新准备提示词。"}</em>
       </div>}
-      {shootReady && shotFailure && !shotProgress && <div className="assistant-shoot-prep is-error" role="status">
+      {shootReady && shotFailure && !shotProgress && <div className="chat-shoot-prep is-error" role="status">
         <strong>有 {shotFailure.lines.length} 个镜头未提交</strong>
         {shotFailure.lines.slice(0, 3).map((line, index) => <span key={`${index}-${line}`}>{line.length > 180 ? `${line.slice(0, 180)}…` : line}</span>)}
         {shotFailure.lines.length > 3 ? <span>…等 {shotFailure.lines.length} 项</span> : null}
         <em>{shotFailure.submitted ? `已提交的 ${shotFailure.submitted} 个任务会继续生成，再次点击只补交失败的镜头。` : "再次点击会重新尝试这些镜头。"}</em>
       </div>}
-      {prepFailure && !prepProgress && <div className="assistant-shoot-prep is-error" role="status">
+      {prepFailure && !prepProgress && <div className="chat-shoot-prep is-error" role="status">
         <strong>上次补齐未完成</strong>
         {prepFailure.split("\n").slice(0, 3).map((line) => <span key={line}>{line.length > 180 ? `${line.slice(0, 180)}…` : line}</span>)}
         {prepFailure.split("\n").length > 3 ? <span>…等 {prepFailure.split("\n").length} 项</span> : null}
         <em>已生成的素材会保留，再次点击只补齐缺少的部分。</em>
       </div>}
-      {error && <p className="assistant-workflow-status is-error">{error}<Button type="link" size="small" onClick={() => void load()}>重试</Button></p>}
+      {error && <p className="chat-workflow-status is-error">{error}<Button type="link" size="small" onClick={() => void load()}>重试</Button></p>}
     </>}
   </section>
 }

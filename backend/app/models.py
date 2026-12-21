@@ -47,6 +47,7 @@ class JobMode(str, Enum):
     MINIMAX_H3_KEYFRAME = "minimax-h3-keyframe"
     MINIMAX_H3_IMAGE_T2I = "minimax-h3-image-t2i"
     MINIMAX_H3_IMAGE_EDIT = "minimax-h3-image-edit"
+    MINIMAX_H3_IMAGE_UPSCALE = "minimax-h3-image-upscale"
     GRS_GPT_IMAGE_2 = "grs-gpt-image-2"
     GRS_GPT_IMAGE_2_VIP = "grs-gpt-image-2-vip"
     IMAGE_BACKGROUND_REMOVE = "image-background-remove"

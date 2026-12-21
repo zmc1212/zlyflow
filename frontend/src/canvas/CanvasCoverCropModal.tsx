@@ -178,7 +178,7 @@ export default function CanvasCoverCropModal({
       cancelText="取消"
       okButtonProps={{ disabled: !crop || loading || failed }}
       confirmLoading={applying}
-      maskClosable={!applying}
+      mask={{ closable: !applying }}
       onOk={() => {
         if (crop && !applying) onApply(crop)
       }}

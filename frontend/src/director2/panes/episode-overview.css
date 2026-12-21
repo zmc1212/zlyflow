@@ -125,7 +125,7 @@
 @keyframes series-status-rotate { to { transform: rotate(360deg); } }
 .series-status-spinner { animation: series-status-rotate 1.8s linear infinite; }
 /* 入口停靠在空闲的工程导航底部，避免遮挡右下方分集的菜单。 */
-.assistant-app-host:has(.series-overview) + .director-assistant-launcher.ant-btn { left: 96px; right: auto; width: 160px; }
+.chat-app-host:has(.series-overview) + .director-assistant-launcher.ant-btn { left: 96px; right: auto; width: 160px; }
 @media (max-width: 1499px) {
   .series-toolbar .ant-segmented-item-label { padding-inline: 12px; }
   .series-search-tools .ant-input-affix-wrapper { width: 224px; }

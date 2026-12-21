@@ -12,7 +12,7 @@ export function StudioBrandSymbol({ className, ...props }: SymbolProps) {
   </svg>
 }
 
-type NavigationSymbolProps = SymbolProps & { name: "generate" | "director" | "canvas" | "tools" | "assets" | "inspiration" | "music" | "pricing" }
+type NavigationSymbolProps = SymbolProps & { name: "generate" | "director" | "workspace" | "canvas" | "tools" | "assets" | "inspiration" | "music" | "pricing" }
 
 export function StudioNavigationSymbol({ name, className, ...props }: NavigationSymbolProps) {
   return <svg viewBox="0 0 24 24" width={22} height={22} fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false" className={className} {...props}>
@@ -27,6 +27,11 @@ export function StudioNavigationSymbol({ name, className, ...props }: Navigation
       <path d="m7.2 7.5 2.5 2.7m3.2-4.2 2.6 2.8M4.2 12v6.5a1.5 1.5 0 0 0 1.5 1.5h13a1.5 1.5 0 0 0 1.5-1.5V12H4.2Z" />
       <path d="M7.5 16.2H12" stroke="var(--studio-symbol-accent)" />
       <path d="M15 16.2h2" />
+    </>}
+    {name === "workspace" && <>
+      <path d="M4.2 6.2A2.2 2.2 0 0 1 6.4 4h8.3a2.2 2.2 0 0 1 2.2 2.2v6.4a2.2 2.2 0 0 1-2.2 2.2H10l-4.2 3v-3H6.4a2.2 2.2 0 0 1-2.2-2.2V6.2Z" />
+      <path d="M7.2 8.6h6.2M7.2 11.4h4.2" stroke="var(--studio-symbol-accent)" />
+      <path d="m19.4 2.2.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7.7-1.8Z" fill="var(--studio-symbol-accent)" stroke="none" />
     </>}
     {name === "canvas" && <>
       <path d="M8 5V4a1.5 1.5 0 0 1 1.5-1.5h10A1.5 1.5 0 0 1 21 4v10a1.5 1.5 0 0 1-1.5 1.5H18" />

@@ -1,14 +1,26 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef, type ReactNode } from "react"
-import { Alert, Button, Collapse, Dropdown, Input, Modal, Popover, Select, Space, Spin, Tag, Tooltip } from "antd"
-import { ArrowUp, Check, ChevronDown, Copy, Download, Gauge, Globe, Maximize2, MousePointer2, Plus, Settings2, Sparkles, Square, X, Zap } from "lucide-react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from "react"
+import { Alert, Button, Collapse, Dropdown, Input, Popover, Select, Space, Spin, Tag, Tooltip, message as antMessage } from "antd"
+import { Activity, ArrowUp, Check, ChevronDown, Copy, Download, Gauge, Globe, MousePointer2, Paperclip, Plus, Settings2, Sparkles, Square, X, Zap } from "lucide-react"
 import ReactMarkdown, { type Components } from "react-markdown"
 import remarkGfm from "remark-gfm"
 import QuestionCard from "../../director2/assistant/QuestionCard"
 import ResourcePicker from "../../director2/assistant/ResourcePicker"
+import { composerKeyDown } from "../../chat/composer-keydown"
+import ChatTrajectory from "../../chat/trajectory"
+import { buildSessionMenuItems, formatSessionTime } from "../../chat/session-list"
+import { AttachmentCard, AttachmentRail, type ChatAttachment } from "../../chat/attachments"
+import { TableBlock } from "../../chat/table-block"
+import { UsageStatsCard } from "../../chat/usage-stats"
+import { MessageFoot } from "../../chat/message-foot"
+import type { MessagePart } from "./api"
+import { subscribeRunStream } from "../../chat/run-stream"
+import type { ChatMergeEvent } from "../../chat/merge-event"
 import {
   canvasAssistantGet,
   canvasAssistantMutate,
   isAssistantRunning,
+  loadCanvasTrajectory,
+  uploadCanvasAttachment,
   mergeAssistantEvent,
   type AssistantCatalog,
   type AssistantDetail,
@@ -20,13 +32,13 @@ import {
   type MessageContext,
 } from "./api"
 import { emptySelections, type CanvasWorkflowModeLite } from "./api"
-import { aggregateSessionUsage, copyPlainText, downloadTextFile, concatMessageMarkdown, formatMessageTime, markdownTableToCsv, type SessionUsageTotals } from "./message-actions"
+import { aggregateSessionUsage, copyPlainText, downloadTextFile, concatMessageMarkdown, formatMessageTime } from "./message-actions"
 import type { CanvasAssistantBridge } from "./assistant-bridge"
 import CanvasProposalCard from "./proposal-card"
 
 // 画布助手复用导演台对话工作区的同一份样式表与 token（assistant.css 作用域含 .canvas-assistant）。
-// DOM 结构与 DirectorAssistant.tsx 的 workspace 逐类名对齐：assistant-feed / assistant-message /
-// assistant-markdown / assistant-tool-trace / assistant-composer* / assistant-usage-line。
+// DOM 结构与 DirectorAssistant.tsx 的 workspace 逐类名对齐：chat-feed / chat-message /
+// chat-markdown / chat-tool-trace / chat-composer* / chat-usage-line。
 import "../../director2/assistant/assistant.css"
 import "./assistant.css"
 
@@ -54,65 +66,17 @@ function formatCny(value: number, digits = 6): string {
 // 传送出 body 的弹层统一挂导演台 token 作用域类，暗色主题下与面板同源（与 tooltipProps 一致）。
 const POPUP_TOOLTIP = { classNames: { root: "director-assistant-tooltip" } } as const
 
-/** react-markdown 传入的 hast 节点里只用到 position 偏移量（从原始 Markdown 源码截取表格）。 */
-type MarkdownTableNode = { position?: { start?: { offset?: number | null }; end?: { offset?: number | null } } | null }
-
 function renderMarkdown(text: string, components?: Components) {
   return <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml disallowedElements={["img"]} components={components}>{text}</ReactMarkdown>
 }
 
-function Markdown({ text }: { text: string }) {
+const Markdown = memo(function Markdown({ text }: { text: string }) {
   // 表格升级为块级卡片：悬浮出现复制/下载 CSV/全屏工具条（对齐参考片即梦式回复排版）。
   const components = useMemo<Components>(() => ({
-    table: ({ node, children }) => <AssistantTableBlock source={text} node={node}>{children}</AssistantTableBlock>,
+    table: ({ node, children }) => <TableBlock source={text} node={node} renderPreview={raw => renderMarkdown(raw)} popupClassName="director-assistant-tooltip">{children}</TableBlock>,
   }), [text])
-  return <div className="assistant-markdown">{renderMarkdown(text, components)}</div>
-}
-
-function AssistantTableBlock({ source, node, children }: { source: string; node?: MarkdownTableNode; children?: ReactNode }) {
-  const [previewing, setPreviewing] = useState(false)
-  const [copied, setCopied] = useState(false)
-  const raw = useMemo(() => {
-    const start = node?.position?.start?.offset
-    const end = node?.position?.end?.offset
-    if (typeof start !== "number" || typeof end !== "number") return null
-    const slice = source.slice(start, end)
-    return slice.includes("|") ? slice : null
-  }, [source, node])
-
-  async function copyTable() {
-    if (!raw) return
-    if (await copyPlainText(raw)) {
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), 1600)
-    }
-  }
-
-  function downloadCsv() {
-    if (!raw) return
-    // \uFEFF BOM 让 Excel 直接双击打开时正确识别中文。
-    downloadTextFile("表格.csv", `\uFEFF${markdownTableToCsv(raw)}`, "text/csv;charset=utf-8")
-  }
-
-  return <div className="assistant-table-block">
-    <div className="assistant-table-toolbar" role="toolbar" aria-label="表格操作">
-      <Tooltip {...POPUP_TOOLTIP} title={copied ? "已复制" : "复制表格 Markdown"}>
-        <Button type="text" size="small" aria-label="复制表格" disabled={!raw} icon={copied ? <Check size={13} /> : <Copy size={13} />} onClick={() => void copyTable()} />
-      </Tooltip>
-      <Tooltip {...POPUP_TOOLTIP} title="下载 CSV">
-        <Button type="text" size="small" aria-label="下载表格 CSV" disabled={!raw} icon={<Download size={13} />} onClick={downloadCsv} />
-      </Tooltip>
-      <Tooltip {...POPUP_TOOLTIP} title="全屏查看">
-        <Button type="text" size="small" aria-label="全屏查看表格" disabled={!raw} icon={<Maximize2 size={13} />} onClick={() => setPreviewing(true)} />
-      </Tooltip>
-    </div>
-    <table>{children}</table>
-    <Modal title="表格预览" open={previewing} onCancel={() => setPreviewing(false)} footer={null} width={760} centered zIndex={1200}
-      className="assistant-table-modal" styles={{ body: { maxHeight: "calc(100vh - 160px)", overflowY: "auto" } }}>
-      {raw && <div className="assistant-markdown">{renderMarkdown(raw)}</div>}
-    </Modal>
-  </div>
-}
+  return <div className="chat-markdown">{renderMarkdown(text, components)}</div>
+})
 
 /** 消息底部时间戳与复制/下载动作（仅助手消息展示；结构与参考片即梦式消息脚注一致）。 */
 function MessageFooter({ message }: { message: AssistantMessage }) {
@@ -125,32 +89,20 @@ function MessageFooter({ message }: { message: AssistantMessage }) {
     setCopied(true)
     window.setTimeout(() => setCopied(false), 1600)
   }
-  return <footer className="assistant-message-foot">
-    {time && <time dateTime={message.created_at}>{time}</time>}
-    {text && <span className="assistant-foot-actions">
+  return <MessageFoot
+    className="chat-message-foot"
+    time={time}
+    dateTime={message.created_at}
+    actionsClassName="chat-foot-actions"
+    actions={text ? <>
       <Tooltip {...POPUP_TOOLTIP} title={copied ? "已复制" : "复制回复 Markdown"}>
         <Button type="text" size="small" aria-label="复制回复" icon={copied ? <Check size={12} /> : <Copy size={12} />} onClick={() => void copyMessage()} />
       </Tooltip>
       <Tooltip {...POPUP_TOOLTIP} title="下载为 .md 文件">
         <Button type="text" size="small" aria-label="下载回复 Markdown" icon={<Download size={12} />} onClick={() => downloadTextFile("画布助手回复.md", text, "text/markdown;charset=utf-8")} />
       </Tooltip>
-    </span>}
-  </footer>
-}
-
-/** 会话用量统计 Popover：聚合本会话全部回复的 usage part（tokens/缓存命中率/积分/费用）。 */
-function UsageStatsPopover({ usage }: { usage: SessionUsageTotals }) {
-  const cacheRatio = usage.prompt_tokens > 0 ? Math.round((usage.cached_tokens / usage.prompt_tokens) * 100) : null
-  return <div className="assistant-picker assistant-usage-stats">
-    <strong>会话用量</strong>
-    <p className="assistant-secondary">累计 {usage.replies} 轮回复 · {usage.requests} 次模型请求</p>
-    <div className="assistant-usage-row"><span>输入 tokens</span><b>{usage.prompt_tokens.toLocaleString("zh-CN")}{cacheRatio !== null && usage.cached_tokens > 0 && <small>缓存 {usage.cached_tokens.toLocaleString("zh-CN")} · {cacheRatio}%</small>}</b></div>
-    <div className="assistant-usage-row"><span>输出 tokens</span><b>{usage.completion_tokens.toLocaleString("zh-CN")}</b></div>
-    <div className="assistant-usage-row"><span>合计 tokens</span><b>{usage.total_tokens.toLocaleString("zh-CN")}</b></div>
-    {usage.unit_credits !== null && <div className="assistant-usage-row"><span>平台积分</span><b>{usage.unit_credits.toLocaleString("zh-CN")} 积分</b></div>}
-    {usage.cost_cny !== null && <div className="assistant-usage-row"><span>费用</span><b>{usage.cost_basis === "actual" ? formatCny(usage.cost_cny) : `≈${formatCny(usage.cost_cny)}（${usage.cost_basis === "mixed" ? "含估算" : "估算"}）`}</b></div>}
-    <p className="assistant-secondary">单轮明细见各条回复底部的用量行。</p>
-  </div>
+    </> : null}
+  />
 }
 
 export default function CanvasAssistantPanel({ canvasId, csrfToken, bridge, modes, open, onClose }: {
@@ -174,7 +126,35 @@ export default function CanvasAssistantPanel({ canvasId, csrfToken, bridge, mode
     return emptySelections()
   })
   const [draft, setDraft] = useState("")
+  const [trajectoryOpen, setTrajectoryOpen] = useState(false)
+  const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([])
+  const [uploadingAttachment, setUploadingAttachment] = useState(false)
+  const attachInput = useRef<HTMLInputElement>(null)
+  async function pickAttachments(files: FileList | null) {
+    if (!files?.length) return
+    const picked = Array.from(files)
+    const room = 5 - pendingAttachments.length
+    if (room <= 0) {
+      setError("每条消息最多 5 个附件")
+      if (attachInput.current) attachInput.current.value = ""
+      return
+    }
+    if (picked.length > room) setError(`每条消息最多 5 个附件，已选取前 ${room} 个`)
+    setUploadingAttachment(true)
+    try {
+      for (const file of picked.slice(0, room)) {
+        const uploaded = await uploadCanvasAttachment(csrfToken, file)
+        setPendingAttachments(current => [...current, uploaded].slice(0, 5))
+      }
+    } catch (error) {
+      setError(errorText(error, "附件上传失败"))
+    } finally {
+      setUploadingAttachment(false)
+      if (attachInput.current) attachInput.current.value = ""
+    }
+  }
   const [sending, setSending] = useState(false)
+  const [savingSelection, setSavingSelection] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState("")
   const [phase, setPhase] = useState("")
@@ -192,7 +172,7 @@ export default function CanvasAssistantPanel({ canvasId, csrfToken, bridge, mode
   detailRef.current = detail
   const enabled = !!catalog?.enabled
   const running = isAssistantRunning(detail?.run)
-  const busy = loading || sending || running
+  const busy = loading || sending || savingSelection || running
   const webSearchSupported = !!catalog?.models.find(m => m.id === selections.model_id)?.capabilities?.web_search
 
   useEffect(() => {
@@ -263,32 +243,23 @@ export default function CanvasAssistantPanel({ canvasId, csrfToken, bridge, mode
     if (!runId) return
     const run = detailRef.current?.run
     if (!run) return
-    const source = new EventSource(`/api/canvas-assistant/runs/${runId}/events`)
-    let finished = false
-    const finish = () => {
-      if (finished) return
-      finished = true; source.close(); setPhase("")
-      const current = sidRef.current
-      if (current) loadDetail(current).catch(() => {
-        setDetail(state => state ? { ...state, run: null } : state)
-      })
-    }
-    source.addEventListener("text", event => {
-      const data = JSON.parse((event as MessageEvent).data)
-      setDetail(current => current && current.run?.id === runId ? mergeAssistantEvent(current, data, run.message_id) : current)
+    return subscribeRunStream<ChatMergeEvent<MessagePart>>({
+      url: `/api/canvas-assistant/runs/${runId}/events`,
+      onEvent: (data) => setDetail(current => current && current.run?.id === runId ? mergeAssistantEvent(current, data, run.message_id) : current),
+      onStatus: setPhase,
+      onFinish: () => {
+        setPhase("")
+        const current = sidRef.current
+        if (current) loadDetail(current).catch(() => {
+          setDetail(state => state ? { ...state, run: null } : state)
+        })
+      },
+      onRecovering: () => setPhase("连接暂时中断，正在恢复回复…"),
+      onFallback: () => {
+        const current = sidRef.current
+        if (current) void loadDetail(current).catch(() => {})
+      },
     })
-    source.addEventListener("snapshot", event => {
-      const data = JSON.parse((event as MessageEvent).data)
-      setDetail(current => current && current.run?.id === runId ? mergeAssistantEvent(current, data, run.message_id) : current)
-    })
-    source.addEventListener("status", event => setPhase(JSON.parse((event as MessageEvent).data).label))
-    source.addEventListener("done", finish)
-    source.addEventListener("terminal", finish)
-    source.onerror = () => { if (!finished) setPhase("连接暂时中断，正在恢复回复…") }
-    const fallback = window.setInterval(() => {
-      if (source.readyState !== EventSource.OPEN && sidRef.current) void loadDetail(sidRef.current).catch(() => {})
-    }, 5000)
-    return () => { finished = true; source.close(); window.clearInterval(fallback) }
   }, [runId, loadDetail])
 
   const createSession = useCallback(async (): Promise<string> => {
@@ -303,7 +274,8 @@ export default function CanvasAssistantPanel({ canvasId, csrfToken, bridge, mode
   }, [canvasId, csrfToken, selections, storageKey])
 
   async function send(answer?: { question_id?: string; answer_values?: string[]; text?: string; skip?: boolean }) {
-    if (busy || (!answer && !draft.trim())) return
+    const readyAttachments = answer ? [] : pendingAttachments
+    if (busy || uploadingAttachment || (!answer && !draft.trim() && !readyAttachments.length)) return
     if (!catalog?.enabled || !catalog.available) return
     // 立即进入发送态：POST 期间禁用输入与按钮，防止慢网络下重复触发（此前只有 finally 里的复位）。
     setSending(true)
@@ -319,6 +291,7 @@ export default function CanvasAssistantPanel({ canvasId, csrfToken, bridge, mode
       if (!submission.current) submission.current = crypto.randomUUID()
       const run = await canvasAssistantMutate<AssistantRun>(csrfToken, `/sessions/${currentSid}/messages`, {
         ...answer, text, client_message_id: submission.current, context,
+        attachment_ids: readyAttachments.map(item => item.id),
       })
       submission.current = null
       const next = await loadDetail(currentSid)
@@ -329,7 +302,7 @@ export default function CanvasAssistantPanel({ canvasId, csrfToken, bridge, mode
       }
       // 发送成功后清掉上一轮残留的错误提示（失败提示仍保留，见 session effect 注释）。
       setError("")
-      if (!answer) setDraft("")
+      if (!answer) { setDraft(""); setPendingAttachments([]) }
     } catch (e) { setError(errorText(e, "发送失败，输入内容已保留")) }
     finally { setSending(false) }
   }
@@ -348,25 +321,38 @@ export default function CanvasAssistantPanel({ canvasId, csrfToken, bridge, mode
     finally { setSending(false) }
   }
 
-  async function changeSelection(field: "image_workflow_id" | "video_workflow_id" | "skill_id", value: string) {
-    const next = { ...selections, [field]: value }
+  async function updateSelections(next: AssistantSelections) {
+    const previous = selections
     setSelections(next)
-    if (field !== "skill_id") {
-      try { localStorage.setItem("canvas-assistant-prefs", JSON.stringify({ image_workflow_id: next.image_workflow_id, video_workflow_id: next.video_workflow_id })) } catch { /* 仅本地偏好 */ }
-    }
+    try {
+      localStorage.setItem("canvas-assistant-prefs", JSON.stringify({
+        image_workflow_id: next.image_workflow_id, video_workflow_id: next.video_workflow_id,
+      }))
+    } catch { /* 仅本地偏好 */ }
     if (!detail || busy) return
     const targetId = detail.session.id
+    const currentVersion = detail.session.version
+    setSavingSelection(true)
     try {
       let session: AssistantSession
       try {
-        session = await canvasAssistantMutate<AssistantSession>(csrfToken, `/sessions/${targetId}`, { version: detail.session.version, selections: next }, "PATCH")
+        session = await canvasAssistantMutate<AssistantSession>(csrfToken, `/sessions/${targetId}`, { version: currentVersion, selections: next }, "PATCH")
       } catch (e) {
         if (!(e as { status?: number })?.status || (e as { status?: number }).status !== 409) throw e
         const fresh = await canvasAssistantGet<AssistantDetail>(`/sessions/${targetId}`)
         session = await canvasAssistantMutate<AssistantSession>(csrfToken, `/sessions/${targetId}`, { version: fresh.session.version, selections: next }, "PATCH")
       }
       setDetail(current => current && current.session.id === session.id ? { ...current, session } : current)
-    } catch { /* 偏好已在本地生效；服务端同步失败不打断输入 */ }
+    } catch (e) {
+      setSelections(previous)
+      antMessage.error(errorText(e, "选择保存失败"))
+    } finally {
+      setSavingSelection(false)
+    }
+  }
+
+  function changeSelection(field: "image_workflow_id" | "video_workflow_id" | "skill_id", value: string) {
+    void updateSelections({ ...selections, [field]: value })
   }
 
   async function newConversation() {
@@ -404,13 +390,10 @@ export default function CanvasAssistantPanel({ canvasId, csrfToken, bridge, mode
     return new Set(pendingInOrder.slice(0, -1))
   }, [detail?.messages, proposalsById])
 
-  const historyItems = useMemo(() => history.map(item => ({
-    key: item.id,
-    label: <span className="canvas-assistant-history-item-label">
-      <span className="canvas-assistant-history-item-title">{item.title}</span>
-      <small>{new Date(item.updated_at).toLocaleString()}</small>
-    </span>,
-  })), [history])
+  const historyItems = useMemo(
+    () => buildSessionMenuItems(history, item => formatSessionTime(item.updated_at), "暂无本画布的会话"),
+    [history],
+  )
 
   const sessionUsage = useMemo(() => aggregateSessionUsage(detail?.messages || []), [detail?.messages])
 
@@ -418,8 +401,11 @@ export default function CanvasAssistantPanel({ canvasId, csrfToken, bridge, mode
     if (part.type === "markdown") {
       return part.text ? <Markdown key={index} text={part.text} /> : null
     }
+    if (part.type === "attachment") {
+      return <div key={index} className="chat-attach-part"><AttachmentCard attachment={part.attachment} /></div>
+    }
     if (part.type === "tool") {
-      return <div key={index} className="assistant-tool-trace">{part.status === "failed" ? <X size={12} /> : <Check size={12} />}<span>{part.label}</span>{part.detail && <small>{part.detail}</small>}</div>
+      return <div key={index} className="chat-tool-trace">{part.status === "failed" ? <X size={12} /> : <Check size={12} />}<span>{part.label}</span>{part.detail && <small>{part.detail}</small>}</div>
     }
     if (part.type === "question") {
       const question: AssistantQuestion = part.question
@@ -442,10 +428,10 @@ export default function CanvasAssistantPanel({ canvasId, csrfToken, bridge, mode
       const requests = usage.requests || 0
       const cost = typeof usage.cost_cny === "number" ? usage.cost_cny : null
       const credits = typeof usage.unit_credits === "number" ? usage.unit_credits : null
-      return <div key={index} className="assistant-usage-line">输入 {usage.prompt_tokens.toLocaleString("zh-CN")} · 输出 {usage.completion_tokens.toLocaleString("zh-CN")} tokens{cached > 0 && ` · 缓存命中 ${cached.toLocaleString("zh-CN")}`}{cost !== null && ` · ≈${formatCny(cost)}${usage.cost_basis === "estimated" ? "（估算）" : ""}`}{credits !== null && ` · ${credits} 积分`}{requests > 1 && ` · ${requests} 次请求`}</div>
+      return <div key={index} className="chat-usage-line">输入 {usage.prompt_tokens.toLocaleString("zh-CN")} · 输出 {usage.completion_tokens.toLocaleString("zh-CN")} tokens{cached > 0 && ` · 缓存命中 ${cached.toLocaleString("zh-CN")}`}{cost !== null && ` · ≈${formatCny(cost)}${usage.cost_basis === "estimated" ? "（估算）" : ""}`}{credits !== null && ` · ${credits} 积分`}{requests > 1 && ` · ${requests} 次请求`}</div>
     }
     if (part.type === "web_search") {
-      return <Collapse key={index} ghost size="small" items={[{ key: "web", label: `联网来源 · ${part.results.length} 处`, children: part.results.map((item, i) => <a className="assistant-web-result" key={`${item.url}-${i}`} href={item.url} target="_blank" rel="noreferrer noopener"><strong>{item.title}</strong>{item.site && <small>{item.site}</small>}</a>) }]} />
+      return <Collapse key={index} ghost size="small" items={[{ key: "web", label: `联网来源 · ${part.results.length} 处`, children: part.results.map((item, i) => <a className="chat-web-result" key={`${item.url}-${i}`} href={item.url} target="_blank" rel="noreferrer noopener"><strong>{item.title}</strong>{item.site && <small>{item.site}</small>}</a>) }]} />
     }
     return null
   }
@@ -458,47 +444,48 @@ export default function CanvasAssistantPanel({ canvasId, csrfToken, bridge, mode
   return (
     <aside className={`canvas-assistant${open ? " is-open" : ""}`} aria-label="画布智能助手" aria-hidden={!open}>
       <header className="canvas-assistant-head">
-        <span className="assistant-title"><Sparkles size={16} />画布助手</span>
+        <span className="chat-title"><Sparkles size={16} />画布助手</span>
         <Space size={2}>
           <Dropdown trigger={["click"]} menu={{
-            items: historyItems.length ? historyItems : [{ key: "empty", label: "暂无本画布的会话", disabled: true }],
+            items: historyItems,
             onClick: ({ key }) => { if (key !== "empty") selectHistorySession(key) },
           }} classNames={{ root: "director-assistant-tooltip" }}>
             <Button type="text" size="small" aria-label="历史会话" disabled={busy}>历史</Button>
           </Dropdown>
-          {sessionUsage && <Popover trigger="click" placement="bottomRight" content={<UsageStatsPopover usage={sessionUsage} />}>
+          {sessionUsage && <Popover trigger="click" placement="bottomRight" content={<UsageStatsCard usage={sessionUsage} />} classNames={{ root: "director-assistant-tooltip" }}>
             <Tooltip {...tooltipProps} title="会话用量统计">
               <Button type="text" size="small" aria-label="会话用量统计" disabled={busy} icon={<Gauge size={15} />} />
             </Tooltip>
           </Popover>}
+          <Tooltip {...tooltipProps} title="运行轨迹：模型每轮看到的上下文与工具调用"><Button type="text" size="small" aria-label="运行轨迹" disabled={!sid} icon={<Activity size={15} />} onClick={() => setTrajectoryOpen(true)} /></Tooltip>
           <Tooltip {...tooltipProps} title="新对话"><Button type="text" size="small" aria-label="新对话" disabled={busy} icon={<Plus size={16} />} onClick={() => void newConversation()} /></Tooltip>
           <Tooltip {...tooltipProps} title="关闭智能助手"><Button type="text" size="small" aria-label="关闭智能助手" icon={<X size={16} />} onClick={onClose} /></Tooltip>
         </Space>
       </header>
-      <div className="assistant-workspace">
-        <div ref={feed} className="assistant-feed" onScroll={() => { const node = feed.current; if (node) followTail.current = node.scrollHeight - node.scrollTop - node.clientHeight < 80 }} aria-live="polite">
-          {loading && <Spin className="assistant-loading" />}
-          {(!sid || (detail && detail.messages.length === 0)) && !loading && <div className="assistant-welcome">
+      <div className="chat-workspace">
+        <div ref={feed} className="chat-feed" onScroll={() => { const node = feed.current; if (node) followTail.current = node.scrollHeight - node.scrollTop - node.clientHeight < 80 }} aria-live="polite">
+          {loading && <Spin className="chat-loading" />}
+          {(!sid || (detail && detail.messages.length === 0)) && !loading && <div className="chat-welcome">
             {/* 空会话（含首条消息发送失败后）保留欢迎引导，避免「三空」页面让新手无从下手。 */}
-            <div className="assistant-welcome-symbol"><Sparkles size={25} /></div>
+            <div className="chat-welcome-symbol"><Sparkles size={25} /></div>
             <h2>把想法铺上画布</h2>
             <p>助手会先读取当前画布，再给出节点与提交方案；<br />所有改动确认「应用到画布」后才会生效。</p>
-            <div className="assistant-welcome-skills">
-              {QUICK_PROMPTS.map(item => <Button key={item.label} className="assistant-welcome-skill" disabled={busy || !enabled} onClick={() => { setDraft(item.prompt); composerInput.current?.focus() }}><span><strong>{item.label}</strong><small>{item.desc}</small></span></Button>)}
+            <div className="chat-welcome-skills">
+              {QUICK_PROMPTS.map(item => <Button key={item.label} className="chat-welcome-skill" disabled={busy || !enabled} onClick={() => { setDraft(item.prompt); composerInput.current?.focus() }}><span><strong>{item.label}</strong><small>{item.desc}</small></span></Button>)}
             </div>
-            <p className="assistant-welcome-example">也可以直接说：“画一张赛博朋克城市夜景，16:9”。</p>
+            <p className="chat-welcome-example">也可以直接说：“画一张赛博朋克城市夜景，16:9”。</p>
           </div>}
-          {catalogError && <Alert className="assistant-error" type="error" title={catalogError} />}
-          {(detail?.messages || []).map(m => <article className={`assistant-message is-${m.role}`} key={m.id}>
-            {m.role === "assistant" && <div className="assistant-speaker"><Sparkles size={13} /><span>{m.resource_names?.skill || "画布助手"}</span></div>}
+          {catalogError && <Alert className="chat-error" type="error" title={catalogError} />}
+          {(detail?.messages || []).map(m => <article className={`chat-message is-${m.role}`} key={m.id}>
+            {m.role === "assistant" && <div className="chat-speaker"><Sparkles size={13} /><span>{m.resource_names?.skill || "画布助手"}</span></div>}
             {m.parts.map((part, index) => renderPart(part, index))}
             {(m.error || m.status === "cancelled") && <Alert type="error" title={m.error || "本轮已手动停止"} action={<Button size="small" disabled={busy} onClick={() => void retry(m.run_id)}>重试继续</Button>} />}
             {m.role === "assistant" && <MessageFooter message={m} />}
           </article>)}
-          {busy && <div className="assistant-phase"><Spin size="small" /><span>{phase || "正在准备回复…"}</span></div>}
-          {error && <Alert className="assistant-error" type="error" showIcon title={error} closable onClose={() => setError("")} />}
+          {busy && <div className="chat-phase"><Spin size="small" /><span>{phase || "正在准备回复…"}</span></div>}
+          {error && <Alert className="chat-error" type="error" showIcon title={error} closable onClose={() => setError("")} />}
         </div>
-        <div className="assistant-composer-shell">
+        <div className="chat-composer-shell">
           {selectionCount > 0 && !running && <div className="canvas-assistant-quick-actions">
             {[["转成视频", "把选中的图片转成一段 5 秒视频，先给方案"],
               ["以此生成变体", "以选中的节点为参考生成一个新变体，先给方案"],
@@ -506,14 +493,16 @@ export default function CanvasAssistantPanel({ canvasId, csrfToken, bridge, mode
               <button key={label} type="button" disabled={busy || !enabled} onClick={() => void send({ text: prompt })}>{label}</button>
             ))}
           </div>}
-          <div className="assistant-composer">
-            <div className="assistant-composer-body">
-              {(selectionCount > 0 || selectedSkill) && <div className="assistant-selection-chips">
+          <div className="chat-composer">
+            <div className="chat-composer-body">
+              <AttachmentRail items={pendingAttachments} onRemove={id => setPendingAttachments(current => current.filter(item => item.id !== id))} />
+              <input ref={attachInput} type="file" multiple hidden accept=".txt,.md,.markdown,.json,.csv,.docx,.pdf,.png,.jpg,.jpeg,.webp,.gif,.bmp,.py,.ts,.tsx,.js,.sh,.sql,.log,.yml,.yaml" onChange={event => void pickAttachments(event.target.files)} />
+              {(selectionCount > 0 || selectedSkill) && <div className="chat-selection-chips">
                 {selectedSkill && <Tooltip {...tooltipProps} title={`已选技能：${selectedSkill.name}（在技能列表中可清除）`}>
-                  <Tag className="assistant-skill-tag" icon={<Zap size={11} />} closable={!busy} closeIcon={<X size={11} aria-label="移除技能" />} onClose={e => { e.preventDefault(); if (!busy) void changeSelection("skill_id", "") }}><span className="assistant-chip-label">{selectedSkill.name}</span></Tag>
+                  <Tag className="chat-skill-tag" icon={<Zap size={11} />} closable={!busy} closeIcon={<X size={11} aria-label="移除技能" />} onClose={e => { e.preventDefault(); if (!busy) void changeSelection("skill_id", "") }}><span className="chat-chip-label">{selectedSkill.name}</span></Tag>
                 </Tooltip>}
                 {selectionCount > 0 && <Tooltip {...tooltipProps} title="助手会优先结合选中节点作答；点击叉号清除画布选中">
-                  <Tag className="assistant-skill-tag" icon={<MousePointer2 size={11} />} closable closeIcon={<X size={11} aria-label="清除画布选中" />} onClose={e => { e.preventDefault(); bridge.clearSelection?.() }}><span className="assistant-chip-label">已选中 {selectionCount} 个节点</span></Tag>
+                  <Tag className="chat-skill-tag" icon={<MousePointer2 size={11} />} closable closeIcon={<X size={11} aria-label="清除画布选中" />} onClose={e => { e.preventDefault(); bridge.clearSelection?.() }}><span className="chat-chip-label">已选中 {selectionCount} 个节点</span></Tag>
                 </Tooltip>}
               </div>}
               <Input.TextArea
@@ -525,16 +514,17 @@ export default function CanvasAssistantPanel({ canvasId, csrfToken, bridge, mode
                 autoSize={{ minRows: 2, maxRows: 10 }}
                 maxLength={50000}
                 disabled={busy || !enabled}
-                onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); if (busy || !enabled) return; void send() } }}
+                onKeyDown={composerKeyDown(() => void send(), () => busy || !enabled || uploadingAttachment)}
                 variant="borderless"
               />
-              <div className="assistant-composer-toolbar">
+              <div className="chat-composer-toolbar">
+                <Tooltip {...tooltipProps} title="添加附件：文本、Markdown、DOCX、PDF 或图片（单文件 ≤20MB，最多 5 个）"><Button type="text" size="small" aria-label="添加附件" disabled={busy || uploadingAttachment} loading={uploadingAttachment} icon={<Paperclip size={14} />} onClick={() => attachInput.current?.click()} /></Tooltip>
                 <Popover
                   trigger="click"
                   placement="topLeft"
-                  content={<div className="assistant-picker canvas-assistant-skill-picker">
+                  content={<div className="chat-picker canvas-assistant-skill-picker">
                     <strong>创作技能</strong>
-                    <p className="assistant-secondary">技能定义本次会话的创作方法（来自导演台技能库，编辑请前往导演台）。</p>
+                    <p className="chat-secondary">技能定义本次会话的创作方法（来自导演台技能库，编辑请前往导演台）。</p>
                     <ResourcePicker
                       kind="skill"
                       resources={catalog?.skills || []}
@@ -546,23 +536,23 @@ export default function CanvasAssistantPanel({ canvasId, csrfToken, bridge, mode
                   </div>}
                 >
                   <Button type="text" size="small" aria-label="创作技能" aria-pressed={!!selections.skill_id}
-                    className={selections.skill_id ? "assistant-tool-selected" : undefined}
+                    className={selections.skill_id ? "chat-tool-selected" : undefined}
                     disabled={busy || !enabled} icon={<Zap size={14} />}>技能</Button>
                 </Popover>
                 <Popover
                   trigger="click"
                   placement="topLeft"
-                  content={<div className="assistant-picker"><strong>推理模型</strong><Select aria-label="选择助手模型" showSearch optionFilterProp="label" value={selections.model_id || undefined} options={(catalog?.models || []).map(m => ({ label: m.label, value: m.id }))} disabled={busy || !enabled} onChange={v => setSelections(current => ({ ...current, model_id: v }))} /><p className="assistant-secondary">由管理员开放，切换仅影响本会话后续任务。</p></div>}
+                  content={<div className="chat-picker"><strong>推理模型</strong><Select aria-label="选择助手模型" showSearch optionFilterProp="label" value={selections.model_id || undefined} options={(catalog?.models || []).map(m => ({ label: m.label, value: m.id }))} disabled={busy || !enabled} onChange={v => void updateSelections({ ...selections, model_id: v })} /><p className="chat-secondary">由管理员开放，切换仅影响本会话后续任务。</p></div>}
                 >
                   <Button type="text" size="small" disabled={busy || !enabled} icon={<Sparkles size={13} />}>模型<ChevronDown size={10} /></Button>
                 </Popover>
                 <Tooltip {...tooltipProps} title={webSearchSupported ? (selections.web_search ? "已开启联网搜索，本轮可获取实时信息" : "开启联网搜索，获取实时信息并标注来源") : "当前模型未开放联网搜索"}>
-                  <Button type="text" size="small" aria-label="联网搜索" aria-pressed={!!selections.web_search} className={selections.web_search && webSearchSupported ? "assistant-tool-selected" : undefined} disabled={busy || !enabled || !webSearchSupported} icon={<Globe size={14} />} onClick={() => setSelections(current => ({ ...current, web_search: !current.web_search }))}>联网</Button>
+                  <Button type="text" size="small" aria-label="联网搜索" aria-pressed={!!selections.web_search} className={selections.web_search && webSearchSupported ? "chat-tool-selected" : undefined} disabled={busy || !enabled || !webSearchSupported} icon={<Globe size={14} />} onClick={() => void updateSelections({ ...selections, web_search: !selections.web_search })}>联网</Button>
                 </Tooltip>
                 <Popover
                   trigger="click"
                   placement="topLeft"
-                  content={<div className="assistant-picker">
+                  content={<div className="chat-picker">
                     <strong>生成偏好</strong>
                     <label className="canvas-assistant-pref-row"><span>生图默认模型</span>
                       <Select allowClear placeholder="每次先询问" aria-label="生图默认模型" value={selections.image_workflow_id || undefined} disabled={busy || !enabled}
@@ -574,23 +564,24 @@ export default function CanvasAssistantPanel({ canvasId, csrfToken, bridge, mode
                         options={modes.filter(m => (m.media_type || "video") === "video").map(m => ({ label: m.name, value: m.id }))}
                         onChange={v => void changeSelection("video_workflow_id", v || "")} />
                     </label>
-                    <p className="assistant-secondary">设为默认后助手直接用该工作流出方案；清空则每次先用问题卡询问一次并记住。</p>
+                    <p className="chat-secondary">设为默认后助手直接用该工作流出方案；清空则每次先用问题卡询问一次并记住。</p>
                   </div>}
                 >
                   <Button type="text" size="small" aria-label="生成偏好" aria-pressed={!!selections.image_workflow_id || !!selections.video_workflow_id}
-                    className={selections.image_workflow_id || selections.video_workflow_id ? "assistant-tool-selected" : undefined}
+                    className={selections.image_workflow_id || selections.video_workflow_id ? "chat-tool-selected" : undefined}
                     disabled={busy || !enabled} icon={<Settings2 size={14} />}>偏好</Button>
                 </Popover>
-                <span className="assistant-toolbar-spacer" />
+                <span className="chat-toolbar-spacer" />
                 {running
-                  ? <Tooltip {...tooltipProps} title="停止回复"><Button className="assistant-send" type="primary" shape="circle" aria-label="停止回复" icon={<Square size={12} />} onClick={() => void stop()} /></Tooltip>
-                  : <Button className="assistant-send" type="primary" shape="circle" aria-label="发送消息" loading={sending} disabled={!draft.trim() || !enabled || !catalog?.available || busy} icon={<ArrowUp size={16} />} onClick={() => void send()} />}
+                  ? <Tooltip {...tooltipProps} title="停止回复"><Button className="chat-send" type="primary" shape="circle" aria-label="停止回复" icon={<Square size={12} />} onClick={() => void stop()} /></Tooltip>
+                  : <Button className="chat-send" type="primary" shape="circle" aria-label="发送消息" loading={sending} disabled={(!draft.trim() && pendingAttachments.length === 0) || !enabled || !catalog?.available || busy || uploadingAttachment} icon={<ArrowUp size={16} />} onClick={() => void send()} />}
               </div>
             </div>
           </div>
-          <p className="assistant-composer-hint" title={selections.model_id}>{selections.model_id || "尚未选择模型"} · Enter 发送，Shift+Enter 换行</p>
+          <p className="chat-composer-hint" title={selections.model_id}>{selections.model_id || "尚未选择模型"} · Enter 发送，Shift+Enter 换行</p>
         </div>
       </div>
+      <ChatTrajectory open={trajectoryOpen} onClose={() => setTrajectoryOpen(false)} load={() => sid ? loadCanvasTrajectory(sid) : Promise.reject(new Error("还没有会话"))} emptyHint="发送一条消息后即可查看模型收到的上下文与工具调用" />
     </aside>
   )
 }

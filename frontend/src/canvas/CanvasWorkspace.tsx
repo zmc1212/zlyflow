@@ -111,7 +111,7 @@ function CanvasWorkspaceContent({ csrfToken, account }: CanvasWorkspaceProps) {
             <span className="studio-skeleton-bar canvas-skeleton-node" style={{ left: "22%", top: "60%", width: 210, height: 130 }} />
             <span className="studio-skeleton-bar canvas-skeleton-node" style={{ left: "58%", top: "62%", width: 150, height: 100 }} />
           </div>
-          <p className="canvas-skeleton-status"><Spin size="small" /><span>正在加载画布…</span></p>
+          <div className="canvas-skeleton-status"><Spin size="small" /><span>正在加载画布…</span></div>
         </div>
       )
     }

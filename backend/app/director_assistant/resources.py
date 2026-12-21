@@ -4,7 +4,7 @@ import io
 import re
 import stat
 import zipfile
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 from ..skill_packs.yaml_util import parse_yaml
 from .repository import AssistantConflict, AssistantRepository
@@ -26,21 +26,30 @@ EXPERTS = [
 
 
 class ResourceService:
-    def __init__(self, repo: AssistantRepository):
+    def __init__(self, repo: AssistantRepository, *, app: str = "director", builtins=None, experts=None):
         self.repo = repo
-        for kind, items in [("skill", BUILTINS), ("expert", EXPERTS)]:
+        self.app = app
+        for kind, items in [("skill", BUILTINS if builtins is None else builtins),
+                            ("expert", EXPERTS if experts is None else experts)]:
             for key, name, category, description, instructions in items:
-                rid = f"builtin-{kind}-{key}"
+                rid = f"builtin-{kind}-{key}" if app == "director" else f"builtin-{app}-{kind}-{key}"
                 with repo.store.connection() as conn:
                     existing = conn.execute("SELECT id FROM ai_assistant_records WHERE id=?", (rid,)).fetchone()
                 if not existing:
                     self.save("", {"resource_type": kind, "name": name, "category": category,
                                    "description": description, "instructions": instructions, "references": {}}, resource_id=rid, builtin=True)
 
+    def in_module(self, resource: dict) -> bool:
+        """创作空间与导演台共用资源表，按 app 字段隔离；旧导演台资源没有该字段。"""
+        value = resource.get("app")
+        return value == self.app or (self.app == "director" and not value)
+
     def catalog(self, owner: str, *, can_manage_platform: bool = False) -> list[dict]:
         favorites = {x["resource_id"] for x in self.repo.list(owner, "favorite")}
         resources = []
         for resource in self.repo.list(owner, "resource", shared=True):
+            if not self.in_module(resource):
+                continue
             platform = bool(resource.get("platform"))
             resources.append({
                 **resource,
@@ -49,7 +58,7 @@ class ResourceService:
             })
         return resources
 
-    def save(self, owner: str, data: dict, *, resource_id=None, builtin=False, platform=False) -> dict:
+    def save(self, owner: str, data: dict, *, resource_id=None, builtin=False, platform=False, record_id=None) -> dict:
         kind = data.get("resource_type", "skill")
         if kind not in {"skill", "expert"}:
             raise ValueError("请选择 Skill 或专家")
@@ -61,19 +70,31 @@ class ResourceService:
             raise ValueError("参考资料过多，请精简后导入")
         value = {"resource_type": kind, "name": name, "category": str(data.get("category") or "个人")[:30],
                  "description": str(data.get("description") or "")[:500], "instructions": instructions,
-                 "references": {str(k): str(v) for k, v in refs.items()}, "builtin": builtin, "platform": platform}
+                 "references": {str(k): str(v) for k, v in refs.items()}, "builtin": builtin, "platform": platform,
+                 "app": self.app}
+        if self.app == "workspace":
+            # 通用 Skill 包：原始压缩包与文件清单由服务端写入，用于导出与素材保留。
+            for key in ("package_path", "package_files"):
+                if data.get(key):
+                    value[key] = data[key]
         owner_id = "" if platform or builtin else owner
         with self.repo.transaction() as conn:
             current = None
             if resource_id and not builtin:
                 current = self.repo.get(owner_id, resource_id, "resource", conn=conn, lock=True)
+                if not self.in_module(current):
+                    raise ValueError("该资源不属于当前模块")
+                if self.app == "workspace":
+                    for key in ("package_path", "package_files"):
+                        if key not in value and current.get(key):
+                            value[key] = current[key]
                 if data.get("version") != current["version"]:
                     raise AssistantConflict("该资源已更新，请刷新后再编辑")
-            revision = self.repo.insert(owner_id, "resource_version", value, parent=resource_id or "", conn=conn)
+            revision = self.repo.insert(owner_id, "resource_version", value, parent=resource_id or record_id or "", conn=conn)
             value["version_id"] = revision["id"]
             if current:
                 return self.repo.update(owner_id, current, value, conn=conn)
-            return self.repo.insert(owner_id, "resource", value, record_id=resource_id, conn=conn)
+            return self.repo.insert(owner_id, "resource", value, record_id=record_id or resource_id, conn=conn)
 
     def favorite(self, owner: str, resource_id: str, enabled: bool) -> None:
         self.repo.get(owner, resource_id, "resource", shared=True)
@@ -135,6 +156,11 @@ class ResourceService:
 
     def export(self, owner: str, resource_id: str) -> bytes:
         resource = self.repo.get(owner, resource_id, "resource", shared=True)
+        package = str(resource.get("package_path") or "")
+        if package:
+            path = Path(package)
+            if path.is_file():
+                return path.read_bytes()
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
             import json

@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import mimetypes
 from typing import Any, Callable
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
 
 from .protocol import MessageCreate, SessionCreate
+from ..director_assistant.knowledge import MAX_UPLOAD
 from .repository import AssistantConflict, AssistantNotFound
 from .service import TERMINAL, CanvasAssistantService
 from ..enterprise_service import EnterpriseModelForbiddenError
@@ -62,6 +64,30 @@ def register_canvas_assistant_routes(app: Any, *, current_user: Callable, mutati
     @router.post("/sessions/{sid}/messages", status_code=202, summary="发送消息或提交澄清问题答案")
     def send(sid: str, payload: MessageCreate, user: dict = Depends(mutating_user)):
         return call(service().send, user["id"], sid, payload.model_dump())
+
+    @router.get("/sessions/{sid}/trajectory", summary="读取会话的 append-only 运行轨迹")
+    def trajectory(
+        sid: str,
+        since: int = Query(0, ge=0, description="只返回该事件序号之后的事件。"),
+        limit: int = Query(500, ge=1, le=2000, description="本次最多返回的事件条数。"),
+        tail: bool = Query(True, description="未指定 since 时返回最近的事件。"),
+        user: dict = Depends(current_user),
+    ):
+        return call(service().trajectory, user["id"], sid, since, limit, tail)
+
+    @router.post("/attachments", status_code=201, summary="上传对话附件")
+    async def upload_attachment(file: UploadFile = File(...), user: dict = Depends(mutating_user)):
+        content = await file.read(MAX_UPLOAD + 1)
+        if len(content) > MAX_UPLOAD:
+            raise HTTPException(400, "单个附件最大 20MB")
+        return call(service().attachments.upload, user["id"], file.filename or "", content)
+
+    @router.get("/attachments/{attachment_id}", summary="读取对话附件")
+    def get_attachment(attachment_id: str, user: dict = Depends(current_user)):
+        record, path = call(service().attachments.path, user["id"], attachment_id)
+        media_type = mimetypes.guess_type(str(record.get("name") or ""))[0] or "application/octet-stream"
+        return FileResponse(path, media_type=media_type, filename=str(record.get("name") or "attachment"),
+                            content_disposition_type="inline")
 
     @router.get("/runs/{rid}", summary="读取画布助手本轮运行状态")
     def get_run(rid: str, user: dict = Depends(current_user)):

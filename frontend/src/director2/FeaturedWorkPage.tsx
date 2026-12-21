@@ -176,7 +176,7 @@ export default function FeaturedWorkPage({ featuredId, csrfToken = "" }: { featu
       className="featured-drawer"
       open={Boolean(episode)}
       onClose={() => setEpisode(null)}
-      width={760}
+      size={760}
       title={episode ? `第 ${episode.number} 集 · ${episode.title}` : ""}
       destroyOnHidden
     >

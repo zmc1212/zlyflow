@@ -1,4 +1,5 @@
 import { jsonMutation, requestJson } from "../../api"
+import { mergeChatEvent, type ChatMergeEvent } from "../../chat/merge-event"
 
 export const CANVAS_ASSISTANT_API = "/api/canvas-assistant"
 export type RecordBase = { id: string; status: string; version: number; created_at: string; updated_at: string }
@@ -26,8 +27,17 @@ export type AssistantCatalog = {
 export type AssistantQuestion = { id: string; title: string; type: "single" | "multiple" | "text"; allow_custom: boolean; options: { label: string; value: string; description?: string; recommended?: boolean }[] }
 export type AssistantUsage = { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number; cache_creation_tokens?: number; requests?: number; cost_cny?: number; cost_basis?: "actual" | "estimated" | string; unit_credits?: number; model?: string }
 export type WebSearchResult = { title: string; url: string; site?: string }
+export type CanvasAttachment = {
+  id: string
+  name: string
+  size: number
+  kind: "text" | "image" | "file" | string
+  preview?: string
+  url: string
+}
 export type MessagePart =
   | { type: "markdown"; text: string }
+  | { type: "attachment"; attachment: CanvasAttachment; text?: string }
   | { type: "question"; question: AssistantQuestion }
   | { type: "proposal"; proposal_id: string }
   | { type: "tool"; name: string; label: string; status: string; detail?: string }
@@ -73,6 +83,21 @@ export type MessageContext = { selection_ids: string[]; viewport_node_ids: strin
 export type CanvasWorkflowModeLite = { id: string; name: string; media_type?: string }
 
 export function canvasAssistantGet<T>(path: string) { return requestJson<T>(CANVAS_ASSISTANT_API + path) }
+
+/** 会话的运行轨迹（与创作空间同一形状）。画布在 P2 接入 append-only 轨迹后才开始有事件。 */
+export function loadCanvasTrajectory(sessionId: string, since = 0, limit = 500) {
+  const query = new URLSearchParams({ since: String(since), limit: String(limit) })
+  return canvasAssistantGet<import("../../chat/trajectory").ChatTraceData>(`/sessions/${encodeURIComponent(sessionId)}/trajectory?${query.toString()}`)
+}
+/** 上传对话附件（文本 / DOCX / PDF / 图片）。 */
+export function uploadCanvasAttachment(csrfToken: string, file: File) {
+  const body = new FormData()
+  body.append("file", file)
+  return requestJson<CanvasAttachment>(CANVAS_ASSISTANT_API + "/attachments", {
+    method: "POST", headers: { "X-CSRF-Token": csrfToken }, body,
+  })
+}
+
 export function canvasAssistantMutate<T>(csrfToken: string, path: string, value?: unknown, method = "POST") {
   return requestJson<T>(CANVAS_ASSISTANT_API + path, jsonMutation(csrfToken, value, method))
 }
@@ -81,15 +106,10 @@ export function isAssistantRunning(run: AssistantRun | null | undefined) {
   return !!run && ["queued", "running"].includes(run.status)
 }
 
-export function mergeAssistantEvent(detail: AssistantDetail, event: { message_id?: string; parts?: MessagePart[]; index?: number; text?: string }, messageId: string): AssistantDetail {
-  return { ...detail, messages: detail.messages.map(message => {
-    if (message.id !== (event.message_id || messageId)) return message
-    if (event.parts) return { ...message, parts: event.parts }
-    if (event.index === undefined) return message
-    const parts = [...message.parts]
-    parts[event.index] = { type: "markdown", text: event.text || "" }
-    return { ...message, parts }
-  }) }
+const markdownPart = (text: string): MessagePart => ({ type: "markdown", text })
+
+export function mergeAssistantEvent(detail: AssistantDetail, event: ChatMergeEvent<MessagePart>, messageId: string): AssistantDetail {
+  return mergeChatEvent(detail, event, messageId, markdownPart)
 }
 
 export const OP_LABELS: Record<CanvasAssistantOp["op"], string> = {

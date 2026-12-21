@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import os
+from pathlib import Path
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -27,6 +28,8 @@ from .protocol import (
     SessionCreate,
     ToolCall,
 )
+from ..conversation_runtime import Compactor, ContextAssembler, TraceStore, clip_decisions
+from ..conversation_runtime.attachments import AttachmentService
 from .repository import AssistantConflict, AssistantNotFound, CanvasAssistantRepository, dumps, identifier
 from ..enterprise_service import EnterpriseModelForbiddenError
 from ..storage import CreditInsufficientError
@@ -110,6 +113,8 @@ class CanvasAssistantService:
         workflow_availability: Callable[[Any], tuple[bool, str | None]] | None = None,
         library_provider: Callable[[str], list[dict]] | None = None,
         workflow_lookup: Callable[[str], Any | None] | None = None,
+        uploads_dir: Path | str = "uploads",
+        vlm_provider: Any = None,
     ):
         self.repo = CanvasAssistantRepository(store)
         self.llm = llm_provider
@@ -125,6 +130,21 @@ class CanvasAssistantService:
         from ..director_assistant.repository import AssistantRepository
         from ..director_assistant.resources import ResourceService
         self.resources = ResourceService(AssistantRepository(store))
+        # 与创作空间同一套对话内核：append-only 轨迹 + 上下文预算（提示词顺序保持原样，只裁历史层）。
+        self.trace = TraceStore(self.repo, session_kind="session")
+        self.assembler = ContextAssembler()
+        self.compactor = Compactor(self.llm, self.trace)
+        self.attachments = AttachmentService(
+            self.repo, uploads_dir, namespace="canvas-assistant",
+            record_kind="attachment", url_path="/api/canvas-assistant/attachments",
+        )
+        self.vlm = vlm_provider
+
+    def _trace(self, owner: str, session_id: str, run_id: str, kind: str, payload: dict) -> None:
+        try:
+            self.trace.append(owner, session_id, run_id, kind, payload)
+        except Exception:
+            logger.warning("canvas assistant trace append failed: %s", kind, exc_info=True)
 
     @property
     def enabled(self):
@@ -212,6 +232,21 @@ class CanvasAssistantService:
                 changes["title"] = str(value["title"]).strip()[:100] or "新对话"
             return self.repo.update(owner, session, changes, conn=conn)
 
+    def trajectory(self, owner: str, sid: str, since: int = 0, limit: int = 500, tail: bool = True) -> dict:
+        """会话的 append-only 运行轨迹（与创作空间同一形状：session / events / checkpoint / event_count）。"""
+        session = self.repo.get(owner, sid, "session")
+        checkpoint = self.compactor.latest(owner, sid)
+        return {
+            "session": session,
+            "events": self.trace.list(owner, sid, since, limit, tail=tail),
+            "checkpoint": ({
+                **checkpoint.to_payload(),
+                "created_at": checkpoint.created_at,
+                "event_seq": checkpoint.event_seq,
+            } if checkpoint else None),
+            "event_count": self.trace.count(owner, sid),
+        }
+
     def detail(self, owner: str, sid: str) -> dict:
         session = self.repo.get(owner, sid, "session")
         messages = sorted(self.repo.list(owner, "message", parent=sid, limit=10000), key=lambda m: (m.get("sequence", 0), m["created_at"]))
@@ -227,6 +262,7 @@ class CanvasAssistantService:
         if not self.enabled:
             raise ValueError("画布助手入口已关闭")
         request = MessageCreate.model_validate(value).model_dump()
+        attachments = self.attachments.resolve(owner, request["attachment_ids"])
         request_id = hashlib.sha256(f"{owner}:{sid}:{request['client_message_id']}".encode()).hexdigest()[:40]
         run_id = f"carun-{request_id}"
         # 画布归属校验放在写事务外：SQLite 无 WAL，事务内跨连接读会撞锁。
@@ -283,8 +319,10 @@ class CanvasAssistantService:
                 if not pending:
                     raise ValueError("当前没有待回答的问题")
                 text = "跳过这个问题，请按已有信息继续。"
+            if not text and not attachments:
+                raise ValueError("请输入想法、选择答案或添加附件")
             if not text:
-                raise ValueError("请输入想法或选择答案")
+                text = "请阅读附件内容。"
             # 模型偏好问题卡的答案自动回写：选项 value 为工作流 ID（或精确工作流名）时，
             # 按其媒体类型写入会话偏好，同一会话后续请求不再重复询问。
             preference_answer = None
@@ -314,8 +352,15 @@ class CanvasAssistantService:
             if request["question_id"] and pending:
                 # 记录"用户已回答问题 X"，下一轮注入系统上下文，杜绝模型重发同一问题卡。
                 request_context["answered_question"] = {"id": request["question_id"], "question": pending.get("title"), "answer": text}
+            user_parts: list[dict] = [{"type": "markdown", "text": text}]
+            for attachment in attachments:
+                user_parts.append({
+                    "type": "attachment",
+                    "attachment": self.attachments.view(attachment),
+                    "text": str(attachment.get("text") or ""),
+                })
             user_message = self.repo.insert(owner, "message", {"session_id": sid, "role": "user", "run_id": run_id, "sequence": sequence + 1,
-                         "parts": [{"type": "markdown", "text": text}], "answer_to": pending["id"] if pending else None,
+                         "parts": user_parts, "answer_to": pending["id"] if pending else None,
                          "skipped": request["skip"], "selections": selections,
                          "context": {"selection_ids": request_context["selection_ids"], "viewport_node_ids": request_context["viewport_node_ids"]}},
                          parent=sid, conn=conn)
@@ -345,7 +390,7 @@ class CanvasAssistantService:
         if run["status"] not in {"failed", "cancelled", "interrupted"}:
             raise ValueError("此轮无需重试")
         return self.send(owner, run["session_id"], {
-            "text": "请继续上一轮未完成的画布操作。已创建的提案不要重复创建。",
+            "text": "请继续完成上一条用户消息的请求。已给出的内容不要重复，已创建的提案不要重复创建。",
             "client_message_id": client_message_id,
         })
 
@@ -398,6 +443,10 @@ class CanvasAssistantService:
             session = self.repo.get(owner, run["session_id"], "session", conn=conn, lock=True)
             if session.get("active_run_id") == run_id:
                 self.repo.update(owner, session, {"active_run_id": None, "pending_question": question}, conn=conn)
+        self._trace(owner, run["session_id"], run_id, "run_finished", {
+            "status": status, "error": error,
+            "parts": [part.get("type") for part in parts if isinstance(part, dict)],
+        })
         self.repo.emit(owner, run_id, "done", {"status": status, "error": error})
 
     def _capabilities(self, model_id: str) -> dict:
@@ -547,29 +596,69 @@ class CanvasAssistantService:
             # 全文通过 load_skill_reference 按需读取（与导演台同一策略）。
             snapshot = run.get("resource_snapshot") or {}
             context["resources"] = {k: {**v, "references": list(v.get("references") or {})} for k, v in snapshot.items() if isinstance(v, dict)}
-            history = sorted(self.repo.list(owner, "message", parent=session["id"], limit=10000), key=lambda m: (m.get("sequence", 0), m["created_at"]))
+            user_message = self.repo.get(owner, run["user_message_id"], "message")
+            self._enrich_attachments(owner, session["id"], run_id, user_message, parts)
+            # 顺序以创建时间为准（库里存的就是这个语义），并重新发号为位置号：
+            # 历史里可能有早期数据缺 sequence（值为 0），与新一轮的 1、2 相撞会把本轮消息
+            # 误排到最前，导致被压缩检查点误覆盖。位置号只表示先后，足够且不会冲突。
+            history = sorted(self.repo.list(owner, "message", parent=session["id"], limit=10000),
+                             key=lambda m: (str(m.get("created_at") or ""), int(m.get("sequence") or 0)))
+            history = [dict(message, sequence=index + 1) for index, message in enumerate(history)]
+            # 与创作空间、导演台同一套：更早的对话压成检查点，后续只看检查点之后的原文。
+            checkpoint, compaction = self._compact(owner, session["id"], run, history)
+            if compaction:
+                self._merge_usage(usage_total, compaction.get("usage") or {})
+            cutoff = checkpoint.covered_sequence if checkpoint else 0
+            history = [message for message in history if int(message.get("sequence") or 0) > cutoff]
             proposals = self.repo.list(owner, "proposal", parent=session["id"], limit=1000)
-            older = history[:-24]
-            decisions = [{"role": m["role"], "text": self._strip_history_echo("\n".join(p.get("text", "") for p in m["parts"] if p["type"] == "markdown"))[:800]} for m in older if m["role"] == "user"]
             messages = [{"role": "system", "content": (NATIVE_SYSTEM_PROMPT if native_active else SYSTEM_PROMPT) + "\n当前上下文：" + dumps(context)}]
-            messages.append({"role": "system", "content": "已确认对话记录与工作台实际保存的提案清单。canvas_now 是本轮刚读取的画布实时快照：回答画布现状必须以它为准，历史对话里描述的节点与任务状态可能已过期。清单内不要重复创建；历史说明声称已创建但清单不存在的提案尚未创建，必须调用工具实际创建，不能仅声称已提交：" + dumps({
+            if checkpoint and str(checkpoint.summary or "").strip():
+                messages.append({"role": "system", "content": "较早对话的检查点（原始记录仍保留在运行轨迹中，可继续追问细节）：\n\n" + checkpoint.summary})
+            answered = (run.get("request_context") or {}).get("answered_question")
+            answered_text = ""
+            if isinstance(answered, dict) and answered.get("answer"):
+                answered_text = (
+                    f"用户刚刚已回答问题「{str(answered.get('question') or '')[:100]}」，答案是「{str(answered.get('answer'))[:100]}」。"
+                    "不要再次发出相同或相似的问题卡，直接按该答案继续执行；只有出现新的互斥决策点时才允许提出新的问题。")
+            # 历史不再写死 24 条：按预算选历史，被丢弃的早期用户消息压成「已确认决策」；
+            # 摘要与画布实时快照本身也占预算，所以选择做两遍。
+            candidates = [
+                {"id": message["id"], "role": message["role"], "content": self._history_content(message),
+                 "sequence": int(message.get("sequence") or 0)}
+                for message in history if message["id"] != run["message_id"]
+            ]
+            pinned = messages[0]["content"] + (("\n" + answered_text) if answered_text else "")
+            kept, snapshot = self.assembler.select_history(candidates, pinned_text=pinned)
+            kept_ids = {item["id"] for item in kept}
+            decisions = [{"role": message["role"], "text": self._history_content(message)[:800]} for message in history if message["id"] not in kept_ids and message["role"] == "user"]
+            # 决策摘要属 pinned 层、不会被 select_history 裁剪，单独立一个总字数上限，
+            # 避免长会话（80 条 × 800 字）把历史挤空。
+            recent_decisions = clip_decisions(decisions)
+            decisions_message = {"role": "system", "content": "已确认对话记录与工作台实际保存的提案清单。canvas_now 是本轮刚读取的画布实时快照：回答画布现状必须以它为准，历史对话里描述的节点与任务状态可能已过期。清单内不要重复创建；历史说明声称已创建但清单不存在的提案尚未创建，必须调用工具实际创建，不能仅声称已提交：" + dumps({
                 "canvas_now": self._canvas_digest(owner, run),
-                "decisions": decisions[-80:],
+                "decisions": recent_decisions,
                 "questions": self._history_questions(history),
                 "proposals": [{"id": p["id"], "title": p["title"], "status": p["status"], "summary": p.get("summary"), "ops": p.get("ops")} for p in proposals[-8:]],
-            })})
-            answered = (run.get("request_context") or {}).get("answered_question")
-            if isinstance(answered, dict) and answered.get("answer"):
-                messages.append({"role": "system", "content": (
-                    f"用户刚刚已回答问题「{str(answered.get('question') or '')[:100]}」，答案是「{str(answered.get('answer'))[:100]}」。"
-                    "不要再次发出相同或相似的问题卡，直接按该答案继续执行；只有出现新的互斥决策点时才允许提出新的问题。")})
-            for message in history[-24:]:
-                if message["id"] == run["message_id"]:
-                    continue
-                content = self._history_content(message)
-                if not content:
-                    continue
-                messages.append({"role": message["role"], "content": content[:18000]})
+            })}
+            kept, snapshot = self.assembler.select_history(candidates, pinned_text=pinned + "\n" + decisions_message["content"])
+            messages.append(decisions_message)
+            if answered_text:
+                messages.append({"role": "system", "content": answered_text})
+            for item in kept:
+                messages.append({"role": item["role"], "content": item["content"]})
+            self._trace(owner, session["id"], run_id, "context_assembled", {
+                "model": run["selections"]["model_id"],
+                "native": native_active,
+                "decisions": len(recent_decisions),
+                "checkpoint": ({
+                    "covered_sequence": checkpoint.covered_sequence,
+                    "covered_message_ids": checkpoint.covered_message_ids,
+                    "tokens_before": checkpoint.tokens_before,
+                    "tokens_after": checkpoint.tokens_after,
+                    "method": checkpoint.method,
+                } if checkpoint else None),
+                **snapshot,
+            })
             if enable_search:
                 messages.append({"role": "system", "content": "联网搜索已开启：需要时效信息时使用联网检索结果，并在回复中写明来源标题与链接；不得编造检索结果。"})
             native_messages = [dict(message) for message in messages] if native_active else None
@@ -611,6 +700,14 @@ class CanvasAssistantService:
                     caps=caps, native=native_active, enable_search=enable_search,
                 )
                 raw = turn["raw"]
+                self._trace(owner, session["id"], run_id, "model_response", {
+                    "step": step,
+                    "native": native_active,
+                    "chars": len(raw) if isinstance(raw, str) else len(str(raw or "")),
+                    "tool_calls": len(turn.get("native_calls") or []),
+                    "degraded": bool(turn.get("degraded")),
+                    "usage": turn.get("usage") or {},
+                })
                 self._merge_usage(usage_total, turn.get("usage"))
                 search_results.extend(turn.get("search") or [])
                 if turn.get("degraded"):
@@ -961,6 +1058,19 @@ class CanvasAssistantService:
         return {"total": len(jobs), "jobs": jobs}
 
     def _tool(self, owner: str, session: dict, run: dict, name: str, args: dict, sources: dict) -> Any:
+        """工具入口：保留原有行为，只多记一条轨迹（失败也记，便于回查）。"""
+        try:
+            result = self._tool_inner(owner, session, run, name, args, sources)
+        except Exception as error:
+            self._trace(owner, str(session.get("id") or ""), str(run.get("id") or ""), "tool_result",
+                        {"tool": name, "args": args, "status": "failed", "error": str(error)[:800]})
+            raise
+        self._trace(owner, str(session.get("id") or ""), str(run.get("id") or ""), "tool_result",
+                    {"tool": name, "args": args, "status": "succeeded",
+                     "result_chars": len(dumps(result) or "")})
+        return result
+
+    def _tool_inner(self, owner: str, session: dict, run: dict, name: str, args: dict, sources: dict) -> Any:
         if name == "canvas_read":
             return self._tool_canvas_read(owner, run, args)
         if name == "workflow_catalog":
@@ -1150,6 +1260,36 @@ class CanvasAssistantService:
             return text
         return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
 
+    def _enrich_attachments(self, owner: str, session_id: str, run_id: str, message: dict, parts: list) -> None:
+        """图片附件用视觉模型转成描述（失败降级为文字说明，不中断本轮）。"""
+        describe = None
+        vlm = getattr(self, "vlm", None)
+        if vlm is not None:
+            def describe(data_url: str, name: str, focus: str) -> str:
+                return str(vlm.describe_image(data_url, name=name, focus=focus) or "")
+
+        focus = "".join(
+            str(part.get("text") or "") for part in message.get("parts") or [] if part.get("type") == "markdown"
+        ).strip()[:500]
+        if describe is not None:
+            self.repo.emit(owner, run_id, "status", {"label": "正在读取图片"})
+        self.attachments.enrich_images(
+            owner, message, parts, describe=describe, focus=focus,
+            on_trace=lambda kind, payload: self._trace(owner, session_id, run_id, kind, payload),
+        )
+
+    def _compact(self, owner: str, session_id: str, run: dict, history: list[dict]):
+        """把更早的对话压成检查点；返回 (最新检查点, 本次压缩信息)。"""
+        checkpoint = self.compactor.latest(owner, session_id)
+        if len(history) <= self.compactor.keep_recent + 2:
+            return checkpoint, None
+        threshold = max(4_000, int(self.assembler.budget_tokens * 0.55))
+        self.repo.emit(owner, run["id"], "status", {"label": "正在压缩更早的对话"})
+        next_checkpoint, compaction = self.compactor.maybe_compact(
+            owner, run, history, checkpoint, threshold_tokens=threshold,
+        )
+        return (next_checkpoint or checkpoint), compaction
+
     @staticmethod
     def _history_content(message: dict) -> str:
         text = "\n\n".join(
@@ -1157,7 +1297,9 @@ class CanvasAssistantService:
             for part in message.get("parts") or []
             if part.get("type") == "markdown"
         )
-        return CanvasAssistantService._strip_history_echo(text)
+        blocks = AttachmentService.history_block(list(message.get("parts") or []))
+        merged = "\n\n".join(item for item in (text, blocks) if item)
+        return CanvasAssistantService._strip_history_echo(merged)
 
     @staticmethod
     def _history_questions(history: list[dict]) -> list[dict]:

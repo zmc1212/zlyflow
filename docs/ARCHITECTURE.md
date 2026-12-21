@@ -1,5 +1,153 @@
 # ZLY AI Video Studio 架构快照
 
+## 2026-12-16 DeepSeek Harness 客户端二次开发（dsh-client）
+
+- 变更原因：需要一个以 DeepSeek Harness 对话模式为核心界面的独立客户端，并把工作台图片生成、视频生成等能力以 MCP 接入对话；客户端只借用 DSH 外壳，账号体系复用工作台已有账号，大模型调用走工作台自建接口，不再需要 DeepSeek 官方账号登录或填写官方 API Key。工作台内原有 DSH 插件（`dsh-plugins/zly-studio`）保持不变。
+- 新增目录：`dsh-client/` 为 `deepseek-ai/deepseek-harness` master 浅克隆 fork（基线提交 `5cbf6b8`，未检出 `.agents`、`snapshots`、`.github` 等非构建目录）。工具链要求 Node `^24.22.3 || >=26.13.1` 与锁定的 pnpm 11.28.5；本机用便携 Node 24.24.0（`D:\Program\node-v24.24.0\node-v24.24.0-win-x64`）运行，未改动系统 Node。
+- 后端桥接：新增 `backend/app/dsh_gateway.py`，在 `backend/app/main.py` 的 `register_diagnosis_routes` 之后调用 `register_dsh_routes(app)`。接口：`POST /api/dsh/auth/login`（工作台账号密码 → `auth_store.authenticate` + `sessions` 表 Bearer 令牌）、`GET /api/dsh/auth/me`、`POST /api/dsh/auth/logout`（`revoke_session`）、`GET /api/dsh/v1/models`、`POST /api/dsh/v1/chat/completions`。`zly-chat` 映射为 `llm_provider._chat_client()` 的默认模型，复用平台大模型配置、企业 BYOK、`credits.require_call_balance` / `consume_call`（`llm` / `assistant_chat` / `ref_type=dsh_chat`）与上下文 `caller_scope(user)`；支持非流式、SSE 流式（`content` / `reasoning_content` / `tool_calls` / `usage` / `[DONE]`）与 OpenAI 风格错误（401/400/402/403/404/429/502/503）。原有 Cookie/CSRF 会话与 `/api/mcp` OAuth 不变。
+- 内置插件：`dsh-client/apps/zly-studio-plugin/`（从 `dsh-plugins/zly-studio/` 复制并适配 DSH 0.3 API）。Host 侧注册 `zlystudio` MCP 与 `/zly-studio/mcp/{status,login,start,callback,refresh,disconnect,target}` 路由；`POST /zly-studio/mcp/login` 先调 `${studioUrl}/api/dsh/auth/login` 换令牌并写入 DSH credentials 的 `ZLY_DSH_TOKEN` / `ZLY_DSH_ACCOUNT`，再执行原有工作台 MCP OAuth 自动授权，状态接口返回 `zly` 账号字段，退出登录同时清理两者。`syncLlmBaseUrl()` 在启动、登录、切换服务地址时通过 `settings.update('llm-pi-ai-zly', { baseURL })` 把模型接口地址同步为 `${studioUrl}/api/dsh/v1`（写入 `~/.zly-dsh/profiles/web/cordis.patch.yml`），本地与线上共用一套逻辑。兼容 0.3 的三处改动：路由显式声明 `auth: 'anonymous'`（仍仅回环地址可访问，保证系统浏览器 OAuth 回调可达）、移除已废弃的 `expandTemplates`、修复 `completeAuth` 在 `pending` 置空后读取 `pending.generation/studioUrl` 的问题。Client 侧注册 `sidebar.brand.mark`、`sidebar.brand.name`、`conversation.hero.brand.mark` 品牌槽位与侧边栏面板/顶栏账号状态。
+- 模型接入：插件 patch 新增 `llm-pi-ai-zly`（`@deepseek-ai/dsh-llm-pi-ai/provider`，provider `zly`，displayName `ZLY AI`，api `openai-completions`，apiKeyEnv `ZLY_DSH_TOKEN`，模型 `zly-chat` / `ZLY 对话模型`，默认 baseURL `https://comfyui.zlyun168.com/api/dsh/v1`），`agent-default-model` 覆盖为 `zly` / `zly-chat`，新会话默认选中 `ZLY 对话模型`。
+- 去除官方入口：`packages/client/ui-settings-models/src/client/index.ts` 以 `showOfficialOnboarding = false` 禁用官方欢迎/DeepSeek API Key 引导；`packages/bundle/web-app/cordis.patch.yml` 移除 `ui-settings-account` 与 `ui-account-notifications`；插件 patch 禁用 `llm-deepseek`、`llm-deepseek-account`（设置→模型仅剩 `ZLY AI`）与 `harness-dev-context`，`system-prompt` 关闭 `includeHarnessIdentity`；`packages/bundle/web-app/presets/{standard,ptc,cordis}.patch.yml` 的 persona 改为 ZLY AI 创作助手。
+- 默认启用：`packages/util/official-bundles/src/bundles.ts` 的 `PROFILE_TEMPLATES.web.bundles` 追加 `zly-studio-dsh-plugin`（Web 与 Desktop 新 profile 共用），`INSTALLATION_OWNED_PROFILE_TUPLES` 增加 `web` 旧元组让旧 profile 升级时自动补齐；`apps/cli/package.json` 增加 `zly-studio-dsh-plugin: workspace:*` 运行时依赖。
+- 品牌与数据目录：`packages/client/ui-brand-official` 改为空插件（不再占用品牌位）；`packages/client/locale` 的 `brand.localBuild`、`scripts/client-build-environment.ts` 的 `DSH_CLIENT_TITLE`、`apps/web/index.html` 与 `vite.config.ts` 默认标题改为 `ZLYUN AI`；`apps/desktop/scripts/electron-builder-config.mjs` 的 `productName`/协议名改为 `ZLYUN AI`（Electron 安装包本机未打包验证）；`packages/util/home-paths` 的默认 home 改为 `~/.zly-dsh`，与上游 `~/.dsh` 隔离。
+- 构建兼容：`packages/computer-use/cua-animations/native/build.mjs` 的 `--check-toolchain` 校验 .NET 10 SDK（C# 14），本机只有 .NET 8/9 时返回 2 让 `scripts/build.ts` 按既有契约跳过 animator，避免 `build:artifacts` 失败。
+- 兼容性：工作台数据库、`/api/mcp` OAuth 网关与 44 个 `studio_*` 工具均未改动；MCP 继续复用同一工作台账号的 OAuth 授权。新增路由均为增量，原 Cookie/CSRF、管理员与普通前端 API 不受影响；会话与凭据保存在独立 `~/.zly-dsh`，不污染 `~/.dsh`。本地联调时 `backend/.env.dev` 的 `ZLY_AI_VIDEO_STUDIO_MCP_PUBLIC_BASE_URL=http://127.0.0.1:5173` 决定 MCP OAuth 的 `resource`，客户端服务地址必须填 `http://127.0.0.1:5173`（Vite 代理 `/api` 与 `/.well-known/oauth-` 到 7865），填 `7865` 会因 `resource` 不一致返回 400；线上使用 `https://comfyui.zlyun168.com`。
+- 验证命令：`pnpm --dir dsh-client run build:artifacts`（8/8 gate 通过）；`python -X utf8 -m pytest backend/tests/test_dsh_gateway.py -q`（5 passed，覆盖登录/me/models/logout、非流式计费、流式 SSE、工具调用流式与校验/余额错误）；全量 `python -X utf8 -m pytest backend/tests -q`（2455 passed, 1 skipped）；`pnpm --dir dsh-client dsh web --no-open --port 3099` 后用测试账号调用 `POST /zly-studio/mcp/target`（5173）与 `POST /zly-studio/mcp/login` 返回 `connected=true`、`server.toolCount=44`、`zly.connected=true`，重启后自动重连。无头 Chrome 实测：标题 `ZLYUN AI`、无官方登录/引导弹窗与账号菜单、设置→模型仅 `ZLY AI`、新会话默认 `ZLY 对话模型`、模型以 ZLY AI 创作助手身份回复、真实调用 `studio_list_workflows` 返回工作台工作流清单、侧边栏「ZLY 视频工作台」面板显示 `ZLY: zlyadmin / ZLY 已登录`。
+- 回滚：删除 `dsh-client/`、`backend/app/dsh_gateway.py`、`backend/tests/test_dsh_gateway.py`，从 `backend/app/main.py` 移除 `register_dsh_routes` 导入与调用；还原 `packages/util/official-bundles/src/bundles.ts`、`apps/cli/package.json`、`packages/util/home-paths/src/index.ts`、`packages/client/ui-brand-official/src/client/index.ts`、`packages/client/locale`、`scripts/client-build-environment.ts`、`apps/web/{index.html,vite.config.ts}`、`apps/desktop/scripts/electron-builder-config.mjs`、`packages/computer-use/cua-animations/native/build.mjs`、`packages/client/ui-settings-models/src/client/index.ts`、`packages/bundle/web-app/{cordis.patch.yml,presets/*.patch.yml}`；删除 `~/.zly-dsh`。工作台原有数据、MCP 授权与任务无需回滚。
+
+## 2026-12-16 对话内核 P1–P4 验收测试
+
+- 范围：`frontend/src/chat/`、`conversation_runtime`（`attachments`/`select_history`/`clip_decisions`）、三处对话面板与后端接口。
+- 六轮：静态与单元（vitest 1,227 / pytest 2,442）、接口契约（39 项）、三面板 E2E × 双主题（52 项）、边界与视口（17 项）、回归与断流兜底（11 项）、静态一致性与安全（11 项）；另修 `Drawer width` 弃用后复跑。
+- 修复：`chat/trajectory.tsx` 的 `width={780}` → `size={780}`（antd v6 弃用项，外观不变）。
+- 报告：`docs/测试报告-对话内核P1-P4.md`（含覆盖点对照、误报澄清、遗留）。
+- 遗留：压缩检查点未接 `Compactor`；`SkillPackPickerModal` 等仍有 antd 弃用告警；画布 `CanvasEditorWindow` 的 hydration 告警为此前既有问题。
+
+## 2026-12-16 对话内核 P4：类名归一、会话列表、附件下沉、决策上限
+
+- 变更原因：P1–P3 后仍留有四项收尾——类名仍为 `assistant-*` 与 `--director-*` 并存、三处会话列表各写一份、附件只在创作空间可用、长会话的决策摘要无上限。本轮一次做完。
+- 类名归一：153 个 `assistant-*` 类名全量改为 `chat-*`（CSS 选择器与 TSX 字符串，16 个文件）；改名脚本排除 `/assistant-covers/` 资源路径、`director-assistant-*` 与 `canvas-assistant-*` 作用域类；两处 CSS 曾因替换丢失前导 `.`，已按「所有未带点的 `chat-` token 补点」修复并用「旧类集合 vs 新类集合」校验为 1:1（差集仅为 P3 已删除的 4 个死规则）。实测快照：创作空间表格卡 `#f4f6f8`、用户气泡 16/24、导演台抽屉、画布助手 424px 面板均正常，DOM 中无残留 `assistant-*` 类。
+- 会话列表：新增 `chat/session-list.tsx`（`formatSessionTime` 相对时间、`sortSessionsByUpdated` 倒序、`SessionMenuItem` 下拉条目、`buildSessionMenuItems` 空态）；导演台与画布的下拉改用它（导演台副标题变为「工程对话 · 2 小时前」，画布从完整时间戳改为相对时间），创作空间侧栏保留自己的行结构但时间与排序走公共函数；删除 `.canvas-assistant-history-item-*` 与 `.chat-history-title` 旧规则。
+- 附件下沉：新增 `conversation_runtime/attachments.py`（`AttachmentService`：上传/解析/路径/图片 data URL/`enrich_images`/`history_block`，文本 20,000 字、单文件 20MB、图片 8MB 上限沿用创作空间口径）；导演台与画布注入同名服务（命名空间 `director-assistant` / `canvas-assistant`），新增 `POST|GET /attachments`，`MessageCreate.attachment_ids`，用户消息新增 `attachment` part，`_history_content` 带附件文本；导演台用其 `MediaUnderstanding.vlm` 描述图片，画布新增 `vlm_provider`/`uploads_dir` 构造参数并在 `main.py` 注入。无视觉模型时图片被标为「未配置可用的视觉模型」而非伪造描述。
+- 图片描述顺序：先在 run 里富化用户消息、再取历史，否则历史拿到未富化的快照。
+- 决策上限：`conversation_runtime.context.clip_decisions` 把「已确认决策」按总字数裁到 24,000（从最旧丢），两个服务改为 `recent_decisions` 写进提示词与轨迹。
+- 前端：`chat/attachments.tsx` + `.css`（`AttachmentRail` 待发条、`AttachmentCard` 消息内卡片、`formatFileSize`），导演台/画布输入卡加「添加附件」按钮与隐藏 file input，发送时携带 `attachment_ids` 并在成功后清空待发列表。
+- 验证：`pytest backend/tests` **2,442 通过 / 1 跳过**（新增附件 2 项、`select_history`、`clip_decisions`、轨迹端点等）；`vitest run` 170 文件 / **1,223 项**；`tsc -b` 干净。浏览器实测（Chrome）：画布与导演台各上传 `attach-scene.md` → 待发 chip → 发送 → 消息内附件卡「attach-scene.md 文本 · 96 B」→ 模型回复「OK」，无 pageerror。
+- 回滚：删除 `chat/session-list.*`、`chat/attachments.*`、`conversation_runtime/attachments.py` 与两处注入点与路由；类名回滚只需反向替换（`chat-` → `assistant-`，排除 `/assistant-covers/`）。
+
+## 2026-12-16 对话内核 P3：token 收敛与成品互补贴齐
+
+- 变更原因：字号已对齐但颜色与形状仍两套（`--studio-*` 与 `assistant.css` 自带的硬编码 `--director-*` + 暗色覆盖），且创作空间缺画布的两个成品（表格卡片、会话用量）。按 `docs/对话界面统一方案.md` 的 P3 做视觉层收敛。
+- token：`assistant.css` 的 `--director-*` 全部改为 `--studio-*` 别名（page/canvas/surface/inset/hover/ink/line/field/accent/green/orange；`--director-hover-2` 用 `color-mix(in srgb, var(--studio-text) 9%, var(--studio-surface))`，阴影底色用 `--studio-hover`），整块 `:root[data-theme="dark"]` 覆盖删除。唯一例外是提示气泡（两套主题固定深底浅字，底跟 `--studio-media`）。同时删掉已抽走的 `.assistant-table-*` / `.assistant-usage-stats` 规则，作用域里的 `.assistant-table-modal` 改为 `.chat-table-modal`。
+- 新增公共件：`chat/table-block.tsx` + `.css`（表格卡片：复制 Markdown / 下载 CSV / 全屏，颜色走 `var(--director-*, var(--studio-*))` 降级链）、`chat/usage-stats.tsx` + `.css`（会话用量卡）、`chat/clipboard.ts`（`copyPlainText` / `downloadTextFile`）。
+- 互补贴齐：创作空间 Markdown 的表格改为卡片（全屏用不带卡片的渲染器，不嵌套）；顶栏新增「会话用量」入口（Gauge → Popover）；导演台每条助手消息新增脚注（时间 + 复制回复 + 下载 .md，用量仍由上方 usage 行承担）；画布改用公共表格卡片与用量卡，`message-actions.ts` 只留表格解析与 CSV。
+- 兼容性：不改接口、不改后端、不改数据库。`canvas/assistant/message-actions.ts` 仍导出原有函数（从 `chat/usage` 与 `chat/clipboard` 再导出），既有引用与测试不变。
+- 验证：`vitest run` 170 文件 / 1,223 项通过，`tsc -b` 干净。5173 实测：创作空间（浅色）表格卡 3 行、工具条 hover 后 opacity 1、用量卡 5 行（输入 7,140 / 缓存 6,720·94% / 输出 166 / 积分 3 / ¥0.0014）；导演台（深色）脚注仅 `TIME + actions`、用户气泡 `rgb(30,34,41)`；画布助手（浅色）面板正常；导演台首页（浅色）无回退。
+- 回滚：还原 `assistant.css` 的 token 块与暗色覆盖、删 `chat/{table-block,usage-stats,clipboard}`、撤回三处页面的引用即可；无数据变更。
+
+## 2026-12-16 对话内核 P2：导演台与画布助手接入轨迹与上下文预算
+
+- 变更原因：两个助手的上下文仍是写死的 `history[-24:]`，聊长了会静默丢掉早期的确认信息，而且完全看不到模型实际吃了什么。按 `docs/对话界面统一方案.md` 的 P2，把它们接入创作空间同一套 `conversation_runtime`，提示词顺序与工具循环一律不改，只换「历史怎么选」。
+- 公共层新增 `ContextAssembler.select_history(history, pinned_text=)`：提示词已由业务方拼接时，只对历史层做预算裁剪。裁剪顺序与 `build()` 一致：先按 `history_limit`（默认 24）取最近若干条、每条按 `history_chars`（默认 18,000 字）截断，超预算时从最旧开始丢弃（至少保留最后一条），最后逐级缩短到 6,000/2,000 字；返回保留消息与轨迹快照（`layers / dropped_message_ids / pinned_tokens / available_tokens`）。
+- 导演台 / 画布：`AssistantService` / `CanvasAssistantService` 各注入 `TraceStore(repo, session_kind="session")` 与 `ContextAssembler`，新增 `_trace()` 减故障不阻断主流程。历史选择改两遍（第二遍把「已确认决策」摘要的体量计入预算）；被丢弃的早期用户消息按原口径（每条约 800 字、最多 80 条）压成「已确认决策」，产物/提案清单与 `canvas_now` 快照保持原样。
+- 轨迹事件：`context_assembled`（模型、原生工具、决策条数 + 快照）、`model_response`（步数、字符数、工具调用数、降级、usage）、`tool_result`（`_tool` 包一层，成功记结果字符数、失败记错误）、`run_finished`（终态与 parts 类型）。`_tool` 名称保持不变（测试与内部调用不变），实现在 `_tool_inner`。
+- 接口：`GET /api/director-assistant/sessions/{sid}/trajectory` 与 `GET /api/canvas-assistant/sessions/{sid}/trajectory`，参数与创作空间一致（since/limit/tail），`checkpoint` 固定为 `null`（两者尚未接压缩）。
+- 前端：`workspace/WorkspaceTrajectory.tsx` 抽成公共 `chat/trajectory.tsx`（类名 `workspace-trace-*` → `chat-trace-*`，样式搬到 `chat/trajectory.css`），三个页面各白传一个 `load()`；导演台与画布头部新增「运行轨迹」入口。工具结果/模型响应字段名两边不一（`name/arguments/ok/chars` 与 `tool/args/status/result_chars`），组件里做兼容读取。
+- 兼容性：不改数据库表结构（轨迹表 `agent_trace_events` 由 `TraceStore` 幂等建表，`session_id` 前缀区分）；不改对外消息/会话 JSON；无新环境变量（复用 `..._CONTEXT_TOKENS` / `..._OUTPUT_RESERVE` / `..._HISTORY_LIMIT` / `..._HISTORY_CHARS`，均有默认值）。
+- 验证：`pytest backend/tests` **2,439 通过 / 1 跳过**（全量，含新增 6 项：`select_history` 预算/保留最新/上限与截断、导演台长历史预算与决策保留、两处轨迹端点与事件种类、画布长历史预算）；前端 `vitest run` 170 文件 / 1,223 项通过，`tsc -b` 干净。5173 实测：导演台新对话发一轮 → 轨迹 3 个事件（上下文装配：预算 48,000 / 实际 2,776 / 固定提示 2,763 / 历史可用 45,237）；画布助手同构（实际 4,500）；创作空间旧会话轨迹 22 个事件仍可打开（共享抽屉无回退）。
+- 回滚：删除两处 `self.trace`/`self.assembler` 注入、`_trace` 调用与 `trajectory` 接口，把两段历史选择恢复为 `history[-24:]`；前端删掉两个入口即可。轨迹表与已写入事件不影响旧代码。
+
+## 2026-12-16 对话内核 P1：事件流、归并与输入判定收进公共层
+
+- 变更原因：三处对话（创作空间 / 导演台助手 / 画布助手）各写一份运行事件订阅、事件归并、时间与用量统计、回车判定，已经出现同类 bug 各修一次（跳号白屏、输入法误发）。按 `docs/对话界面统一方案.md` 的 P1 抽取公共件：纯前端重构，不改视觉、不改后端。
+- 新增：`frontend/src/chat/merge-event.ts`（唯一归并，含跳号补齐与空项过滤）、`chat/run-stream.ts`（唯一 EventSource 订阅：text/snapshot/status/done/terminal、恢复提示、5s 兜底、幂等终态）、`chat/usage.ts`（`formatMessageTime` / `aggregateSessionUsage` / `cacheHitRate`）、`chat/composer-keydown.ts`（Enter 提交 + IME 229 兜底）、`chat/message-foot.tsx`（消息脚注外壳）；对应 4 个测试文件。
+- 迁移：三份 `api.ts` 的 `merge*Event` 改为委托 `mergeChatEvent`；三处页面 SSE effect 改为 `subscribeRunStream`；三处输入卡 `onKeyDown` 改为 `composerKeyDown`；创作空间与画布的消息脚注改用 `MessageFoot`（DOM 不变）；`canvas/assistant/message-actions.ts` 的时间与用量聚合改为从 `chat/usage` 再导出，画布只剩表格/剪贴板/下载。
+- 兼容性：导出的函数名与签名不变（`mergeWorkspaceEvent` / `mergeAssistantEvent` 仍可直接调用）；`formatMessageTime` 跨天格式沿用画布原来的 `M/D HH:mm`；无数据库、无接口、无 CSS 变更。
+- 验证：`npx vitest run` 170 文件 / 1,223 项（较上轮 +4 文件 +24 项）全部通过；`npx tsc -b` 干净。浏览器实测：创作空间真实发送一轮（Enter 提交 → 流式 → 终态复位 → 脚注 time/usage/actions，回复 "OK"、1,773 tokens）；画布助手真实发送一轮（面板、脚注时间、阶段提示正常），无 pageerror；导演台助手抽屉、空态与 16px 输入框正常。
+- 回滚：删除 `frontend/src/chat/` 并还原三个 `api.ts` 的 `merge*Event`、三处页面的 effect/keyDown/脚注替换即可（无数据变更）。
+
+## 2026-12-15 创作空间：图片读取失败与导入分类修复
+
+- 变更原因：实测创作空间发现四处问题——含文字的图片经视觉模型读取时，上游返回的是「OCR 识别失败 / Access Denied」说明文字，服务端当成正常描述缓存并注入上下文与导出；导入 Skill 时「分类」被默认写成「个人」（其实是 scope 值）；导出对话文件名取整条消息正文，超长；页面出现过一次整页白屏（前端渲染异常后无兜底）。
+- 受影响文件：`backend/app/workspace_assistant/service.py`、`backend/app/workspace_assistant/skill_package.py`、`frontend/src/workspace/resource-market.ts`、`frontend/src/workspace/WorkspaceResourceMarket.tsx`、`frontend/src/workspace/WorkspacePage.tsx`、`frontend/src/workspace/api.ts`、`frontend/src/workspace/workspace.css`、`frontend/src/workspace/WorkspaceErrorBoundary.tsx`（新增）、`frontend/src/App.tsx`、`frontend/src/index.css`。
+- 图片读取：`_IMAGE_FAILED_NOTE` 只用于异常分支的漏洞补上——新增 `_vision_text_issue()`，对 `Access Denied`、`OCR 识别失败`、`图片读取失败`、`无法读取图片`、`图片内容不可读` 等标记判定失败；失败时不写 `vision_text` 缓存、消息附件段落改写为统一失败提示、工具状态为 `failed`，轨迹 `image_described` 追加 `reason`。读取到旧版本遗留的失败缓存时，先清空 `vision_text` 再重新识别（清空时同步取回更新后的记录，避免版本冲突）。
+- 展示：工具状态条增加 `max-width: 100%`、`flex-wrap: wrap` 与 `overflow-wrap: anywhere`；失败状态的 `detail` 收敛为「文件名 · 未能读取」，原始上游错误只留在轨迹 `reason` 与日志里。
+- 分类：`skill_package.parse_package` 的分类默认改为空串；前端 `resourceCategory()` 统一把空分类显示为「未分类」，`filterResources` / `resourceCategories` 按展示值匹配，因此「未分类」会作为可筛选分类出现；保存时分类留空写入「未分类」，不再借用 scope 的「个人」。
+- 白屏兜底：新增 `WorkspaceErrorBoundary`（class 组件）包裹创作空间页面，渲染异常时展示提示与「重试渲染 / 刷新页面」按钮；同时 `mergeWorkspaceEvent` 在流式文本事件序号跳号时补齐空段落，并过滤 `parts` 中的空值，`messageMarkdown` / `assistantMarkdown` / 消息渲染对 `undefined` 段落做防御，避免 `reading 'type'` 崩溃。
+- 导出文件名：`safeFilename()` 合并空白、去掉首尾点号并截断到 40 字，避免多行标题生成超长文件名。
+- 桌面布局：`studio-workspace` 只按顶栏 56px 计算高度，而桌面顶栏实际占 76px，导致创作空间整体比视口高 20px、底部提示被裁。为创作空间视图新增 `studio-workspace-view` 类，并在 `index.css` / `workspace.css` 用 `@media (min-width: 901px)` 把外框与 `workspace-workspace-main` 改成 `100vh - 76px`；≤900px 仍沿用 56px，移动布局不变。
+- 兼容性：创作空间对外 API、事件格式、数据结构、资源与计费口径不变；旧会话、旧资源照常打开，历史消息里已写入的失败文本不回改。
+- 验证：`python -m pytest backend/tests/test_workspace_assistant.py backend/tests/test_conversation_runtime.py backend/tests/test_director_assistant.py -q`（156 passed）；`npx vitest run src/workspace`（16 passed）；`npx tsc -b`。浏览器实测：带文字 PNG 上传后状态为「未能读取」且助手如实说明看不到；旧缓存失败记录重新识别成功；ZIP 导入后「分类」为空、保存为「未分类」并可按该分类筛选；导出文件名为 40 字以内单行。
+- 回滚方式：还原上述文件即可；若只回滚后端，前端会把失败的图片读成「未分类」以外的旧行为不受影响（分类展示与导出名属于纯前端改动）。
+
+## 2026-12-15 创作空间：消息编辑、附件、富文本与反馈搜索
+
+- 变更原因：创作空间此前只能追加消息，缺少对话产品常见的消息改写、附件、富文本渲染、反馈和检索；本轮补齐这些能力，仍复用既有会话/运行/轨迹内核。
+- 消息编辑：`POST /api/workspace-assistant/sessions/{sid}/fork` 新增 `mode="edit"`，请求必须携带用户消息的 `message_id` 与编辑后的 `text`。服务端只复制该用户消息之前的消息到新会话，标题追加「编辑」，再调用 `send` 发送新文本；原会话及其后续消息不变。前端用户消息悬停出现铅笔入口，内联编辑框提示「编辑重发不会保留原附件」，提交后跳转新会话。助手回复的「重放这一轮」继续承担重新生成。
+- 对话附件：新增 `POST /api/workspace-assistant/attachments`（multipart `file`，单个 ≤20MB）与 `GET /attachments/{aid}`（鉴权后 inline 返回，图片带正确 content-type）。支持 `.txt/.md/.docx/.pdf` 与常见代码/配置文件，文本最多保留 20,000 字；图片支持 png/jpg/jpeg/webp/gif/bmp。附件记录为 `ws_attachment`，文件保存在 `uploads/workspace-assistant/attachments/<owner哈希>/`；消息最多携带 5 个 `attachment_ids`，用户消息 parts 增加 `{type:"attachment", attachment, text}`，前端显示缩略图或文件卡。删除会话时同步删除附件文件与记录。
+- 附件进入上下文：`_history_content` 将附件文本拼为 `【附件：name】\n正文`，文本附件直接进入模型上下文与搜索索引；只有附件没有文字时自动补「请阅读附件内容。」。
+- 图片理解：`WorkspaceAssistantService` 接收 `vlm_provider`，每轮开始对图片附件调用 `VlmProviderService.describe_image`（分析路由：优先 VLM，未启用时回退到名称支持看图的 LLM），生成 200–600 字客观描述并缓存到 attachment 记录的 `vision_text`；描述写回用户消息 parts 后重新读取历史，确保本轮与后续轮都能看到。成功时助手消息出现「读取图片」工具条；未配置视觉模型或调用失败（如免费模型 429）不阻断对话，改为明确提示「不要假装已经看到图片」，请用户描述或稍后重试。
+- 富文本：前端 Markdown 渲染在 `react-markdown` + `remark-gfm` 基础上增加 `remark-math` + `rehype-katex`（行内/块级公式）、`rehype-highlight`（代码语法着色，保留语言标签与复制）和动态加载的 `mermaid`（按 `data-theme` 切换 neutral/dark，`securityLevel:"strict"`，渲染失败回退源码）。外链新标签打开，仅 HTTPS 图片直接展示。
+- 反馈与搜索：`POST /sessions/{sid}/messages/{mid}/feedback` 接受 `{"value":"up"|"down"|""}`，只允许评价当前会话的助手消息，写入消息 `feedback` 并追加 `message_feedback` 轨迹；前端助手消息底部显示「有帮助 / 没帮助」。`GET /search?q=` 在最近 200 个会话内匹配标题与消息正文（含附件文本），最多返回 30 条并生成上下文摘要片段；前端侧栏搜索框输入即展示结果卡，点击打开会话。
+- 受影响文件：`backend/app/workspace_assistant/{service,routes,protocol}.py`、`backend/app/{vlm_provider,main,api_documentation}.py`、`backend/tests/test_workspace_assistant.py`、`frontend/src/workspace/{WorkspacePage,MarkdownContent}.tsx`、`frontend/src/workspace/api.ts`、`frontend/src/workspace/workspace.css`、`frontend/package.json`。
+- 兼容性：接口均为新增或向后兼容扩展；无数据库迁移，`feedback`/`vision_text`/附件字段缺省时按旧行为处理。未配置 VLM 时图片仅作为附件展示与文字占位，不影响文本对话。附件保存在本机 uploads，跟随现有备份策略；删除会话会清理对应附件。
+- 验证：`python -X utf8 -m pytest backend/tests/test_workspace_assistant.py backend/tests/test_conversation_runtime.py backend/tests/test_vlm.py backend/tests/test_vision_runtime.py -q`（68 通过）；全量 `python -X utf8 -m pytest backend/tests -q` **2,431 通过 / 1 跳过**；`pnpm --dir frontend build`（165 个测试文件 / 1,191 项 + tsc + vite）通过。API 实测：文本附件进入模型上下文并命中「蓝鲸」搜索；图片上传返回 `kind=image`、鉴权 URL 200 且 `image/png`；视觉模型可用时生成描述，限流时降级不阻断；缓存描述在下一轮对话中仍被使用。5173 实测：Python 代码高亮、KaTeX 公式、Mermaid 流程图、表格、图片缩略图、搜索「深海」返回结果、点赞/点踩切换、用户消息内联编辑打开与取消均正常。
+- 回滚：还原上述文件并移除 `describe_image`/`_enrich_images` 调用即可；已上传附件与消息中的 `feedback`/`vision_text` 字段保留不影响旧代码，必要时清理 `uploads/workspace-assistant/attachments/`。
+
+## 2026-12-15 Skill 压缩包解析加固
+
+- 变更原因：通用 Skill 包可能来自 Windows、macOS 或第三方仓库，常见问题包括 GBK 文件名乱码、`.git`/`node_modules`/`__pycache__` 等系统目录混入、重复路径、加密 ZIP、ZIP 炸弹和清单入口标记不一致。原有解析对部分情况只能报笼统错误，或把超大文本全部读入内存后才截断。
+- 文件名解码：非 UTF-8 标志的 ZIP 先按 CP437 还原原始字节，再尝试 UTF-8/GB18030/Big5；只有解码结果包含 CJK 字符时才采用修复后的名称，ASCII 与普通西文文件名保持不变。
+- 路径与安全：`safe_path` 统一反斜杠、拒绝绝对路径、`..`、冒号、控制字符、空白文件名、单段超过 200 字符或总长超过 500 字符；`normalize_entries` 按 `casefold` 拒绝重复路径；`read_zip` 拒绝加密条目、符号链接和不支持的压缩算法，并用声明大小 + 实际读取字节双重限制 40MB 解压体积。
+- 垃圾过滤：忽略 `__MACOSX`、`.git`、`.svn`、`.hg`、`node_modules`、`__pycache__`、`.idea`、`.vscode`、`.pytest_cache`、`.mypy_cache`、`.ruff_cache`，以及 `.DS_Store`、`Thumbs.db`、`desktop.ini`、`._*`、`~$*`；这些文件不会进入 references 或清单。
+- 清单一致性：导入预览与已保存资源共用 `_build_analysis`，`SKILL.md` 始终标记为 `entry`，超过单文件 512KB 或超出 120 个文本/150 万字符上限的文件标记 `omitted`，不再先解码再丢弃；`package_manifest` 修复了已保存资源的入口被标记成普通文本的问题。
+- 文本/正文限制：`SKILL.md` frontmatter 最多 10 万字符，正文最多 10 万字（与资源保存上限一致）；单文件 512KB 以上不进入 references，但仍保留在包内随导出还原。
+- 受影响文件：`backend/app/workspace_assistant/skill_package.py`、`backend/tests/test_workspace_assistant.py`。
+- 兼容性：合法 ZIP/文件夹的导入、导出、复制与引用行为不变；新增的拒绝规则只针对加密、重复、越界、超长路径等异常包。旧资源已保存的 `package_files` 不回溯修改，重新编辑保存后会得到修正后的入口标记。
+- 验证：`python -X utf8 -m pytest backend/tests/test_workspace_assistant.py backend/tests/test_conversation_runtime.py -q`（20 + 10 项，含 GBK 文件名、重复/不安全路径、系统垃圾过滤、超大文本 omitted、入口清单）；合成中文 ZIP 实测入口 `SKILL.md`、中文参考文件名保留、`.git`/`__pycache__` 被忽略、512KB+ 文本标记 omitted；全量 `python -X utf8 -m pytest backend/tests -q` **2,425 通过 / 1 跳过**。
+- 回滚：还原 `skill_package.py` 与对应测试即可；已保存的包文件和资源记录不受影响。
+
+## 2026-12-15 创作空间：会话 fork/replay 与子代理
+
+- 变更原因：创作空间需要在不污染原对话的情况下尝试不同方向，并把研究、写作或评审拆给独立上下文的子代理。参考 DSH 的 resume/fork 与 subagent 能力，在现有 `conversation_runtime` 上增加会话分支、重放和 `delegate_task` 子代理。
+- Fork/replay：`POST /api/workspace-assistant/sessions/{sid}/fork`，请求 `{message_id, mode: "branch"|"replay", title?}`。`branch` 把锚点消息及其之前的消息复制到新会话；`replay` 找到锚点前的用户消息，复制该消息之前的消息，并在新会话重新发送同一用户文本。新会话继承 `selections`、`resource_snapshot`、最后一个未被跨越的 compaction 检查点、最后一个助手问题卡；消息保留原 `sequence`，`run_id` 重置为 `fork`。源会话追加 `session_fork_created`，新会话追加 `session_forked`；原会话不受影响。
+- UI：每条助手消息底部新增「从这里分支」「重放这一轮」。流式回复或已有分支请求时禁用；完成后跳转到新会话。分支只复制不调用模型；重放会立即创建一轮新 run，前端沿用既有 SSE 与轨迹订阅。
+- 子代理：新增 `backend/app/conversation_runtime/subagent.py` 的 `SubagentRunner`，用独立提示词（任务、Skill、专家、预检索知识库片段）调用一次模型，返回精炼报告。主模型通过 `delegate_task {"task","role"}` 工具调用；子代理不继承父对话、不能反问、不做递归子代理。知识库片段会回填父轮 `sources`，主模型可通过 `cite_sources` 引用。
+- 用量与轨迹：子代理 usage 合并进父 run 的 `usage_total`，按父轮计费；轨迹记录 `subagent_started`/`subagent_result`（任务、角色、模型、报告预览、tokens、错误）。Fork 轨迹记录来源会话、模式、分支消息序号和复制的消息 ID；Trajectory 抽屉增加分支/子代理标签与报告预览。
+- 受影响文件：`backend/app/workspace_assistant/{service,routes,protocol}.py`、`backend/app/conversation_runtime/subagent.py`、`backend/tests/{test_conversation_runtime,test_workspace_assistant}.py`、`frontend/src/workspace/{WorkspacePage,WorkspaceTrajectory}.tsx`、`frontend/src/workspace/api.ts` 与 `workspace.css`。
+- 兼容性：原有会话、消息、压缩、轨迹、导出与计费流程不变；fork 只新增会话，replay 复用既有 send/run；`delegate_task` 是新增工具，模型不调用时行为与之前一致。导演台与画布助手未迁移。
+- 验证：`python -X utf8 -m pytest backend/tests/test_conversation_runtime.py backend/tests/test_workspace_assistant.py -q`（10 + 17 项，含子代理报告/用量、branch 复制消息与检查点、replay 新 run）；全量 `python -X utf8 -m pytest backend/tests -q` **2,422 通过 / 1 跳过**；`pnpm --dir frontend build`（165 个测试文件 / 1,191 项 + tsc + vite）通过。5173 实测：真实分支复制用户+助手两条消息；真实重放生成新回复；真实模型调用 `delegate_task` 返回 2,164 字报告（1,606 tokens），轨迹出现「子代理启动 / 子代理结果」。测试会话已清理。
+- 回滚：移除 fork 路由/`fork_session`、`delegate_task` 的 schema/工具/`SubagentRunner`、前端分支/重放按钮与轨迹标签即可；已创建的分支会话和轨迹可保留，不影响旧代码。
+
+## 2026-12-15 创作空间对话内核：DSH 式轨迹、上下文装配与压缩
+
+- 变更原因：原创作空间对话沿用导演台/画布的循环写法，只有「最近 24 条 + 资料注入」硬编码，缺少可追溯的运行轨迹、上下文预算、历史压缩检查点和统一的工具/状态机。参考 DeepSeek Harness（`deepseek-ai/deepseek-harness`，MIT）的 append-only session log、context/compaction、Trajectory 设计，在 Python 后端新增与业务无关的 `conversation_runtime`，先迁移创作空间；不引入 DSH 的 Node/Cordis 运行时。
+- 轨迹存储：新增 `agent_trace_events` 表（`session_id`、`seq`、`run_id`、`kind`、`payload_json`、`created_at`，主键 `(session_id, seq)`），由 `TraceStore` 幂等建表，无外部迁移。每条用户消息、运行阶段、上下文装配、模型响应、工具调用/结果、引用、问题卡、压缩检查点、用量和终态都追加写入；原始 `ws_message`/`ws_tool_call` 仍保留，轨迹只追加不修改。用户删除整个会话时同步清理该会话的轨迹事件。
+- 上下文装配：`ContextAssembler` 按 `system → checkpoint → knowledge → answered → web → history → tools` 分层，使用轻量 token 估算（中文 1 字≈1 token，其他 4 字符≈1 token）。预算由 `ZLY_AI_VIDEO_STUDIO_ASSISTANT_CONTEXT_TOKENS`（默认 64,000）减 `..._OUTPUT_RESERVE`（默认 16,000）得到；超预算时按优先级先丢最旧历史（保留本轮用户消息），再压缩知识引用、检查点、历史内容，最后才裁系统提示。每次装配生成 `context_assembled` 事件，记录各层 token、来源消息 ID、被移除消息 ID 与截断标记。
+- 历史压缩：`Compactor` 在历史超过阈值（预算 55%，且至少 12 条）时，把较早消息与上一检查点合并为结构化摘要，追加 `compaction` 事件（`summary`、`covered_sequence`、`covered_message_ids`、`tokens_before/after`、`method`、`usage`）。模型摘要失败时自动降级为确定性摘要；原始消息不删除，后续仅用「最新检查点 + covered_sequence 之后的消息」装配。`keep_recent` 默认保留最近 8 条。
+- 运行状态机与预算：`RunState` 记录 `queued → assembling → compacting → calling_model → executing_tools → finalizing → succeeded/failed/cancelled/interrupted`，非法转换只阻断观测不阻断终态清理；预算由 `..._MAX_STEPS`（6）、`..._MAX_TOOL_CALLS`（12）、`..._MAX_SECONDS`（600）控制。`LlmTemporaryError`/`LlmRateLimitError` 自动重试一次；终态记录 `error_code` 与 `retryable`。
+- 工具注册：`ToolRegistry` 用 `ToolSpec` 声明工具名称、说明、类型（read/write/external）、输出上限和处理器；创作空间只注册只读的 `knowledge_search`、`knowledge_read`、`load_skill_reference`，输出超限截断并记录 `truncated`。后续新增写工具时可在注册表上增加审批标记。
+- Trajectory：`GET /api/workspace-assistant/sessions/{sid}/trajectory?since=&limit=` 返回会话、append-only 事件、最新检查点和事件总数；前端右上「轨迹」打开抽屉，按事件展示上下文分层、token、工具参数/结果、压缩摘要、运行阶段与终态。模型看到什么、为什么被裁掉、压缩覆盖到哪里都可以直接回查。
+- 受影响文件：新增 `backend/app/conversation_runtime/{__init__,tokens,trace,context,compaction,tools,state}.py`、`backend/tests/test_conversation_runtime.py`、`frontend/src/workspace/WorkspaceTrajectory.tsx`；修改 `backend/app/workspace_assistant/{service,routes}.py`、`backend/tests/test_workspace_assistant.py`、`frontend/src/workspace/{WorkspacePage,api}.tsx/ts` 与 `workspace.css`。
+- 兼容性：创作空间对外 API、前端交互、资源/Skill/知识库与计费口径不变；导演台与画布助手完全未迁移。新表由启动时 `CREATE TABLE IF NOT EXISTS` 自动创建；所有新环境变量均有默认值，未设置时按 64k/16k/6 步/12 次工具/600 秒运行。旧会话没有轨迹事件时，Trajectory 显示空态，不影响继续对话。
+- 验证（本节落地时）：`python -X utf8 -m pytest backend/tests/test_conversation_runtime.py backend/tests/test_workspace_assistant.py -q`（9 + 14 项：token、轨迹顺序与 tail、上下文裁层、知识引用压缩、模型/降级检查点、状态机预算、工具截断、长历史自动压缩与轨迹回查、会话删除清理轨迹）；助手相关回归 175 项通过；全量 `python -X utf8 -m pytest backend/tests -q` **2,418 通过 / 1 跳过**；`pnpm --dir frontend build`（165 个测试文件 / 1,191 项 + tsc + vite）通过。5173 实测真实对话后打开「轨迹」：11 个事件，预算 48,000 tokens、实际 1,023 tokens，system 993 / history 30，模型响应与运行结束均可展开。
+- 回滚：删除 `backend/app/conversation_runtime/` 与 `WorkspaceTrajectory.tsx`，撤回 `workspace_assistant/{service,routes}.py`、`WorkspacePage/api/workspace.css` 的增量即可；`agent_trace_events` 表与已有轨迹保留不影响旧代码，必要时再手动删除。
+
+## 2026-12-15 创作空间：独立于剧本工程的自由创作助手
+
+- 变更原因：导演台创作助手绑定工程、剧本、分镜与媒体提案，无法承载「任意主题自由创作」。新增顶层「创作空间」模块，不引用任何 `project_id` / `canvas_id`，只保留通用对话、专家、Skill、知识库与联网检索。
+- 页面与入口：前端路径 `/workspace` 与 `/workspace/:sessionId`（`STUDIO_ROUTE_PATHS` / `studioWorkspaceFromPath` 新增 `workspace`），主菜单第 4 项「创作空间」（桌面图标轨文案「创作」、移动导航「创作空间」）。页面为 264px 历史会话侧栏 + 对话主区 + 底部工具栏（Skill / 专家 / 参考资料 / 模型 / 联网），桌面断点 900px 以下侧栏改为抽屉。回复与整段对话均可导出 Markdown。
+- 资源隔离：专家、Skill、知识库继续使用 `ai_assistant_records` 表，不做表结构迁移。资源与知识库 payload 新增 `app` 字段：导演台旧记录缺省视为 `director`，创作空间记录固定 `workspace`；`ResourceService` / `KnowledgeService` 的目录、校验、检索均按 `app` 过滤，导演台看不到创作空间资源，反之亦然。平台资源仍由管理员维护。
+- 通用 Skill 包：`backend/app/workspace_assistant/skill_package.py` 支持单个 Markdown、ZIP 压缩包、文件夹（`webkitdirectory` 多文件）三种上传。包内必须有且只有一个 `SKILL.md`（兼容顶层目录包裹），frontmatter 读取 name/description/category/resource_type；文本类参考文件进入 `references` 供 `load_skill_reference` 按需读取，二进制/超限文件保留在原始 ZIP 中并记录 `package_files` 清单。服务端把导入包暂存到 `uploads/workspace-assistant/imports/<token>.zip`，保存资源时移动到 `uploads/workspace-assistant/resources/<resource_id>.zip`；导出与「复制为个人资源」保留完整包结构。
+- 对话链路：新增 `backend/app/workspace_assistant/`（protocol/service/routes/builtins/skill_package）。复用 `AssistantRepository` 的 JSON 聚合表，但会话/消息/运行使用 `ws_session`/`ws_message`/`ws_run` 类型，避免与导演台 `session`/`message`/`run` 混用；`AssistantRepository.emit/events` 新增可选 `kind` 参数（默认 `run`，既有调用不变）。工具仅 `knowledge_search`、`knowledge_read`、`load_skill_reference`，原生模式另有 `ask_question`、`cite_sources`；没有工程读取、草稿采纳或媒体提案。流式事件、取消、重试、重启中断恢复与导演台一致。
+- 内置内容：`builtins.py` 提供 8 个通用 Skill（写作/文案/策划/研究/翻译/代码/分析/学习）、5 个专家（编辑/策略/研究/产品/讲解）与「通用创作检查清单」示例知识库，均为 `app=workspace`，不影响导演台内置资源。
+- API：`/api/workspace-assistant` 下提供 `GET /catalog`、`GET/POST /sessions`、`GET/PATCH/DELETE /sessions/{sid}`、`POST /sessions/{sid}/messages`、`GET/POST /runs/{rid}…`（含 `/events` SSE、`/cancel`、`/retry`）、`/resources` CRUD（含 favorite、duplicate、import-preview、import-package、export）与 `/knowledge` CRUD/上传/重试。全部写入走 CSRF 与账号隔离；平台资源需要 `admin`/`super_admin`。
+- 计费：与导演台助手同一口径，发送前 `require_call_balance(owner,"llm","assistant_chat")`，完成后 `consume_call(..., ref_type="workspace_assistant_run")`；消息内保留 tokens 与上游成本。可用 `ZLY_AI_VIDEO_STUDIO_WORKSPACE_ASSISTANT=false` 关闭新入口。
+- 受影响文件：新增 `backend/app/workspace_assistant/{__init__,protocol,service,routes,builtins,skill_package}.py`、`backend/tests/test_workspace_assistant.py`、`frontend/src/workspace/{WorkspacePage.tsx,WorkspaceResourceMarket.tsx,WorkspaceKnowledgeManager.tsx,api.ts,resource-market.ts,resource-market.test.ts,workspace.css,workspace-tools.css}`；修改 `backend/app/director_assistant/{resources,knowledge,repository}.py`、`backend/app/main.py`、`frontend/src/{App.tsx,paths.ts}`、`frontend/src/components/{StudioSymbols.tsx,StudioHeader.tsx}`，以及三份主文档。
+- 兼容性：无数据库迁移；`app` 缺省按导演台处理，旧资源、旧会话、旧知识库与导演台助手行为不变。新增的 `kind` 参数有默认值，既有 emit/events 调用逐字节兼容。Skill 包目录只在新模块生效，导演台原有 Markdown/ZIP 导入规则未改动。
+- 验证：`python -X utf8 -m pytest backend/tests/test_workspace_assistant.py -q`（12 项：模块隔离、自由对话、Skill 参考文件工具、ZIP/文件夹多文件与二进制保留、导出还原、复制、跨模块资源拒绝、知识库隔离、仅元信息 Skill 的指令回退）；全量 `python -X utf8 -m pytest backend/tests -q` 2,405 通过 / 1 跳过；`pnpm --dir frontend build`（含全量 vitest 与 tsc）通过。5173 桌面端以 `zlyadmin` 登录实测：侧栏、历史对话、欢迎语、五个工具栏入口、创作工具弹窗（专家/Skill/内置卡片/我的 Skill/导入入口）与知识库弹窗均正常；真实发送一轮对话成功并返回通用回复，usage 记录 1,446 tokens。
+- 回滚：删除 `backend/app/workspace_assistant/` 与对应前端 `workspace/` 目录，撤回 `main.py` 注册、`resources.py`/`knowledge.py`/`repository.py` 的 `app`/`kind` 增量、`App.tsx`/`paths.ts`/`StudioSymbols.tsx`/`StudioHeader.tsx` 的入口即可。已创建的 `ws_*` 记录与 `uploads/workspace-assistant/` 包文件留在库/磁盘不影响旧代码；如需清理可先删除这些记录再移除目录。
+
 ## 2026-12-01 离线部署预检 MySQL 登录
 
 - 变更原因是 tar 部署原先强制重建所有服务。线上已有 MySQL 数据卷的账号被拒绝登录时，FastAPI 退出，脚本最后才通过健康检查超时暴露 `1045`。
@@ -5954,3 +6102,14 @@ FastAPI 以当前路由、表单参数和 Pydantic 响应模型自动生成 Open
 - 兼容性：不带 `provider_key` 的旧请求与 `llm/vlm/tts/grs/qiniu` 行为完全不变；配置接口仍只回显掩码，密钥继续只存 `*_encrypted`；不新增表、不改列。
 - 验证命令：`python -m unittest backend.tests.test_provider_secret_reveal`（10 项通过，覆盖 MiniMax 单密钥、可灵 AK/SK、缺/错 `provider_key` 与审计 target）；`pnpm --dir frontend exec tsc -b --force`；`pnpm --dir frontend build` 通过；5173 桌面端「管理设置 → AI 供应商 → 云端视频」自查：Key 输入框右端出现复制图标并与显示/隐藏小眼睛并排，点击后提示「复制已保存的…」，超算互联网卡实测写入剪贴板 126 位 `sk-` 开头明文，MiniMax 官方卡同样渲染「复制API Key」并走同一接口（单测覆盖该厂商）。未做移动端检查。
 - 回滚方式：还原上述 8 个文件即恢复只有五个 provider 的旧基线；已保存密钥与审计行不受影响。
+
+## 2026-12-06 远端 ComfyUI 导演台节点更新到上游最新版
+
+- 变更原因：远端渲染机 `192.168.10.54:8188`（ComfyUI 0.45.0）的 `ComfyUI_MiniMaxH3_Director` 停留在 2026-09-24 的 `4b4fe6e`，缺少上游后续 28 个提交（分段独立声音生成方式、分段 LoRA、RelayVSR 放大、Viggle-remake、空间分块掩码修复、解码前显存清理等）。
+- 当前基线：更新到 `AIMixer/ComfyUI_MiniMaxH3_Director` 的 `b20e065`（2026-12-05，`main`）。远端工作区原有的本地补丁 `director/executor_core.py` 已通过 stash 保留并在快进后重新应用：二采解码音频仍取一采 latent（`audio_samples=first_pass_samples`），避免二采重采样导致音频变化；补丁已通过 `py_compile`。
+- 接口变化：`MiniMaxH3Director` 新增 3 个可选输入 `cache_name`（默认空串）、`clear_vram_before_decode`（默认 `false`）、`vsr`（可选 RelayVSR 链接）；未删除任何输入，输出端口数量与顺序不变。`MiniMaxH3DirectorRefine`、`MiniMaxH3DirectorGroupImageToVideo`、`MiniMaxH3DirectorGroupReferenceToVideo` 的输入输出无变化。
+- 环境处置：远端 git 默认代理 `127.0.0.1:7897` 不可用，本次以 `git -c http.proxy= -c https.proxy= fetch/merge --ff-only` 直连 GitHub；更新后按既有 WMI 方式重启 ComfyUI，避免 SSH 会话结束回收进程。启动日志无 `IMPORT FAILED`，`/system_stats` 返回 0.45.0，四个导演节点均从 `/object_info` 正常返回。
+- 受影响文件：远端 `D:\ZlyFlow-ComfyUI-Portable-20260827-152136\Comfyui\custom_nodes\ComfyUI_MiniMaxH3_Director`（40 个文件，+6130/-386）；工作台代码、数据库、工作流注册表、节点 ID 与工作流 graph 未改动。
+- 兼容性：工作台现有导演工作流只使用旧输入名，新增输入均有安全默认值，无需改 graph；远端更新与重启前 `/queue` 为空，未中断在途任务。
+- 验证命令：远端 `git -C <节点目录> log -1`、`git status --porcelain`、`python -m py_compile`；`curl http://192.168.10.54:8188/system_stats`；`curl http://192.168.10.54:8188/object_info/MiniMaxH3Director`。
+- 回滚方式：远端 `git checkout 4b4fe6e`（保留 `executor_core.py` 补丁）并重启 ComfyUI；如需完全回到旧版，先备份补丁再 `git reset --hard 4b4fe6e`。

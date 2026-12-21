@@ -13,7 +13,7 @@ type StudioHeaderProps = {
   compact?: boolean
   user: User | null
   onRequestLogin?: () => void
-  provider: "视频服务" | "图片服务" | "音乐服务" | "云端视频" | "价格说明"
+  provider: "视频服务" | "图片服务" | "音乐服务" | "云端视频" | "价格说明" | "智能助手"
   providerStatus: "checking" | "online" | "offline"
   providerStatusLabel?: string
   providerMessage?: string | null

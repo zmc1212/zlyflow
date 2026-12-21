@@ -352,6 +352,58 @@ class CanvasAssistantTests(unittest.TestCase):
 
     # ---------------------------------------------------------------- 端到端运行
 
+    def test_attachment_text_reaches_the_model(self):
+        """画布助手也能带附件：文本内容进入本轮上下文，用户消息保留附件 part。"""
+        note = self.service.attachments.upload("alice", "参考.json", '{"风格": "青紫胶片"}'.encode("utf-8"), identifier="catt-text")
+        self.assertEqual(note["kind"], "text")
+        run = self.send_and_run(self.session(), {
+            "text": "", "client_message_id": "canvas-attach-1", "attachment_ids": ["catt-text"],
+        }, {"text": "收到。"})
+        detail = self.service.detail("alice", run["session_id"])
+        parts = detail["messages"][0]["parts"]
+        self.assertTrue(any(part.get("type") == "attachment" for part in parts))
+        joined = "\n".join(str(message.get("content") or "") for message in self.llm.assistant_chat.call_args.args[0])
+        self.assertIn("青紫胶片", joined)
+
+    def test_long_history_is_compacted_and_traced(self):
+        """画布助手同样接入压缩检查点：早期确认进摘要，被覆盖原文不再重复注入。"""
+        session = self.session()
+        for index in range(30):
+            self.repo.insert("alice", "message", {
+                "role": "user", "run_id": "",
+                "parts": [{"type": "markdown", "text": f"第{index}轮确认：画幅 1:1，角色叫小麦。"}],
+                "selections": {},
+            }, parent=session["id"])
+            self.repo.insert("alice", "message", {
+                "role": "assistant", "run_id": "",
+                "parts": [{"type": "markdown", "text": "很长的回复正文。" * 300}],
+                "selections": {},
+            }, parent=session["id"])
+        self.service.assembler.context_tokens = 6_000
+        self.service.assembler.output_reserve = 1_000
+        self.service.assembler.history_chars = 500
+        captured: list[dict] = []
+        self.llm.assistant_chat.side_effect = lambda messages, model, callback=None: (
+            captured.extend(messages) or self.reply({"text": "好的。"}, callback)
+        )
+        with patch("backend.app.canvas_assistant.service._EXECUTOR.submit"):
+            run = self.service.send("alice", session["id"], {"text": "继续", "client_message_id": "budget-1234"})
+        self.service.run("alice", run["id"])
+
+        trajectory = self.service.trajectory("alice", session["id"])
+        kinds = [event["kind"] for event in trajectory["events"]]
+        for kind in ("compaction", "context_assembled", "model_response", "run_finished"):
+            self.assertIn(kind, kinds)
+        checkpoint_text = next(
+            message for message in captured
+            if message["role"] == "system" and "较早对话的检查点" in message["content"]
+        )
+        self.assertIn("画幅 1:1", checkpoint_text["content"])
+        snapshot = next(event["payload"] for event in trajectory["events"] if event["kind"] == "context_assembled")
+        self.assertIsNotNone(snapshot.get("checkpoint"))
+        self.assertLess(snapshot["layers"][0]["count"], 20)
+        self.assertLessEqual(snapshot["layers"][0]["tokens"], snapshot["available_tokens"])
+
     def test_run_proposes_ops_and_persists_events(self):
         self.save_nodes([])
         session = self.session()

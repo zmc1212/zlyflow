@@ -183,6 +183,7 @@ class MessageCreate(StrictModel):
     question_id: str | None = Field(default=None, max_length=96)
     answer_values: list[str] = Field(default_factory=list, max_length=12)
     skip: bool = False
+    attachment_ids: list[str] = Field(default_factory=list, max_length=5)
 
 
 SYSTEM_PROMPT = """你是 ZLY AI Studio 导演台智能助手，使用简体中文进行自然、具体、克制的创作对话。

@@ -11,12 +11,18 @@ backend/app/director_catalog/previews/*.jpg.part
 *.sqlite3
 
 # ==========================================
-# 2. 环境变量与敏感配置
+# 2. 环境变量与敏感配置（本地开发配置，不入库）
 # ==========================================
 .env
 .env.local
 .env.*.local
+backend/.env.*
+frontend/.env.*
 !.env.example
+!backend/.env.example
+!frontend/.env.example
+# 本地填写的数据库/存储连接信息（真实地址、账号、密码不入库）
+docs/存储配置.md
 
 # ==========================================
 # 3. 日志与打包产物
@@ -149,6 +155,7 @@ docs/导演台设计图/
 !docs/design-ref-director/home-workspace-20261025/
 submit_*.py
 backend/tests/test_*.py
+!backend/tests/test_dsh_gateway.py
 !backend/tests/test_provider_limits.py
 !backend/tests/test_provider_video_capacity.py
 !backend/tests/test_llm_client_limits.py
@@ -290,3 +297,16 @@ tools/perspective-illusion-b/out/
 # 本地工具记忆与创作素材（体积大且非代码,永不入库）
 .workbuddy/
 剧本/
+
+# ==========================================
+# 14. IDE 附件 / 运行时上传 / 嵌入式独立项目(2026-12-21,清理历史重写)
+# ==========================================
+.trae/attachments/
+uploads/
+# dsh-client 是独立仓库,如需嵌入应使用 git submodule
+/dsh-client/
+# Windows 绝对路径(曾误匹配到搜狗输入法缓存),永不入库
+/%SystemDrive%/
+# 本地产品素材与样音,体积大且非代码
+/产品/
+/宜昌话/

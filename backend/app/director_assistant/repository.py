@@ -115,9 +115,9 @@ class AssistantRepository:
                 return {"id": record["id"], "status": "deleted"}
             return self.get(owner, record["id"], conn=db)
 
-    def emit(self, owner: str, run_id: str, event: str, data: dict) -> dict:
+    def emit(self, owner: str, run_id: str, event: str, data: dict, *, kind: str = "run") -> dict:
         with self.transaction() as conn:
-            self.get(owner, run_id, "run", conn=conn, lock=True)
+            self.get(owner, run_id, kind, conn=conn, lock=True)
             row = conn.execute("SELECT MAX(seq) AS seq FROM ai_assistant_events WHERE run_id=?", (run_id,)).fetchone()
             seq = int(row["seq"] or 0) + 1
             value = {"seq": seq, "event": event, "data": data}
@@ -125,8 +125,8 @@ class AssistantRepository:
                          (run_id, seq, dumps(value), timestamp()))
             return value
 
-    def events(self, owner: str, run_id: str, since=0) -> list[dict]:
-        self.get(owner, run_id, "run")
+    def events(self, owner: str, run_id: str, since=0, *, kind: str = "run") -> list[dict]:
+        self.get(owner, run_id, kind)
         with self.store.connection() as conn:
             rows = conn.execute("SELECT event_json FROM ai_assistant_events WHERE run_id=? AND seq>? ORDER BY seq LIMIT 200", (run_id, since)).fetchall()
         return [json.loads(row["event_json"]) for row in rows]

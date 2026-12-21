@@ -34,6 +34,14 @@ describe("mergeAssistantEvent", () => {
     const next = mergeAssistantEvent(detail, { index: 0, text: "x" }, "m1")
     expect(next.messages[1].parts).toHaveLength(0)
   })
+
+  it("跳号索引补齐空段落，不留稀疏数组", () => {
+    const next = mergeAssistantEvent(makeDetail(), { index: 3, text: "后到的一段" }, "m1")
+    const parts = next.messages[0].parts
+    expect(parts).toHaveLength(4)
+    expect(parts.every(part => part && typeof part.type === "string")).toBe(true)
+    expect(parts[3]).toEqual({ type: "markdown", text: "后到的一段" })
+  })
 })
 
 describe("describeOp / isExistingRef", () => {

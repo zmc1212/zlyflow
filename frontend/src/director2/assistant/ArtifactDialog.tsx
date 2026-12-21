@@ -77,7 +77,7 @@ export default function ArtifactDialog({ artifact, projectId, csrfToken, onClose
     catch (e) { setError(director2ErrorDetail(e, "创建工程失败")) }
     finally { setBusy(false) }
   }
-  return <Modal title={artifact ? `${artifact.title} · 第 ${artifact.revision} 版` : "创作产物"} open={!!artifact} onCancel={() => { if (!busy) onClose() }} width={980} className="assistant-artifact-modal" zIndex={1200} centered styles={{ container: { maxHeight: "calc(100vh - 48px)", display: "flex", flexDirection: "column" }, body: { minHeight: 0, overflowY: "auto" }, footer: { flexShrink: 0 } }} footer={<Space>
+  return <Modal title={artifact ? `${artifact.title} · 第 ${artifact.revision} 版` : "创作产物"} open={!!artifact} onCancel={() => { if (!busy) onClose() }} width={980} className="chat-artifact-modal" zIndex={1200} centered styles={{ container: { maxHeight: "calc(100vh - 48px)", display: "flex", flexDirection: "column" }, body: { minHeight: 0, overflowY: "auto" }, footer: { flexShrink: 0 } }} footer={<Space>
     <Button icon={<Copy size={14} />} onClick={async () => { try { await navigator.clipboard.writeText(artifact?.content || ""); message.success("已复制全文") } catch { message.error("复制失败，请手动选择正文") } }}>复制</Button>
     <Button icon={<Download size={14} />} href={artifact ? `${ASSISTANT_API}/artifacts/${artifact.id}/export` : undefined}>导出 Markdown</Button>
     {canApply && !artifact.application_id && <Button onClick={prepare} loading={busy && !preview} disabled={!target || busy || loadingTargets}>预览写入变更</Button>}
@@ -85,17 +85,17 @@ export default function ArtifactDialog({ artifact, projectId, csrfToken, onClose
     {artifact?.application_id && <Button disabled>已采纳</Button>}
   </Space>}>
     {artifact && <>
-      <div className="assistant-artifact-meta">{artifactLabels[artifact.artifact_type]} · {artifact.application_id ? "已采纳" : "会话草稿"}</div>
-      <div className="assistant-markdown assistant-artifact-content"><Markdown remarkPlugins={[remarkGfm]} skipHtml disallowedElements={["img"]}>{artifact.content}</Markdown></div>
-      {canApply && !artifact.application_id && <div className="assistant-application-target">
+      <div className="chat-artifact-meta">{artifactLabels[artifact.artifact_type]} · {artifact.application_id ? "已采纳" : "会话草稿"}</div>
+      <div className="chat-markdown chat-artifact-content"><Markdown remarkPlugins={[remarkGfm]} skipHtml disallowedElements={["img"]}>{artifact.content}</Markdown></div>
+      {canApply && !artifact.application_id && <div className="chat-application-target">
         <label>采纳到工程</label><Select aria-label="采纳目标工程" showSearch filterOption={searchFilterOption} placeholder="选择工程" value={target} disabled={!!projectId || busy} onChange={value => { setTarget(value); setMapping({}); setPreview(null) }} options={projects.map(p => ({ label: p.name, value: p.id }))} />
-        {!projectId && <div className="assistant-create-target"><Input aria-label="新工程名称" value={newName} onChange={e => setNewName(e.target.value)} maxLength={255} /><Button onClick={createTarget} loading={busy} icon={<FolderPlus size={14} />}>新建工程</Button></div>}
+        {!projectId && <div className="chat-create-target"><Input aria-label="新工程名称" value={newName} onChange={e => setNewName(e.target.value)} maxLength={255} /><Button onClick={createTarget} loading={busy} icon={<FolderPlus size={14} />}>新建工程</Button></div>}
         {target && <>
-          {scriptDraft && <div className="assistant-mapping-row"><span>当前剧本</span><span>{mainScript?.filename || "首次采纳后建立主剧本"}</span></div>}
-          {artifact.artifact_type === "script" && artifact.data.section !== "setting" && mainScript && <div className="assistant-mapping-row"><span>写入范围</span><Select aria-label="剧本写入方式" disabled={busy || loadingTargets} value={mapping.script_action || "append_episodes"} onChange={v => map("script_action", v)} options={[{ label: "追加新分集（保留已有分集）", value: "append_episodes" }, { label: "更新草稿中的分集（保留其他分集）", value: "update_episodes" }]} /></div>}
-          {artifact.data.assets?.map((a, i) => <div className="assistant-mapping-row" key={i}><span>{a.name}</span><Select aria-label={`资产 ${a.name} 的写入目标`} showSearch filterOption={searchFilterOption} value={mapping[`asset:${i}`] || ""} onChange={v => map(`asset:${i}`, v)} options={[{ label: "新增资产", value: "" }, ...assets.filter(v => v.kind === a.kind).map(v => ({ label: `更新：${v.name}`, value: v.id }))]} /></div>)}
+          {scriptDraft && <div className="chat-mapping-row"><span>当前剧本</span><span>{mainScript?.filename || "首次采纳后建立主剧本"}</span></div>}
+          {artifact.artifact_type === "script" && artifact.data.section !== "setting" && mainScript && <div className="chat-mapping-row"><span>写入范围</span><Select aria-label="剧本写入方式" disabled={busy || loadingTargets} value={mapping.script_action || "append_episodes"} onChange={v => map("script_action", v)} options={[{ label: "追加新分集（保留已有分集）", value: "append_episodes" }, { label: "更新草稿中的分集（保留其他分集）", value: "update_episodes" }]} /></div>}
+          {artifact.data.assets?.map((a, i) => <div className="chat-mapping-row" key={i}><span>{a.name}</span><Select aria-label={`资产 ${a.name} 的写入目标`} showSearch filterOption={searchFilterOption} value={mapping[`asset:${i}`] || ""} onChange={v => map(`asset:${i}`, v)} options={[{ label: "新增资产", value: "" }, ...assets.filter(v => v.kind === a.kind).map(v => ({ label: `更新：${v.name}`, value: v.id }))]} /></div>)}
           {artifact.artifact_type === "episodes" && <Alert type="info" showIcon title="大纲按集写入当前剧本，已有正文和制作镜头保留" />}
-          {artifact.artifact_type === "storyboard" && artifact.data.episodes?.map(e => <div className="assistant-mapping-row" key={e.episode_num}><span>第{e.episode_num}集 · {e.title}</span><Select aria-label={`第${e.episode_num}集的写入目标`} showSearch filterOption={searchFilterOption} value={mapping[`episode:${e.episode_num}`] ?? e.episode_id ?? ""} onChange={v => map(`episode:${e.episode_num}`, v)} options={[{ label: "新增分集", value: "" }, ...episodes.map(v => ({ label: `更新：第${v.episode_num}集 · ${v.title}`, value: v.id }))]} /></div>)}
+          {artifact.artifact_type === "storyboard" && artifact.data.episodes?.map(e => <div className="chat-mapping-row" key={e.episode_num}><span>第{e.episode_num}集 · {e.title}</span><Select aria-label={`第${e.episode_num}集的写入目标`} showSearch filterOption={searchFilterOption} value={mapping[`episode:${e.episode_num}`] ?? e.episode_id ?? ""} onChange={v => map(`episode:${e.episode_num}`, v)} options={[{ label: "新增分集", value: "" }, ...episodes.map(v => ({ label: `更新：第${v.episode_num}集 · ${v.title}`, value: v.id }))]} /></div>)}
         </>}
       </div>}
       {error && <Alert type="error" showIcon title={error} />}

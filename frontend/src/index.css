@@ -450,6 +450,15 @@ button:not(:disabled),
   .studio-workspace.studio-director-view,
   .studio-workspace.studio-director2-view { padding-left: 76px; }
 }
+/* 创作空间是整屏对话界面：桌面端扣掉 76px 顶栏后铺满剩余高度，避免底部提示被顶出视口。 */
+@media (min-width: 901px) {
+  .studio-workspace.studio-workspace-view {
+    margin-top: 76px !important;
+    height: calc(100vh - 76px);
+    max-height: calc(100vh - 76px);
+    min-height: 0;
+  }
+}
 .studio-task-rail-reopen { display: grid; width: 36px; height: 36px; margin-top: 10px; place-items: center; border: 1px solid #e4e8ed; border-radius: 8px; background: #fff; color: #536471; transition: border-color 160ms ease, background-color 160ms ease, color 160ms ease; }
 .studio-task-rail-reopen:hover { border-color: #cbd5e1; background: #f3f5f7; color: #27303a; }
 .studio-task-rail-reopen:focus-visible { outline: none; box-shadow: 0 0 0 2px rgba(77, 107, 254, 0.3); }

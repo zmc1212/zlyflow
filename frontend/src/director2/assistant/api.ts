@@ -1,4 +1,5 @@
 import { jsonMutation, requestJson } from "../../api"
+import { mergeChatEvent, type ChatMergeEvent } from "../../chat/merge-event"
 import type { EditingContext } from "./editing-tools"
 import type { EditingAction } from "../../editing/api"
 
@@ -29,8 +30,17 @@ export type AssistantQuestion = { id: string; title: string; type: "single" | "m
 export type KnowledgeCitation = { id: string; filename: string; section: string; page: string; text: string }
 export type AssistantUsage = { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number; cache_creation_tokens?: number; requests?: number; cost_cny?: number; cost_basis?: "actual" | "estimated" | string; unit_credits?: number; model?: string }
 export type WebSearchResult = { title: string; url: string; site?: string }
+export type AssistantAttachment = {
+  id: string
+  name: string
+  size: number
+  kind: "text" | "image" | "file" | string
+  preview?: string
+  url: string
+}
 export type MessagePart =
   | { type: "markdown"; text: string }
+  | { type: "attachment"; attachment: AssistantAttachment; text?: string }
   | { type: "question"; question: AssistantQuestion }
   | { type: "artifact"; artifact_id: string }
   | { type: "approval"; proposal_id: string }
@@ -58,12 +68,22 @@ export type ApplicationPreview = RecordBase & { project_id: string; project_name
 
 export const emptySelections = (): AssistantSelections => ({ skill_id: null, expert_id: null, knowledge_ids: [], model_id: "", web_search: false })
 export function assistantGet<T>(path: string) { return requestJson<T>(ASSISTANT_API + path) }
+
+/** 会话的运行轨迹（与创作空间同一形状）。导演台在 P2 接入 append-only 轨迹后才开始有事件。 */
+export function loadAssistantTrajectory(sessionId: string, since = 0, limit = 500) {
+  const query = new URLSearchParams({ since: String(since), limit: String(limit) })
+  return assistantGet<import("../../chat/trajectory").ChatTraceData>(`/sessions/${encodeURIComponent(sessionId)}/trajectory?${query.toString()}`)
+}
 export function assistantMutate<T>(csrfToken: string, path: string, value?: unknown, method = "POST") {
   return requestJson<T>(ASSISTANT_API + path, jsonMutation(csrfToken, value, method))
 }
 export function assistantUpload<T>(csrfToken: string, path: string, file: File) {
   const body = new FormData(); body.append("file", file)
   return requestJson<T>(ASSISTANT_API + path, { method: "POST", headers: { "X-CSRF-Token": csrfToken }, body })
+}
+/** 上传对话附件（文本 / DOCX / PDF / 图片）；返回可直接放进消息的引用。 */
+export function uploadAssistantAttachment(csrfToken: string, file: File) {
+  return assistantUpload<AssistantAttachment>(csrfToken, "/attachments", file)
 }
 export const mediaLabels = { asset_image: "资产生图", video: "视频生成", voice: "配音", compose: "成片合成" }
 export const artifactLabels = { script: "剧本", assets: "资产设定", episodes: "分集大纲", storyboard: "分镜", prompt: "提示词", plan: "制作计划" }
@@ -72,13 +92,8 @@ export function isAssistantRunning(run: AssistantRun | null | undefined) {
   return !!run && ["queued", "running"].includes(run.status)
 }
 
-export function mergeAssistantEvent(detail: AssistantDetail, event: { message_id?: string; parts?: MessagePart[]; index?: number; text?: string }, messageId: string): AssistantDetail {
-  return { ...detail, messages: detail.messages.map(message => {
-    if (message.id !== (event.message_id || messageId)) return message
-    if (event.parts) return { ...message, parts: event.parts }
-    if (event.index === undefined) return message
-    const parts = [...message.parts]
-    parts[event.index] = { type: "markdown", text: event.text || "" }
-    return { ...message, parts }
-  }) }
+const markdownPart = (text: string): MessagePart => ({ type: "markdown", text })
+
+export function mergeAssistantEvent(detail: AssistantDetail, event: ChatMergeEvent<MessagePart>, messageId: string): AssistantDetail {
+  return mergeChatEvent(detail, event, messageId, markdownPart)
 }
