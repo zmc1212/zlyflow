@@ -424,6 +424,7 @@
 .workspace-model-select .ant-select-selector { background: transparent !important; color: var(--studio-text-secondary) !important; font-size: 13px; }
 .workspace-model-select .ant-select-selection-item { color: var(--studio-text-secondary); }
 .workspace-model-select .ant-select-arrow { color: var(--studio-text-subtle); font-size: 11px; }
+.workspace-model-empty { display: inline-flex; align-items: center; gap: 6px; color: var(--studio-text-subtle); font-size: 12px; }
 .workspace-composer-toolbar .workspace-send.ant-btn {
   width: 34px;
   min-width: 34px;

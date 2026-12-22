@@ -243,8 +243,8 @@ export const emptyWorkspaceSelections = (): WorkspaceSelections => ({
   web_search: false,
 })
 
-export function workspaceGet<T>(path: string) {
-  return requestJson<T>(WORKSPACE_API + path)
+export function workspaceGet<T>(path: string, init?: RequestInit) {
+  return requestJson<T>(WORKSPACE_API + path, init)
 }
 
 export function loadWorkspaceTrajectory(sessionId: string, since = 0, limit = 500) {

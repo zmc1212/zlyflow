@@ -7,7 +7,7 @@ import {
   Image as ImageIcon, LoaderCircle, MessageSquareText, MoreHorizontal, Paperclip, Pencil, Plus, RefreshCw, RotateCcw,
   Search, Sparkles, ThumbsDown, ThumbsUp, Trash2, Wand2, X, Zap,
 } from "lucide-react"
-import type { User } from "../api"
+import { ApiRequestError, type User } from "../api"
 import { PATHS, workspaceSessionPath } from "../paths"
 import { composerKeyDown } from "../chat/composer-keydown"
 import { formatSessionTime, sortSessionsByUpdated } from "../chat/session-list"
@@ -353,6 +353,8 @@ export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
   sessionIdRef.current = sessionId
   const [catalog, setCatalog] = useState<WorkspaceCatalog | null>(null)
   const [catalogError, setCatalogError] = useState("")
+  const [catalogLoading, setCatalogLoading] = useState(true)
+  const catalogRequest = useRef(0)
   const [sessions, setSessions] = useState<WorkspaceSession[]>([])
   const [detail, setDetail] = useState<WorkspaceDetail | null>(null)
   const [selections, setSelections] = useState<WorkspaceSelections>(emptyWorkspaceSelections)
@@ -409,16 +411,40 @@ export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
     return answers
   }, [messages])
 
-  const loadCatalog = useCallback(async () => {
+  const loadCatalog = useCallback(async (options?: { silent?: boolean }) => {
     if (!user) return
+    const requestId = ++catalogRequest.current
+    if (!options?.silent) setCatalogLoading(true)
     try {
-      setCatalog(await workspaceGet<WorkspaceCatalog>("/catalog"))
+      let next: WorkspaceCatalog | null = null
+      let lastError: unknown = null
+      // 弱网或后端重启时首次请求可能长时间无响应：超时后自动重试一次，避免模型下拉一直停在空态。
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          next = await workspaceGet<WorkspaceCatalog>("/catalog", { signal: AbortSignal.timeout(10000) })
+          break
+        } catch (caught) {
+          lastError = caught
+          // 登录失效交给全局未授权处理接管，不再重试。
+          if (caught instanceof ApiRequestError && caught.status === 401) break
+        }
+      }
+      if (!next) {
+        if (lastError instanceof DOMException && lastError.name === "TimeoutError") throw new Error("读取创作资源超时，请点击重试")
+        throw lastError ?? new Error("读取创作资源失败")
+      }
+      if (requestId !== catalogRequest.current) return
+      setCatalog(next)
       setCatalogError("")
     } catch (caught) {
-      setCatalogError(workspaceErrorDetail(caught, "读取创作资源失败"))
+      if (requestId !== catalogRequest.current) return
+      if (!options?.silent) setCatalogError(workspaceErrorDetail(caught, "读取创作资源失败"))
+    } finally {
+      if (requestId === catalogRequest.current) setCatalogLoading(false)
     }
     try {
-      setSessions(await workspaceGet<WorkspaceSession[]>("/sessions"))
+      const sessions = await workspaceGet<WorkspaceSession[]>("/sessions")
+      if (requestId === catalogRequest.current) setSessions(sessions)
     } catch {
       // 历史会话失败不影响当前创作选择。
     }
@@ -439,6 +465,25 @@ export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
   useEffect(() => {
     if (!user) return
     void loadCatalog()
+  }, [user, loadCatalog])
+
+  // 从管理设置或其它标签页切回时静默刷新：管理员刚保存的「助手可选模型」无需手动刷新即可出现。
+  useEffect(() => {
+    if (!user) return
+    let lastRefresh = 0
+    const refresh = () => {
+      if (document.visibilityState === "hidden") return
+      const stamp = Date.now()
+      if (stamp - lastRefresh < 15000) return
+      lastRefresh = stamp
+      void loadCatalog({ silent: true })
+    }
+    document.addEventListener("visibilitychange", refresh)
+    window.addEventListener("focus", refresh)
+    return () => {
+      document.removeEventListener("visibilitychange", refresh)
+      window.removeEventListener("focus", refresh)
+    }
   }, [user, loadCatalog])
 
   useEffect(() => {
@@ -477,9 +522,11 @@ export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
   }, [user, sessionId, loadDetail])
 
   useEffect(() => {
-    if (!selections.model_id && selectedModels[0]) {
-      setSelections((current) => current.model_id ? current : { ...current, model_id: selectedModels[0].id })
-    }
+    if (!selectedModels.length) return
+    // 模型清单变化（停用/切换供应商）时自动回落到默认模型，避免下拉显示旧 ID 或发送时报「所选模型已停用」。
+    if (selections.model_id && selectedModels.some((model) => model.id === selections.model_id)) return
+    const fallback = selectedModels[0].id
+    setSelections((current) => current.model_id === fallback ? current : { ...current, model_id: fallback })
   }, [selectedModels, selections.model_id])
 
   useEffect(() => {
@@ -906,7 +953,10 @@ export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
         </Space>
       </header>
 
-      {catalogError && <Alert className="workspace-banner" type="error" showIcon title={catalogError} />}
+      {catalogError && <Alert
+        className="workspace-banner" type="error" showIcon title={catalogError}
+        action={<Button size="small" onClick={() => void loadCatalog()}>重试</Button>}
+      />}
       {!chatAvailable && catalog && <Alert
         className="workspace-banner" type="warning" showIcon
         title={catalog.enabled === false ? "创作空间对话入口已关闭" : catalog.unavailable_reason || "尚未配置可用的对话模型"}
@@ -1032,8 +1082,14 @@ export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
               className="workspace-model-select" size="small" variant="borderless" popupMatchSelectWidth={false}
               value={selections.model_id || undefined} onChange={(value) => void changeSelections({ ...selections, model_id: value })}
               options={selectedModels.map((model) => ({ value: model.id, label: model.label }))}
+              loading={catalogLoading}
               disabled={Boolean(run)}
-              placeholder="选择模型"
+              placeholder={catalogLoading ? "模型加载中…" : catalogError ? "模型加载失败" : "选择模型"}
+              notFoundContent={catalogLoading
+                ? <span className="workspace-model-empty"><Spin size="small" /> 正在加载模型…</span>
+                : catalogError
+                  ? <Button type="link" size="small" onClick={() => void loadCatalog()}>模型加载失败，点击重试</Button>
+                  : "暂无可用模型"}
             />
             <Tooltip title={webSearchSupported ? "联网搜索" : "当前模型不支持联网搜索"}>
               <Button
