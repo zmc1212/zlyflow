@@ -57,9 +57,12 @@ from .protocol import (
     SessionCreate,
 )
 from .skill_package import (
+    MAX_SINGLE_TEXT,
     SkillPackageError,
     build_zip,
     claim_package,
+    decode_text,
+    is_text,
     normalize_entries,
     package_manifest,
     package_root,
@@ -154,7 +157,7 @@ class WorkspaceAssistantService:
         ))
         self.tools.register(ToolSpec(
             "load_skill_reference", "加载 Skill 参考资料", "只读读取所选 Skill 包内的文本参考文件。",
-            kind="read", max_output_chars=30_000, handler=self._tool_skill_reference,
+            kind="read", max_output_chars=80_000, handler=self._tool_skill_reference,
         ))
         self.tools.register(ToolSpec(
             "delegate_task", "子代理", "启动独立上下文的子代理完成自包含任务并返回精炼报告。",
@@ -1357,11 +1360,41 @@ class WorkspaceAssistantService:
 
     def _tool_skill_reference(self, *, owner: str, run: dict, arguments: dict, sources: dict) -> dict:
         skill = (run.get("resource_snapshot") or {}).get("skill") or {}
-        path = str(arguments.get("path") or "").strip()
+        path = str(arguments.get("path") or "").strip().replace("\\", "/")
         references = skill.get("references") or {}
-        if path not in references:
-            raise ValueError("所选 Skill 没有这个参考文件：" + path)
-        return {"path": path, "content": str(references[path])}
+        if path in references:
+            return {"path": path, "content": str(references[path])}
+        # SKILL.md 正文已作为 Skill 指令注入上下文，模型仍可能按包结构请求读取它。
+        if path.rsplit("/", 1)[-1].casefold() == "skill.md":
+            instructions = str(skill.get("instructions") or "")
+            if instructions:
+                return {"path": path, "content": instructions}
+        # 旧版本导入的资源可能把新增文本类型（如 .owl）记为二进制，按需从原始包补读。
+        packaged = self._skill_package_text(skill, path)
+        if packaged is not None:
+            return {"path": path, "content": packaged}
+        # 失败信息必须带可用文件清单，模型才能在同一轮内自我纠正；
+        # 空列表时明确禁止重试，避免把整轮工具预算耗在猜文件名上。
+        available = "、".join(f"「{key}」" for key in references) if references else "（该 Skill 没有任何参考文件）"
+        raise ValueError(f"所选 Skill 没有这个参考文件：{path}。可用参考文件：{available}。列表为空时不要再次调用本工具，直接按 Skill 方法推进。")
+
+    @staticmethod
+    def _skill_package_text(skill: dict, path: str) -> str | None:
+        package = str(skill.get("package_path") or "")
+        if not package or not Path(package).is_file():
+            return None
+        try:
+            entries = read_zip(Path(package).read_bytes())
+            entry_path, package_entries, _ignored = normalize_entries(entries)
+        except (OSError, ValueError):
+            return None
+        for item_path, data in package_entries:
+            if item_path != path or (item_path != entry_path and not is_text(item_path)):
+                continue
+            if len(data) > MAX_SINGLE_TEXT:
+                return None
+            return decode_text(data)
+        return None
 
     def _tool_delegate(self, *, owner: str, run: dict, arguments: dict, sources: dict) -> dict:
         task = str(arguments.get("task") or "").strip()

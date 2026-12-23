@@ -20,13 +20,25 @@
   font-size: 12px;
 }
 .chat-attach-chip svg { flex: 0 0 auto; }
-.chat-attach-chip-thumb {
-  width: 20px;
-  height: 20px;
-  border-radius: 4px;
-  object-fit: cover;
+/* 图片缩略：Ant Design Image 承载点击放大，外层按方形裁切做回显 */
+.chat-attach-chip .ant-image {
   flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--director-field, var(--studio-surface));
+  cursor: zoom-in;
 }
+.chat-attach-chip-thumb {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 6px;
+  object-fit: cover;
+  cursor: zoom-in;
+}
+.chat-attach-chip .ant-image-cover { border-radius: 6px; font-size: 11px; }
 .chat-attach-chip-name {
   min-width: 0;
   overflow: hidden;
@@ -62,13 +74,24 @@
   text-decoration: none;
 }
 .chat-attach-card:hover { border-color: var(--director-line-strong, var(--studio-border-strong)); }
-.chat-attach-card-thumb {
-  width: 36px;
-  height: 36px;
-  border-radius: 6px;
-  object-fit: cover;
+.chat-attach-card .ant-image {
   flex: 0 0 auto;
+  width: 72px;
+  height: 72px;
+  overflow: hidden;
+  border-radius: 8px;
+  background: var(--director-field, var(--studio-surface));
+  cursor: zoom-in;
 }
+.chat-attach-card-thumb {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 8px;
+  object-fit: cover;
+  cursor: zoom-in;
+}
+.chat-attach-card .ant-image-cover { border-radius: 8px; font-size: 11px; }
 .chat-attach-card-icon {
   display: grid;
   place-items: center;

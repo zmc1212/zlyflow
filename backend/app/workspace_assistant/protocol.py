@@ -84,7 +84,7 @@ question 可为 {"title":"完整问题？","type":"single|multiple|text","option
 工具注册表：
 - knowledge_search {"query":"检索词，可含同义词"}：仅检索当前会话已选知识库。
 - knowledge_read {"chunk_id":"已知片段ID"}：按需读取知识库原文。
-- load_skill_reference {"path":"所选 Skill 的参考文件名"}：只读读取所选 Skill 包内的文本文件。path 必须逐字使用「当前选择」resources 中列出的参考文件名；列表为空表示该 Skill 没有可读文本参考，直接按 Skill 方法推进。
+- load_skill_reference {"path":"所选 Skill 的参考文件名"}：只读读取所选 Skill 包内的文本文件。path 必须逐字使用「当前选择」resources 中列出的参考文件名；列表为空表示该 Skill 没有可读文本参考，直接按 Skill 方法推进。需要读取多个参考文件时，请在同一轮 tool_calls 中一次并行调用，不要逐个文件分多轮读取。
 - delegate_task {"task":"自包含的子任务说明","role":"可选的专业角色"}：启动一个没有父对话历史的子代理独立完成研究、写作或评审，返回精炼报告。适合可拆分、需要独立视角或可以并行推进的子任务；task 必须写清背景、目标、约束和交付格式。不要用它代替简单问答，也不要让子代理向用户反问。同一轮最多调用 3 次。
 """
 
@@ -119,7 +119,7 @@ ASSISTANT_TOOLS: list[dict] = [
                  {"query": {"type": "string", "description": "检索词，可含同义词"}}, ["query"]),
     _native_tool("knowledge_read", "按片段ID读取知识库原文。",
                  {"chunk_id": {"type": "string"}}, ["chunk_id"]),
-    _native_tool("load_skill_reference", "只读读取所选 Skill 包内的文本参考文件。",
+    _native_tool("load_skill_reference", "只读读取所选 Skill 包内的文本参考文件；需要多个文件时在同一轮并行调用多次。",
                  {"path": {"type": "string"}}, ["path"]),
     _native_tool(
         "delegate_task",

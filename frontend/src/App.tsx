@@ -850,6 +850,7 @@ export default function App({
   // 任务来源筛选：默认只在任务列表看创作页任务，画布任务留在画布内，「全部来源」可回查。
   const [originFilter, setOriginFilter] = useState<"studio" | "all">("studio")
   const [taskRailCollapsed, setTaskRailCollapsed] = useState(false)
+  const [workspaceSidebarCollapsed, setWorkspaceSidebarCollapsed] = useState(false)
   const [assetSection, setAssetSection] = useState<"history" | "subject" | "canvas">("history")
   const [assetMediaFilter, setAssetMediaFilter] = useState<AssetMediaFilter>("all")
   const [assetSearch, setAssetSearch] = useState("")
@@ -2616,6 +2617,7 @@ export default function App({
           <NavLink onClick={(event) => guardGuestNavigation(event, PATHS.assets)} to={PATHS.assets} end title="资产" aria-label="资产" className={() => `studio-global-nav-item ${workspaceView === "assets" ? "studio-global-nav-item-active" : ""}`}><StudioNavigationSymbol name="assets" className="studio-global-nav-symbol" /><span>资产</span></NavLink>
           </div>
           {workspaceView === "generate" && taskRailCollapsed ? <Tooltip title="展开任务栏" placement="right"><button type="button" title="展开任务栏" aria-label="展开任务栏" onClick={() => setTaskRailCollapsed(false)} className="studio-task-rail-reopen"><PanelLeftOpen size={17} /></button></Tooltip> : null}
+          {workspaceView === "workspace" && workspaceSidebarCollapsed ? <Tooltip title="展开对话栏" placement="right"><button type="button" title="展开对话栏" aria-label="展开对话栏" onClick={() => setWorkspaceSidebarCollapsed(false)} className="studio-task-rail-reopen"><PanelLeftOpen size={17} /></button></Tooltip> : null}
         </aside>
 
         <aside className={`studio-task-rail fixed bottom-0 left-0 top-14 z-20 hidden w-[240px] flex-col border-r border-black/[0.05] bg-white xl:left-[76px] ${workspaceView === "generate" || workspaceView === "music" ? "lg:flex" : "!hidden"}`}>
@@ -2681,7 +2683,11 @@ export default function App({
           ) : workspaceView === "workspace" ? (
             <Suspense fallback={<div className="py-24 text-center text-sm text-[#6b7280]"><LoaderCircle className="mx-auto mb-3 animate-spin text-[#7047f6]" size={24} />正在加载创作空间...</div>}>
               <WorkspaceErrorBoundary>
-                <WorkspacePage user={user} csrfToken={csrfToken} onRequestLogin={() => onRequestLogin()} />
+                <WorkspacePage
+                  user={user} csrfToken={csrfToken} onRequestLogin={() => onRequestLogin()}
+                  sidebarCollapsed={workspaceSidebarCollapsed}
+                  onSidebarCollapsedChange={setWorkspaceSidebarCollapsed}
+                />
               </WorkspaceErrorBoundary>
             </Suspense>
           ) : workspaceView === "canvas" ? (

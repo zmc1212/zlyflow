@@ -1,16 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent } from "react"
 import { useLocation, useNavigate } from "react-router-dom"
-import { Alert, Button, Checkbox, Collapse, Dropdown, Empty, Input, Modal, Popover, Select, Space, Spin, Tooltip, message as antMessage } from "antd"
+import { Alert, Button, Checkbox, Collapse, Dropdown, Empty, Image, Input, Modal, Popover, Select, Space, Spin, Tooltip, message as antMessage } from "antd"
 import type { MenuProps } from "antd"
 import {
-  Activity, ArrowDown, ArrowUp, BookOpen, Check, ChevronDown, CircleStop, Copy, Download, FileText, Gauge, GitBranch, Globe,
-  Image as ImageIcon, LoaderCircle, MessageSquareText, MoreHorizontal, Paperclip, Pencil, Plus, RefreshCw, RotateCcw,
+  Activity, ArrowDown, ArrowUp, BookOpen, Check, ChevronDown, CircleStop, Copy, Download, Gauge, GitBranch, Globe,
+  LoaderCircle, MessageSquareText, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Paperclip, Pencil, RefreshCw, RotateCcw,
   Search, Sparkles, ThumbsDown, ThumbsUp, Trash2, Wand2, X, Zap,
 } from "lucide-react"
 import { ApiRequestError, type User } from "../api"
 import { PATHS, workspaceSessionPath } from "../paths"
+import { AttachmentCard, AttachmentRail } from "../chat/attachments"
 import { composerKeyDown } from "../chat/composer-keydown"
 import { formatSessionTime, sortSessionsByUpdated } from "../chat/session-list"
+import { groupTasksByCreatedAt } from "../task-groups"
 import type { ChatMergeEvent } from "../chat/merge-event"
 import { MessageFoot } from "../chat/message-foot"
 import { UsageStatsCard } from "../chat/usage-stats"
@@ -37,6 +39,15 @@ const SUGGESTIONS = [
   "阅读我的资料，提炼关键结论和行动建议",
 ]
 
+// 与生成页任务栏一致：时间分组内先渲染 5 条，其余按需展开（懒加载）。
+const SESSION_GROUP_PREVIEW = 5
+
+function formatFullTime(value: string | null | undefined): string {
+  if (!value) return ""
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? "" : date.toLocaleString("zh-CN", { hour12: false })
+}
+
 function sessionIdFromPath(pathname: string): string | null {
   const prefix = `${PATHS.workspace}/`
   if (!pathname.startsWith(prefix)) return null
@@ -53,6 +64,43 @@ function safeFilename(value: string): string {
   return cleaned.slice(0, 40).replace(/[\s._]+$/, "") || "创作空间对话"
 }
 
+const SELECTIONS_STORAGE_PREFIX = "zly-workspace-selections:"
+
+function rememberedSelectionsKey(userId: string): string {
+  return `${SELECTIONS_STORAGE_PREFIX}${userId}`
+}
+
+/** 读取该账号上次使用的 Skill / 专家 / 参考资料 / 模型 / 联网选择，用于新建对话的默认值。 */
+function loadRememberedSelections(userId: string): WorkspaceSelections | null {
+  if (typeof window === "undefined") return null
+  try {
+    const raw = window.localStorage.getItem(rememberedSelectionsKey(userId))
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<WorkspaceSelections> | null
+    if (!parsed || typeof parsed !== "object") return null
+    return {
+      skill_id: typeof parsed.skill_id === "string" ? parsed.skill_id : null,
+      expert_id: typeof parsed.expert_id === "string" ? parsed.expert_id : null,
+      knowledge_ids: Array.isArray(parsed.knowledge_ids)
+        ? parsed.knowledge_ids.filter((id): id is string => typeof id === "string").slice(0, 10)
+        : [],
+      model_id: typeof parsed.model_id === "string" ? parsed.model_id : "",
+      web_search: Boolean(parsed.web_search),
+    }
+  } catch {
+    return null
+  }
+}
+
+function saveRememberedSelections(userId: string, selections: WorkspaceSelections) {
+  if (typeof window === "undefined") return
+  try {
+    window.localStorage.setItem(rememberedSelectionsKey(userId), JSON.stringify(selections))
+  } catch {
+    // 浏览器禁用本地存储时静默降级为不记忆
+  }
+}
+
 function messageMarkdown(message: WorkspaceMessage): string {
   return (message.parts || [])
     .filter((part): part is { type: "markdown"; text: string } => part?.type === "markdown")
@@ -63,28 +111,33 @@ function messageMarkdown(message: WorkspaceMessage): string {
 
 type AttachmentPart = Extract<WorkspaceMessagePart, { type: "attachment" }>
 
-function formatBytes(size: number): string {
-  if (!Number.isFinite(size) || size <= 0) return "0 B"
-  if (size < 1024) return `${size} B`
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
-  return `${(size / 1024 / 1024).toFixed(1)} MB`
+const PASTED_IMAGE_SUFFIXES: Record<string, string> = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/webp": ".webp",
+  "image/gif": ".gif",
+  "image/bmp": ".bmp",
 }
 
-function AttachmentList({ parts }: { parts: AttachmentPart[] }) {
-  return <div className="workspace-attachments">
-    {parts.map((part) => {
-      const attachment = part.attachment
-      return <a
-        className="workspace-attachment" key={attachment.id}
-        href={attachment.url} target="_blank" rel="noreferrer noopener"
-      >
-        {attachment.kind === "image"
-          ? <img src={attachment.url} alt={attachment.name} loading="lazy" />
-          : <FileText size={15} />}
-        <span><strong>{attachment.name}</strong><small>{formatBytes(attachment.size)}{attachment.kind === "image" ? " · 图片" : " · 文档"}</small></span>
-      </a>
-    })}
-  </div>
+function clipboardFiles(data: DataTransfer | null): File[] {
+  if (!data) return []
+  const files = Array.from(data.files ?? [])
+  if (files.length) return files
+  return Array.from(data.items ?? [])
+    .filter((item) => item.kind === "file")
+    .map((item) => item.getAsFile())
+    .filter((file): file is File => Boolean(file))
+}
+
+function normalizePastedFile(file: File): File {
+  if (/\.[a-z0-9]+$/i.test(file.name)) return file
+  const suffix = PASTED_IMAGE_SUFFIXES[file.type]
+  if (!suffix) return file
+  return new File([file], `${file.name || "粘贴图片"}${suffix}`, { type: file.type, lastModified: Date.now() })
+}
+
+function hasDraggedFiles(event: DragEvent<HTMLElement>): boolean {
+  return Array.from(event.dataTransfer?.types ?? []).includes("Files")
 }
 
 function toolIcon(status: string) {
@@ -206,7 +259,11 @@ function MessageItem({ message, streaming, pendingQuestion, busy, runActive, ses
           </Space>
         </div> : <>
           <div className="workspace-bubble">{text}</div>
-          {attachments.length ? <AttachmentList parts={attachments} /> : null}
+          {attachments.length ? <div className="workspace-attachments">
+            <Image.PreviewGroup>
+              {attachments.map((part) => <AttachmentCard key={part.attachment.id} attachment={part.attachment} />)}
+            </Image.PreviewGroup>
+          </div> : null}
           <div className="workspace-user-actions">
             <Tooltip title="编辑并重新发送">
               <Button type="text" size="small" aria-label="编辑并重新发送" icon={<Pencil size={14} />} onClick={startEdit} disabled={busy || runActive} />
@@ -341,10 +398,12 @@ function MessageItem({ message, streaming, pendingQuestion, busy, runActive, ses
   </article>
 }
 
-export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
+export default function WorkspacePage({ user, csrfToken, onRequestLogin, sidebarCollapsed, onSidebarCollapsedChange }: {
   user: User | null
   csrfToken: string
   onRequestLogin: () => void
+  sidebarCollapsed?: boolean
+  onSidebarCollapsedChange?: (collapsed: boolean) => void
 }) {
   const location = useLocation()
   const navigate = useNavigate()
@@ -356,8 +415,14 @@ export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
   const [catalogLoading, setCatalogLoading] = useState(true)
   const catalogRequest = useRef(0)
   const [sessions, setSessions] = useState<WorkspaceSession[]>([])
+  const [localSidebarCollapsed, setLocalSidebarCollapsed] = useState(false)
+  const collapsed = sidebarCollapsed ?? localSidebarCollapsed
+  const setCollapsed = onSidebarCollapsedChange ?? setLocalSidebarCollapsed
+  const [expandedSessionGroups, setExpandedSessionGroups] = useState<string[]>([])
   const [detail, setDetail] = useState<WorkspaceDetail | null>(null)
-  const [selections, setSelections] = useState<WorkspaceSelections>(emptyWorkspaceSelections)
+  const [selections, setSelections] = useState<WorkspaceSelections>(() => (
+    user ? loadRememberedSelections(user.id) ?? emptyWorkspaceSelections() : emptyWorkspaceSelections()
+  ))
   const [draft, setDraft] = useState("")
   const [busy, setBusy] = useState(false)
   const [phase, setPhase] = useState("")
@@ -373,11 +438,15 @@ export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
   const [feedbackBusy, setFeedbackBusy] = useState<string | null>(null)
   const [pendingAttachments, setPendingAttachments] = useState<WorkspaceAttachment[]>([])
   const [uploading, setUploading] = useState(false)
+  const [dragActive, setDragActive] = useState(false)
   const [searchQuery, setSearchQuery] = useState("")
   const [searchResults, setSearchResults] = useState<WorkspaceSearchResult[]>([])
   const [searching, setSearching] = useState(false)
   const [showJump, setShowJump] = useState(false)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const dragDepth = useRef(0)
+  const canAttachRef = useRef(false)
+  const uploadAttachmentsRef = useRef<(files: FileList | File[] | null) => Promise<void>>(async () => {})
   const feedRef = useRef<HTMLDivElement | null>(null)
   const followRef = useRef(true)
   const detailRef = useRef<WorkspaceDetail | null>(null)
@@ -397,7 +466,16 @@ export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
   const modelCaps = selectedModels.find((model) => model.id === selections.model_id)?.capabilities
   const webSearchSupported = Boolean(modelCaps?.web_search)
   const chatAvailable = Boolean(catalog?.enabled && catalog?.available && selectedModels.length)
+  const canAttach = Boolean(
+    user && chatAvailable && !run && !uploading
+    && market === null && !knowledgeOpen && !trajectoryOpen && !renameTarget,
+  )
+  canAttachRef.current = canAttach
   const messages = detail?.messages ?? []
+  const sessionGroups = useMemo(() => groupTasksByCreatedAt(
+    sortSessionsByUpdated(sessions).map((session) => ({ ...session, created_at: session.updated_at || session.created_at })),
+    Date.now(),
+  ), [sessions])
   const sessionUsage = useMemo(() => aggregateSessionUsage(messages), [messages])
   const title = activeSession?.title || "新对话"
   const pendingQuestion = activeSession?.pending_question ?? null
@@ -512,7 +590,10 @@ export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
     if (!sessionId) {
       detailGeneration.current += 1
       setDetail(null)
-      setSelections((current) => ({ ...current, skill_id: null, expert_id: null }))
+      // 新建对话页恢复该账号记住的创作选项；浏览旧会话不会覆盖这份默认值。
+      const remembered = loadRememberedSelections(user.id) ?? emptyWorkspaceSelections()
+      selectionsRef.current = remembered
+      setSelections(remembered)
       return
     }
     let alive = true
@@ -526,8 +607,26 @@ export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
     // 模型清单变化（停用/切换供应商）时自动回落到默认模型，避免下拉显示旧 ID 或发送时报「所选模型已停用」。
     if (selections.model_id && selectedModels.some((model) => model.id === selections.model_id)) return
     const fallback = selectedModels[0].id
-    setSelections((current) => current.model_id === fallback ? current : { ...current, model_id: fallback })
-  }, [selectedModels, selections.model_id])
+    const next = { ...selections, model_id: fallback }
+    selectionsRef.current = next
+    setSelections(next)
+    if (user) saveRememberedSelections(user.id, next)
+  }, [selectedModels, selections, user])
+
+  // 记住的 Skill / 专家 / 参考资料若已被删除或停用，自动从选择中剔除，避免新建对话带着失效 ID 发送。
+  useEffect(() => {
+    if (!catalog) return
+    const skillId = selections.skill_id && resources.some((resource) => resource.resource_type === "skill" && resource.version_id === selections.skill_id)
+      ? selections.skill_id : null
+    const expertId = selections.expert_id && resources.some((resource) => resource.resource_type === "expert" && resource.version_id === selections.expert_id)
+      ? selections.expert_id : null
+    const knowledgeIds = selections.knowledge_ids.filter((id) => knowledge.some((library) => library.id === id))
+    if (skillId === selections.skill_id && expertId === selections.expert_id && knowledgeIds.length === selections.knowledge_ids.length) return
+    const next = { ...selections, skill_id: skillId, expert_id: expertId, knowledge_ids: knowledgeIds }
+    selectionsRef.current = next
+    setSelections(next)
+    if (user) saveRememberedSelections(user.id, next)
+  }, [catalog, resources, knowledge, selections, user])
 
   useEffect(() => {
     if (!run) return
@@ -574,6 +673,7 @@ export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
   function changeSelections(next: WorkspaceSelections) {
     setSelections(next)
     selectionsRef.current = next
+    if (user) saveRememberedSelections(user.id, next)
     const session = activeSession
     if (!session || run) return
     selectionQueue.current = selectionQueue.current.then(async () => {
@@ -622,6 +722,7 @@ export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
         selectionsRef.current = nextSelections
         setSelections(nextSelections)
       }
+      if (user) saveRememberedSelections(user.id, nextSelections)
       if (!session) {
         session = await workspaceMutate<WorkspaceSession>(csrfToken, "/sessions", { selections: nextSelections })
         // 先同步路由 ref，避免紧接着的 loadDetail 因路由尚未重渲染而丢弃结果。
@@ -674,7 +775,10 @@ export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
     setPendingAttachments([])
     setError("")
     setMobileHistory(false)
-    setSelections((current) => ({ ...current, skill_id: null, expert_id: null, knowledge_ids: [] }))
+    // 新建对话恢复上次记住的创作选项，而不是沿用刚浏览的旧会话设置。
+    const remembered = user ? loadRememberedSelections(user.id) ?? emptyWorkspaceSelections() : emptyWorkspaceSelections()
+    selectionsRef.current = remembered
+    setSelections(remembered)
     navigate(PATHS.workspace)
   }
 
@@ -802,8 +906,9 @@ export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
     }
   }
 
-  async function uploadAttachments(files: FileList | null) {
-    if (!files?.length) return
+  async function uploadAttachments(input: FileList | File[] | null) {
+    const files = input ? Array.from(input) : []
+    if (!files.length) return
     if (!user) { if (fileInputRef.current) fileInputRef.current.value = ""; onRequestLogin(); return }
     if (pendingAttachments.length + files.length > 5) {
       // 清空 input，否则用户移除附件后再次选择同一批文件不会触发 change，表现为「点了没反应」。
@@ -815,7 +920,7 @@ export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
     setError("")
     try {
       // 逐个上传并立即挂到待发送条：多个文件时若后一个失败，前面已成功的附件不会丢。
-      for (const file of Array.from(files)) {
+      for (const file of files) {
         const uploaded = await uploadWorkspaceAttachment(csrfToken, file)
         setPendingAttachments((current) => [...current, uploaded].slice(0, 5))
       }
@@ -826,6 +931,58 @@ export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
       if (fileInputRef.current) fileInputRef.current.value = ""
     }
   }
+
+  function handlePaste(event: ClipboardEvent<HTMLDivElement>) {
+    const files = clipboardFiles(event.clipboardData).map(normalizePastedFile)
+    if (!files.length) return
+    event.preventDefault()
+    if (!canAttach) return
+    void uploadAttachments(files)
+  }
+
+  function handleDragEnter(event: DragEvent<HTMLElement>) {
+    if (!hasDraggedFiles(event) || !canAttach) return
+    event.preventDefault()
+    dragDepth.current += 1
+    setDragActive(true)
+  }
+
+  function handleDragOver(event: DragEvent<HTMLElement>) {
+    if (!hasDraggedFiles(event) || !canAttach) return
+    event.preventDefault()
+    event.dataTransfer.dropEffect = "copy"
+  }
+
+  function handleDragLeave(event: DragEvent<HTMLElement>) {
+    if (!hasDraggedFiles(event)) return
+    dragDepth.current = Math.max(0, dragDepth.current - 1)
+    if (dragDepth.current === 0) setDragActive(false)
+  }
+
+  function handleDrop(event: DragEvent<HTMLElement>) {
+    if (!hasDraggedFiles(event)) return
+    event.preventDefault()
+    dragDepth.current = 0
+    setDragActive(false)
+    if (!canAttach) return
+    void uploadAttachments(event.dataTransfer.files)
+  }
+
+  uploadAttachmentsRef.current = uploadAttachments
+
+  useEffect(() => {
+    function handleDocumentPaste(event: globalThis.ClipboardEvent) {
+      if (event.defaultPrevented || !canAttachRef.current) return
+      const target = event.target as HTMLElement | null
+      if (target?.closest("input, textarea, select, [contenteditable='true'], .ant-modal-root, .ant-popover, .ant-dropdown, .ant-select-dropdown")) return
+      const files = clipboardFiles(event.clipboardData).map(normalizePastedFile)
+      if (!files.length) return
+      event.preventDefault()
+      void uploadAttachmentsRef.current(files)
+    }
+    document.addEventListener("paste", handleDocumentPaste)
+    return () => document.removeEventListener("paste", handleDocumentPaste)
+  }, [])
 
   function removeAttachment(id: string) {
     setPendingAttachments((current) => current.filter((attachment) => attachment.id !== id))
@@ -855,6 +1012,44 @@ export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
     }
   }
 
+  function renderSessionRow(session: WorkspaceSession) {
+    const updatedFull = formatFullTime(session.updated_at)
+    const snapshot = session.resource_snapshot || {}
+    const meta = [
+      session.message_sequence ? `${session.message_sequence} 条消息` : "",
+      snapshot.skill?.name ? `Skill · ${snapshot.skill.name}` : "",
+      snapshot.expert?.name ? `专家 · ${snapshot.expert.name}` : "",
+    ].filter(Boolean)
+    return <Tooltip
+      key={session.id}
+      placement="right"
+      mouseEnterDelay={0.35}
+      title={<div className="workspace-session-tooltip">
+        <strong>{session.title || "新对话"}</strong>
+        {updatedFull ? <span>最近更新 {updatedFull}</span> : null}
+        {meta.map((item) => <span key={item}>{item}</span>)}
+      </div>}
+    >
+      <div
+        className="workspace-session-row"
+        data-active={session.id === sessionId ? "true" : undefined}
+        role="button"
+        tabIndex={0}
+        onClick={() => openSession(session.id)}
+        onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") openSession(session.id) }}
+      >
+        <MessageSquareText size={15} />
+        <span className="workspace-session-text"><strong>{session.title}</strong><small>{formatSessionTime(session.updated_at)}</small></span>
+        <Dropdown menu={sessionMenu(session)} trigger={["click"]} placement="bottomRight">
+          <Button
+            type="text" size="small" className="workspace-session-more" aria-label={`${session.title} 更多操作`}
+            icon={<MoreHorizontal size={14} />} onClick={(event) => event.stopPropagation()}
+          />
+        </Dropdown>
+      </div>
+    </Tooltip>
+  }
+
   if (!user) {
     return <section className="workspace-shell workspace-guest">
       <div className="workspace-guest-card">
@@ -866,14 +1061,22 @@ export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
     </section>
   }
 
-  return <section className="workspace-shell">
+  return <section className={`workspace-shell${collapsed ? " is-sidebar-collapsed" : ""}`}>
     <aside className={`workspace-sidebar${mobileHistory ? " is-open" : ""}`}>
       <div className="workspace-sidebar-head">
         <div className="workspace-brand">
           <span className="workspace-brand-mark"><Sparkles size={17} /></span>
           <div><strong>创作空间</strong><small>自由创作 · 专家 · Skill</small></div>
         </div>
-        <Tooltip title="新建对话"><Button type="text" aria-label="新建对话" icon={<Plus size={17} />} onClick={startNew} disabled={Boolean(run)} /></Tooltip>
+        <Tooltip title="收起对话栏">
+          <Button
+            type="text" className="workspace-sidebar-collapse" aria-label="收起对话栏" aria-expanded={!collapsed}
+            icon={<PanelLeftClose size={16} />} onClick={() => setCollapsed(true)}
+          />
+        </Tooltip>
+      </div>
+      <div className="workspace-sidebar-new">
+        <Button className="workspace-new-chat" block icon={<Pencil size={15} />} onClick={startNew} disabled={Boolean(run)}>新建对话</Button>
       </div>
       <button type="button" className="workspace-tools-entry" onClick={() => setMarket("skill")}>
         <span><Wand2 size={15} />创作工具与 Skill</span>
@@ -885,7 +1088,7 @@ export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
         prefix={<Search size={13} />}
         placeholder="搜索对话"
         value={searchQuery}
-        onChange={(event) => setSearchQuery(event.target.value)}
+        onChange={(event) => { setSearchQuery(event.target.value); setExpandedSessionGroups([]) }}
       />
       <div className="workspace-sidebar-scroll">
         {searchQuery.trim() ? <>
@@ -900,24 +1103,19 @@ export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
           {!searching && !searchResults.length && <p className="workspace-sidebar-empty">没有匹配的对话</p>}
         </> : <>
           <div className="workspace-sidebar-label"><span>历史对话</span><span>{sessions.length}</span></div>
-          {sortSessionsByUpdated(sessions).map((session) => <div
-            className="workspace-session-row"
-            data-active={session.id === sessionId ? "true" : undefined}
-            key={session.id}
-            role="button"
-            tabIndex={0}
-            onClick={() => openSession(session.id)}
-            onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") openSession(session.id) }}
-          >
-            <MessageSquareText size={15} />
-            <span className="workspace-session-text"><strong>{session.title}</strong><small>{formatSessionTime(session.updated_at)}</small></span>
-            <Dropdown menu={sessionMenu(session)} trigger={["click"]} placement="bottomRight">
-              <Button
-                type="text" size="small" className="workspace-session-more" aria-label={`${session.title} 更多操作`}
-                icon={<MoreHorizontal size={14} />} onClick={(event) => event.stopPropagation()}
-              />
-            </Dropdown>
-          </div>)}
+          {sessionGroups.map((group) => {
+            const expanded = expandedSessionGroups.includes(group.key)
+            const visibleSessions = expanded ? group.tasks : group.tasks.slice(0, SESSION_GROUP_PREVIEW)
+            const hiddenCount = group.tasks.length - SESSION_GROUP_PREVIEW
+            return <div className="workspace-session-group" key={group.key}>
+              <div className="workspace-sidebar-label workspace-session-group-label"><span>{group.label}</span><span>{group.tasks.length}</span></div>
+              {visibleSessions.map(renderSessionRow)}
+              {hiddenCount > 0 ? <button
+                type="button" aria-expanded={expanded} className="workspace-session-toggle"
+                onClick={() => setExpandedSessionGroups((current) => expanded ? current.filter((key) => key !== group.key) : [...current, group.key])}
+              ><ChevronDown size={13} />{expanded ? "收起" : `显示其余 ${hiddenCount} 项`}</button> : null}
+            </div>
+          })}
           {!sessions.length && <p className="workspace-sidebar-empty">还没有历史对话<br />从右侧开始第一次创作</p>}
         </>}
       </div>
@@ -928,9 +1126,18 @@ export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
 
     {mobileHistory && <button type="button" className="workspace-sidebar-mask" aria-label="关闭历史对话" onClick={() => setMobileHistory(false)} />}
 
-    <section className="workspace-main">
+    <section
+      className={`workspace-main${dragActive ? " is-dragging" : ""}`}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
       <header className="workspace-topbar">
         <div className="workspace-topbar-left">
+          {collapsed ? <Tooltip title="展开对话栏" placement="bottom">
+            <Button type="text" className="workspace-sidebar-reopen" aria-label="展开对话栏" icon={<PanelLeftOpen size={17} />} onClick={() => setCollapsed(false)} />
+          </Tooltip> : null}
           <Button type="text" className="workspace-history-toggle" aria-label="历史对话" icon={<MessageSquareText size={17} />} onClick={() => setMobileHistory((value) => !value)} />
           <div className="workspace-title">
             <strong>{title}</strong>
@@ -1016,19 +1223,13 @@ export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
       {error && <Alert className="workspace-error" type="error" showIcon closable title={error} onClose={() => setError("")} />}
 
       <div className="workspace-composer-shell">
-        <div className="workspace-composer">
+        <div className="workspace-composer" onPaste={handlePaste}>
           <input
             ref={fileInputRef} type="file" hidden multiple
             accept=".txt,.md,.markdown,.json,.csv,.docx,.pdf,image/*"
             onChange={(event) => void uploadAttachments(event.target.files)}
           />
-          {pendingAttachments.length ? <div className="workspace-pending-attachments">
-            {pendingAttachments.map((attachment) => <span className="workspace-pending-attachment" key={attachment.id}>
-              {attachment.kind === "image" ? <ImageIcon size={13} /> : <FileText size={13} />}
-              <span><strong>{attachment.name}</strong><small>{formatBytes(attachment.size)}</small></span>
-              <button type="button" aria-label={`移除 ${attachment.name}`} onClick={() => removeAttachment(attachment.id)}><X size={12} /></button>
-            </span>)}
-          </div> : null}
+          <AttachmentRail items={pendingAttachments} onRemove={removeAttachment} />
           <Input.TextArea
             value={draft}
             onChange={(event) => setDraft(event.target.value)}
@@ -1111,8 +1312,15 @@ export default function WorkspacePage({ user, csrfToken, onRequestLogin }: {
             />}
           </div>
         </div>
-        <p className="workspace-composer-hint">Enter 发送，Shift+Enter 换行 · 回复可导出为 Markdown</p>
+        <p className="workspace-composer-hint">Enter 发送，Shift+Enter 换行 · 支持拖拽或粘贴附件 · 回复可导出为 Markdown</p>
       </div>
+      {dragActive ? <div className="workspace-drop-overlay" aria-hidden="true">
+        <div className="workspace-drop-card">
+          <Paperclip size={20} />
+          <strong>松开即可添加附件</strong>
+          <small>支持文本、Markdown、DOCX、PDF 和图片，单个最大 20MB</small>
+        </div>
+      </div> : null}
     </section>
 
     <WorkspaceResourceMarket

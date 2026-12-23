@@ -43,7 +43,8 @@ class RunState:
         self.steps = 0
         self.tool_calls = 0
         self.started_at = time.monotonic()
-        self.max_steps = max_steps if max_steps is not None else _env_int("ZLY_AI_VIDEO_STUDIO_ASSISTANT_MAX_STEPS", 6)
+        # 模型按需读取 Skill 参考文件时往往一次只取一个文件，默认步数需覆盖多文件技能。
+        self.max_steps = max_steps if max_steps is not None else _env_int("ZLY_AI_VIDEO_STUDIO_ASSISTANT_MAX_STEPS", 14)
         self.max_tool_calls = max_tool_calls if max_tool_calls is not None else _env_int("ZLY_AI_VIDEO_STUDIO_ASSISTANT_MAX_TOOL_CALLS", 12)
         self.max_seconds = max_seconds if max_seconds is not None else _env_int("ZLY_AI_VIDEO_STUDIO_ASSISTANT_MAX_SECONDS", 600)
 

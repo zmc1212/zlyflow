@@ -28,9 +28,9 @@ MAX_FRONTMATTER_CHARS = 100_000
 MAX_INSTRUCTIONS_CHARS = 100_000
 TEXT_SUFFIXES = {
     ".md", ".markdown", ".txt", ".json", ".yaml", ".yml", ".csv", ".tsv", ".xml",
-    ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".vue", ".sh", ".ps1",
-    ".bat", ".cmd", ".html", ".htm", ".css", ".scss", ".less", ".sql", ".toml",
-    ".ini", ".cfg", ".conf", ".env", ".svg", ".rst", ".tex",
+    ".owl", ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".vue", ".sh",
+    ".ps1", ".bat", ".cmd", ".html", ".htm", ".css", ".scss", ".less", ".sql",
+    ".toml", ".ini", ".cfg", ".conf", ".env", ".svg", ".rst", ".tex",
 }
 TEXT_FILENAMES = {"license", "licence", "dockerfile", "makefile", "readme", "changelog", "notice"}
 IGNORED_NAMES = {".ds_store", "thumbs.db", "desktop.ini"}

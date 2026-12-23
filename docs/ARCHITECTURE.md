@@ -1,5 +1,56 @@
 # ZLY AI Video Studio 架构快照
 
+## 2026-12-23 创作空间：记住上次创作选项
+
+- 变更原因：创作空间输入卡下方的 Skill、专家、参考资料、模型、联网选择每次新建对话都会被清空或回到默认值，用户需要反复重选；现默认按账号记住上次选择。
+- 实现：`frontend/src/workspace/WorkspacePage.tsx` 新增 `loadRememberedSelections` / `saveRememberedSelections`，按账号写入 `localStorage` 的 `zly-workspace-selections:<user.id>`（保存 `skill_id / expert_id / knowledge_ids / model_id / web_search`）；初始状态、新建对话（`startNew`）及无会话路由均从该记录恢复。用户主动修改（`changeSelections`）、发送消息、模型回落时写入记录；仅浏览旧会话不会覆盖默认值。资源目录加载后会校验记录中的 Skill / 专家 / 参考资料是否仍存在，失效项自动剔除并回写。
+- 受影响文件：`frontend/src/workspace/WorkspacePage.tsx`、`docs/ARCHITECTURE.md`、`功能说明与扩展指南.md`、`README.md`。
+- 兼容性：仅前端本地偏好，后端接口、会话自身的 `selections` 存档与计费不变；不同账号互不影响；浏览器禁用本地存储时自动降级为不记忆。
+- 验证：`pnpm --dir frontend test`（171 文件 / 1,227 项通过）、`tsc -b` 通过；5173 桌面端 Chrome 实测：选择 Skill `knowledge-extraction`、模型 `deepseek-v4.1-flash-1214`、开启联网后刷新页面全部恢复；打开历史会话再点「新建对话」仍保持这三项；手动写入失效 `skill_id` 后刷新会自动清除该 Skill 并保留模型与联网设置，无 pageerror。
+- 回滚：还原 `frontend/src/workspace/WorkspacePage.tsx` 即可；已写入的 `localStorage` 键不影响旧代码。
+
+## 2026-12-23 创作空间：侧栏新建对话、收起、懒加载与悬浮详情
+
+- 变更原因：创作空间侧栏的「新建对话」此前只是标题行右侧的「+」图标，与生成页任务栏的「新对话」独立成排样式不一致，也不支持收起、列表懒加载与悬浮详情。
+- 侧栏布局：`WorkspacePage` 头部右侧改为「收起对话栏」按钮（`PanelLeftClose`，`aria-expanded`）；「新建对话」移出头部，作为独立一行的全宽按钮（`Pencil` 图标、36px 高、圆角描边，样式对齐生成页任务栏的「新对话」，回复运行中禁用）。颜色仍取 `--studio-*` 语义变量，浅/暗双主题自动适配。
+- 收起与展开：`App.tsx` 新增 `workspaceSidebarCollapsed` 状态并传入 `WorkspacePage`；桌面端（≥901px）收起时侧栏以 240ms 过渡滑出、主区自动铺满。≥1280px 在 76px 图标栏中显示「展开对话栏」按钮（复用 `.studio-task-rail-reopen`，与生成页一致）；901–1279px 图标栏隐藏时在对话顶栏左侧显示 36×36 展开按钮；≤900px 继续使用顶部历史对话抽屉，不显示收起按钮。
+- 懒加载与分组：会话按最近更新时间复用 `groupTasksByCreatedAt` 分为今天 / 昨天 / 过去 7 天 / 更早，每组先渲染 5 条，超出部分显示「显示其余 N 项 / 收起」按需展开（与生成页任务栏 `TASK_GROUP_PREVIEW` 一致）；搜索时展示全部匹配结果并重置分组展开状态。
+- 悬浮详情：每条会话行包 Ant Design `Tooltip`（`placement="right"`、`mouseEnterDelay=0.35`），显示完整标题、最近更新完整时间、消息条数与所选 Skill / 专家名称；行内保留相对时间与更多操作菜单。
+- 受影响文件：`frontend/src/App.tsx`、`frontend/src/workspace/WorkspacePage.tsx`、`frontend/src/workspace/workspace.css`、`docs/ARCHITECTURE.md`、`功能说明与扩展指南.md`、`README.md`。
+- 兼容性：仅前端交互与样式变更；会话接口、数据库、消息结构、计费与权限不变；会话列表接口仍一次返回最近会话，懒加载为前端分组按需渲染。
+- 验证：`pnpm --dir frontend exec tsc -b` 通过；`pnpm --dir frontend test`（171 文件 / 1,227 项通过）；5173 桌面端无头 Chrome 实测：新建对话独立成排（36px 高、272px 侧栏内 247px 宽）、1440px 收起后图标栏出现展开按钮并可恢复、1100px 收起后顶栏出现 36×36 展开按钮、12 条模拟会话初始渲染 5 条并可展开「显示其余 7 项」、真实与模拟会话行悬浮均显示标题 / 最近更新 / 消息数 / Skill·专家详情，浅暗双主题正常、无 pageerror。
+- 回滚：还原上述前端文件即可；无数据迁移。
+
+## 2026-12-23 创作空间：生成文件卡片与直接下载
+
+- 变更原因：助手在对话里输出 CSV / JSON 等文件内容时，此前要么整段展开源码、要么只有「复制」，用户需要手动新建文件粘贴保存；现改为像 Codex 一样在对话中直接显示文件卡片，点击即可下载。
+- 交互：`frontend/src/workspace/MarkdownContent.tsx` 的 `CodeBlock` 对文件类代码块（`csv/tsv/json/jsonl/xml/owl/yaml/yml/sql/md/html/txt`，或代码块紧邻上一段说明文字中提到了文件名）渲染为 `.workspace-file-card` 文件卡：文件图标 + 扩展名角标 + 文件名 + 类型/大小 + 下载按钮，整卡点击即下载，不再直接展开源码；普通代码块与 Mermaid 仍保留源码视图及头部「下载 / 复制」按钮。下载复用 `chat/clipboard.ts` 的 `downloadTextFile`，按语言映射扩展名与 MIME，CSV/TSV 加 UTF-8 BOM 便于 Excel 打开；文件名由 `filenameNearBlock` 只从代码块紧邻上一段说明文字中提取（如「文件一：suzhou_kesi_triples.csv」），取不到时回退 `导出.<ext>`。
+- 受影响文件：`frontend/src/workspace/{MarkdownContent.tsx,workspace.css}`、`docs/ARCHITECTURE.md`、`功能说明与扩展指南.md`、`README.md`。
+- 兼容性：仅前端渲染增强，后端、消息结构与普通代码块复制按钮不变；表格卡片原有的下载 CSV 保持不变。
+- 验证：`pnpm --dir frontend test`（171 文件 / 1,227 项通过）、`tsc -b` 通过；5173 桌面端 Chrome 打开真实会话「请抽取该非遗的核心知识」，CSV / JSON 代码块显示为 4 张文件卡（两次助手回复各含一份 CSV 与 JSON），点击下载为 `suzhou_kesi_triples.csv`（28,179 字节、带 BOM）与 `suzhou_kesi_triples.json`（23,847 / 26,430 字节），流程文本代码块保持源码展示，无 pageerror。
+- 回滚：还原上述前端文件即可；无数据迁移。
+
+## 2026-12-23 创作空间：附件拖拽、粘贴与图片预览
+
+- 变更原因：创作空间对话输入卡此前只能点击「附件」按钮选文件，不支持把文件/截图直接拖入或粘贴到对话框，图片附件也没有缩略回显与点击放大，落后于生成页等已有交互及 DeepSeek Harness 的对话体验。
+- 交互：创作空间主区（`.workspace-main`）接收拖拽文件，拖入时显示「松开即可添加附件」遮罩；输入卡 `onPaste` 与文档级 `paste` 兜底读取 `clipboardData.files/items`，纯文本粘贴保持原行为；粘贴的图片若无扩展名按 MIME 补 `.png/.jpg/.webp/.gif/.bmp`；上传成功后进入待发送附件条，图片显示缩略图，点击打开 Ant Design `Image` 预览（缩放/旋转）。弹窗、抽屉打开、生成中或上传中时禁用拖拽/粘贴。
+- 组件复用：`frontend/src/chat/attachments.tsx` + `.css` 的 `AttachmentRail` / `AttachmentCard` 图片缩略图升级为 Ant Design `Image` 预览（待发条 32px、消息卡 72px，悬停显示放大入口），创作空间移除自带的 `AttachmentList` 与 `.workspace-attachment*` / `.workspace-pending-attachment*` 样式，改用公共组件；导演台与画布助手共用同一组件，图片附件同步获得点击放大。
+- 受影响文件：`frontend/src/workspace/{WorkspacePage.tsx,workspace.css}`、`frontend/src/chat/{attachments.tsx,attachments.css}`、`docs/ARCHITECTURE.md`、`功能说明与扩展指南.md`、`README.md`。
+- 兼容性：仅前端交互与样式变更，后端附件接口、消息结构、数据库与权限不变；文本附件卡片仍为下载/打开链接；未登录、对话不可用或运行中时忽略拖拽/粘贴。
+- 验证：`pnpm --dir frontend test`（171 文件 / 1,227 项通过）、`pnpm --dir frontend exec tsc -b` 通过；5173 桌面端无头 Chrome 实测拖入显示遮罩、松开上传并回显缩略图、点击缩略图打开放大预览、输入框粘贴图片追加第二张缩略图、发送后消息内图片卡片可再次点击放大，无 pageerror（自动创建的测试会话已删除）。
+- 回滚：还原上述前端文件即可；无数据迁移。
+
+## 2026-12-23 创作空间：Skill 参考资料读取与步骤预算修复
+
+- 变更原因：实测 `knowledge-extraction` 技能（`references/非遗本体.owl`、`SKILL.md` 等）在创作空间对话中报「所选 Skill 没有这个参考文件：references/非遗本体.owl」「所选 Skill 没有这个参考文件：SKILL.md」，模型反复重试后在 6 步预算处报「本轮步骤过多，请缩小问题或分阶段继续」。
+- 文本参考识别：`backend/app/workspace_assistant/skill_package.py` 的 `TEXT_SUFFIXES` 增加 `.owl`，OWL/RDF-XML 本体文件按文本进入 `references`，文件清单标记为 `kind: text`（此前被当二进制忽略）。
+- 参考资料读取：`backend/app/workspace_assistant/service.py` 的 `_tool_skill_reference` 在请求 `SKILL.md` 时返回已注入的 `instructions`；对修复前导入、快照中缺 `.owl` 的旧资源按需从 `package_path` 压缩包补读文本文件（`is_text` + `decode_text`，受 512KB 单文件上限约束）；未命中时错误信息列出可用参考文件并提示空列表不要重试；`load_skill_reference` 输出上限由 30,000 字提升到 80,000 字，61KB 本体可一次完整读取。
+- 步骤预算：`backend/app/conversation_runtime/state.py` 的 `RunState` 默认 `max_steps` 由 6 提升到 14（`ZLY_AI_VIDEO_STUDIO_ASSISTANT_MAX_STEPS` 仍可覆盖；`max_tool_calls=12`、`max_seconds=600` 不变）；`backend/app/workspace_assistant/protocol.py` 在系统提示与工具说明中提示模型同一轮并行读取多个参考文件。`RunState` 目前仅创作空间使用，导演台与画布助手不受影响。
+- 受影响文件：`backend/app/workspace_assistant/{skill_package,service,protocol}.py`、`backend/app/conversation_runtime/state.py`、`backend/tests/test_workspace_assistant.py`、`docs/ARCHITECTURE.md`、`功能说明与扩展指南.md`、`README.md`。
+- 兼容性：接口、SSE 事件、数据库表结构与资源快照格式不变；旧版本已导入的 Skill 无需重新导入即可读取 `.owl`；新导入的资源 `references` 会直接包含 `.owl`；环境变量仍可覆盖预算。
+- 验证：`python -X utf8 -m pytest backend/tests/test_workspace_assistant.py -q`（36 passed）；四组助手测试 213 passed；用真实目录 `G:\workspace\大足\knowledge-extraction_1\knowledge-extraction_1` 模拟 10 次参考读取（新导入与旧资源快照）全部 succeeded；重启本地 7865 后用 `deepseek-v4.1-flash-1017`、`deepseek-v4.1-flash-1214` 各跑一轮「请抽取该非遗的核心知识」，工具全部 succeeded、无 error，分别在 24.2s / 20.2s 完成并输出抽取结果。
+- 回滚：还原上述文件即可；无数据迁移，已导入资源无需回滚。
+
 ## 2026-12-16 DeepSeek Harness 客户端二次开发（dsh-client）
 
 - 变更原因：需要一个以 DeepSeek Harness 对话模式为核心界面的独立客户端，并把工作台图片生成、视频生成等能力以 MCP 接入对话；客户端只借用 DSH 外壳，账号体系复用工作台已有账号，大模型调用走工作台自建接口，不再需要 DeepSeek 官方账号登录或填写官方 API Key。工作台内原有 DSH 插件（`dsh-plugins/zly-studio`）保持不变。
