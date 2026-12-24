@@ -1,5 +1,14 @@
 # ZLY AI Video Studio 架构快照
 
+## 2026-12-24 创作空间 Skill 参考资料预读与回复收尾
+
+- 非遗知识抽取时，模型可以读到本体，但会继续遍历 Skill 支持文件并委派子任务。工具预算用完后，运行直接报错，无法交付已读取资料的抽取结果。
+- `backend/app/workspace_assistant/skill_package.py` 为对话提供推荐参考路径。创建模型上下文时只发送资源名称、说明、正文及推荐路径。`service.py` 对本轮文本附件预读 Skill 正文点名的前四份参考资料，按剩余上下文预算纳入完整内容，并在消息和运行轨迹记录已读路径。已预读或已请求的同一路径复用本轮结果。
+- `service.py` 在工具批次内执行剩余名额内的调用，为原生工具消息补齐未执行调用的结果。工具耗尽、步数到达最后一轮或请求整批重复资料时，`protocol.py` 提示模型直接整理现有资料。原生模式只保留提问和引用，JSON 回退的收尾轮也跳过执行型工具。
+- 现有 Skill 可直接使用。旧导入记录可以通过保存的包清单和 ZIP 读取本体。需要审阅包内文件时，可按具体路径读取。创作空间沿用原消息和 SSE 事件字段。
+- 验证命令为 `python -X utf8 -m pytest backend/tests/test_workspace_tool_budget.py backend/tests/test_workspace_assistant.py backend/tests/test_conversation_runtime.py -q`。在隔离的 SQLite 环境用 `deepseek-v4.1-flash-1214` 和实际附件执行原提示词，12.2 秒完成，预读抽取规则、实体映射规则和本体，一次模型请求用量 33,522 tokens，最终正文包含证据和待审核项。
+- 回滚时还原 `backend/app/workspace_assistant/{skill_package,service,protocol}.py`、`backend/tests/test_workspace_tool_budget.py`、`.gitignore` 和三份对应文档，按既有流程发布还原后的版本。
+
 ## 2026-12-23 创作空间：对话内 GRS 生图工具
 
 - 变更原因：创作空间对话此前只能输出文字与文件，不能像 Codex Imagegen 那样由大模型根据用户自然语言需求直接生成图片；现接入平台已有的 GRS 生图能力，作为原生 function calling 工具由模型自行调用，不新增手动生图表单或参数 UI。

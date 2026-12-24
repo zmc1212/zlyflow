@@ -155,6 +155,7 @@ docs/导演台设计图/
 !docs/design-ref-director/home-workspace-20261025/
 submit_*.py
 backend/tests/test_*.py
+!backend/tests/test_workspace_tool_budget.py
 !backend/tests/test_dsh_gateway.py
 !backend/tests/test_provider_limits.py
 !backend/tests/test_provider_video_capacity.py

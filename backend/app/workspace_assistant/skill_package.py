@@ -273,6 +273,26 @@ def _build_analysis(entry_path: str, package: list[tuple[str, bytes]]) -> tuple[
     return references, manifest
 
 
+def runtime_reference_paths(skill: dict) -> list[str]:
+    """List references to suggest in chat. The full package stays available by path."""
+    paths = dict.fromkeys(skill.get("references") or {})
+    for item in skill.get("package_files") or []:
+        if not isinstance(item, dict):
+            continue
+        path = item.get("path")
+        if (isinstance(path, str) and path and item.get("kind") != "entry" and is_text(path)
+                and (item.get("size") or 0) <= MAX_SINGLE_TEXT):
+            # An older manifest may label an OWL file as binary. The ZIP reader still supports it.
+            paths.setdefault(path)
+    references = []
+    for path in paths:
+        parts = PurePosixPath(path).parts
+        if (parts and parts[0].casefold() not in {"scripts", "tests", "agents", "assets"}
+                and parts[-1].casefold() not in {"skill.md", "agents.md"}):
+            references.append(path)
+    return references
+
+
 def parse_package(entries: list[tuple[str, bytes]]) -> dict:
     entry_path, package, ignored = normalize_entries(entries)
     entry_data = next((data for path, data in package if path == entry_path), b"")
