@@ -55,6 +55,15 @@ if defined ZLY_AI_VIDEO_STUDIO_SSL_CERTFILE (
 )
 
 where pnpm >nul 2>nul || goto :pnpm_not_found
+if /i not "%ZLY_WORKSPACE_ENGINE%"=="legacy" if not exist "backend\workspace_dsh\node_modules\@deepseek-ai\dsh-subagent-spawn-in-process\package.json" (
+    echo Installing workspace DeepSeek Harness runtime...
+    call npm ci --prefix backend\workspace_dsh --ignore-scripts --omit=dev --no-audit --no-fund
+    if errorlevel 1 (
+        echo Workspace runtime installation failed. Check npm connectivity or set ZLY_WORKSPACE_ENGINE=legacy.
+        pause
+        exit /b 1
+    )
+)
 
 call :ensure_lan_firewall
 if errorlevel 1 (

@@ -3359,3 +3359,11 @@ H3 Director 加速版「一键生成视频」仍一次出整集成片。镜头�
 创作空间会按照任务类型安排工具。单份附件默认由主对话分析，多份长附件会给每份材料保留空间并标明节选。遇到重复检索或预算紧张时，助手会优先汇总现有证据。点击重试可以复用同一会话及相同资源版本下已完成的工具结果。重试不会自动发起生图，确需重新生成时请单独发送新请求。
 
 验证可运行 `python -m pytest backend/tests/test_workspace_tool_budget.py -q` 和 `pnpm --dir frontend build`。回滚时撤销本次提交并重启后端，无需迁移数据。
+
+## 2026-12-24 网页创作空间默认使用 DeepSeek Harness
+
+创作空间默认在服务端运行 DeepSeek Harness 0.3.0-rc.2。网页入口、登录、对话历史和附件上传方式不变。长对话自动生成摘要并保留近期消息，Skill 按当前会话的选择加载。子任务使用独立上下文。用户首行明确要求生图时才开放相应工具，默认一张。意图识别使用语言规则，可能误判。格式修复和中断重试不自动提交生图。
+
+服务端使用 Node.js 24，首次安装执行 `npm ci --prefix backend/workspace_dsh --ignore-scripts --omit=dev`。Windows 的 `启动本地视频工作台.bat` 会检查 DSH 依赖，Docker 镜像按锁文件安装。浏览器无需安装客户端。后端环境变量 `ZLY_WORKSPACE_ENGINE` 默认值为 `dsh`。如需回滚，将其改为 `legacy` 后重启后端。可选的 `auto` 只允许在首次模型请求前启动失败时回退。
+
+验证可运行 `python -m pytest backend/tests/test_workspace_tool_budget.py -q`、`pnpm --dir frontend build` 和 `docker compose config --quiet`。网页验收使用《苏州缂丝织造技艺.txt》与「请抽取该非遗的核心知识」，模型 deepseek-v4.1-flash-1214 一次请求返回带原文证据的抽取结果。

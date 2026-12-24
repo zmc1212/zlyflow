@@ -27,6 +27,13 @@ COPY frontend frontend
 RUN pnpm --filter zly-ai-video-studio-webui build:docker
 
 
+FROM node:24-bookworm-slim AS workspace-dsh
+WORKDIR /runtime
+COPY backend/workspace_dsh/package*.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+COPY backend/workspace_dsh/*.mjs ./
+RUN node --check worker.mjs && node --check native.mjs
+
 FROM python:3.11-slim-bookworm AS runtime
 
 ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
@@ -54,6 +61,10 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     && chown -R zlyai:zlyai /var/lib/zly-ai-video-studio /app/results
 
 COPY backend backend
+COPY --from=workspace-dsh /usr/local/bin/node /usr/local/bin/node
+COPY --from=workspace-dsh /runtime/node_modules backend/workspace_dsh/node_modules
+RUN printf '%s\n' '{"kind":"start","prompt":"health","schemas":[]}' '{"kind":"reply","text":"ready","calls":[],"tools":[]}' \
+    | node backend/workspace_dsh/worker.mjs | grep -q '"kind":"done"'
 COPY local_video_studio.py local_video_studio.py
 COPY docs docs
 COPY sql sql

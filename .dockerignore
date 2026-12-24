@@ -10,6 +10,7 @@ backend/.env
 backend/.env.*
 .venv/
 node_modules/
+backend/workspace_dsh/node_modules/
 frontend/node_modules/
 frontend/dist/
 desktop/

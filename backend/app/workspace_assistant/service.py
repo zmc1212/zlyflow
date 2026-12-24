@@ -45,6 +45,7 @@ from ..enterprise_service import EnterpriseModelForbiddenError
 from ..llm_client import LlmError, LlmRateLimitError, LlmTemporaryError
 from ..storage import CreditInsufficientError
 from .builtins import BUILTINS, EXPERTS, KNOWLEDGE
+from .engine import WorkspaceLoop
 from .policy import HINTS, RunPolicy, call_key
 from .protocol import (
     ASSISTANT_RESPONSE_SCHEMA,
@@ -1118,6 +1119,7 @@ class WorkspaceAssistantService:
     def run(self, owner: str, run_id: str):
         parts, sources, usage_total, search_results = [], {}, {}, []
         state = RunState()
+        engine = WorkspaceLoop()
         checkpoint: Checkpoint | None = None
         try:
             run = self.repo.get(owner, run_id, RUN)
@@ -1167,7 +1169,46 @@ class WorkspaceAssistantService:
 
             checkpoint = self.compactor.latest(owner, session["id"])
             threshold = max(4_000, int(self.assembler.budget_tokens * 0.55))
-            if len(history) > self.compactor.keep_recent + 2:
+            cutoff = checkpoint.covered_sequence if checkpoint else 0
+            projected = [{
+                "id": m["id"], "role": m["role"], "content": self._model_history_content(m),
+                "sequence": int(m.get("sequence") or 0),
+            } for m in history if int(m.get("sequence") or 0) > cutoff
+                and m["id"] not in {run["message_id"], user_message["id"]}]
+            current = {"id": user_message["id"], "role": "user",
+                       "content": self._model_history_content(user_message), "sequence": user_message["sequence"]}
+            selected = context["resources"].get("skill")
+            compact_usage = {}
+
+            def summarize(messages):
+                self._check(owner, run_id)
+                self._phase(owner, run, state, "compacting")
+                text, usage = self._native_completion(run, messages)
+                compact_usage.update(usage)
+                self._merge_usage(usage_total, usage)
+                policy.account(usage_total)
+                return text
+
+            engine.start(current["content"], state={
+                "skill": selected, "history": projected, "summary": checkpoint.summary if checkpoint else "",
+                "threshold": threshold, "keep": self.compactor.keep_recent,
+                "hasText": any(p.get("type") == "attachment" and p.get("text") for p in task.get("parts", [])),
+            }, complete=summarize)
+            native_skill = engine.context.get("skill")
+            self._trace(owner, session["id"], run_id, "engine_started", {
+                "engine": engine.name, "skill": (native_skill or {}).get("name"),
+                "restored_messages": len(engine.context.get("history", [])),
+            })
+            if engine.name == "dsh":
+                if native_skill:
+                    selected.update(instructions=native_skill["instructions"], references=native_skill["paths"])
+                projected = engine.context["history"]
+                payload = engine.context.get("checkpoint")
+                if payload:
+                    event = self.trace.append(owner, session["id"], run_id, "compaction",
+                                              {**payload, "usage": compact_usage})
+                    checkpoint = Checkpoint.from_payload(payload, event["seq"])
+            elif len(history) > self.compactor.keep_recent + 2:
                 self._phase(owner, run, state, "compacting")
                 next_checkpoint, compaction = self.compactor.maybe_compact(
                     owner, run, history, checkpoint, threshold_tokens=threshold,
@@ -1181,21 +1222,13 @@ class WorkspaceAssistantService:
 
             self._phase(owner, run, state, "calling_model")
             cutoff = checkpoint.covered_sequence if checkpoint else 0
-            history_after = [
-                message for message in history
-                if int(message.get("sequence") or 0) > cutoff and message["id"] != run["message_id"]
-            ]
+            history_after = [m for m in projected if m["sequence"] > cutoff] + [current]
             answered = (run.get("request_context") or {}).get("answered_question")
             bundle = self.assembler.build(
                 system_prompt=NATIVE_SYSTEM_PROMPT if native_active else SYSTEM_PROMPT,
                 selection_context=context,
                 checkpoint=checkpoint.to_payload() if checkpoint else None,
-                history=[{
-                    "id": message["id"],
-                    "role": message["role"],
-                    "content": self._model_history_content(message),
-                    "sequence": int(message.get("sequence") or 0),
-                } for message in history_after],
+                history=history_after,
                 knowledge=citations,
                 answered=answered if isinstance(answered, dict) else None,
                 web_search=enable_search,
@@ -1217,7 +1250,7 @@ class WorkspaceAssistantService:
                 owner, run, task,
                 [path for path in context["resources"].get("skill", {}).get("references", [])
                  if call_key("load_skill_reference", {"path": path}) not in policy.seen],
-                remaining,
+                remaining, planned=native_skill.get("prefetch") if native_skill else None,
             )
             if prefetched_paths:
                 messages.append({"role": "user", "content": reference_context})
@@ -1237,7 +1270,7 @@ class WorkspaceAssistantService:
             requested_references = set(prefetched_paths)
             repeated_only = False
 
-            for step in range(state.max_steps):
+            for step in engine.steps(state.max_steps):
                 self._check(owner, run_id)
                 state.check_time()
                 state.next_step()
@@ -1247,7 +1280,8 @@ class WorkspaceAssistantService:
                     "step": step, "mode": policy.mode, "pressure": round(pressure, 3),
                     "restored": len(restored), "stale": policy.stale, "final": final_answer,
                 })
-                if final_answer or pressure >= .6:
+                reminder = bool(engine.pending and engine.pending.get("reminder"))
+                if final_answer or pressure >= .6 or reminder:
                     hint = FINAL_RESPONSE_PROMPT if final_answer else "预算有限，仅补充必要证据，尽快交付。"
                     instruction = {"role": "user", "content": hint}
                     messages.append(instruction)
@@ -1279,10 +1313,13 @@ class WorkspaceAssistantService:
                         self._persist_parts(owner, run, parts)
                         self.repo.emit(owner, run_id, "text", {"index": text_index, "text": preview}, kind=RUN)  # noqa: B023
 
+                visible = FINAL_RESPONSE_TOOLS if final_answer else policy.available_tools(ASSISTANT_TOOLS, pressure)
+                visible = engine.visible_tools(visible)
+                allowed = {item["function"]["name"] for item in visible}
                 turn = self._call_with_retry(
                     owner, run_id, messages, native_messages, run, on_chunk,
                     caps=caps, native=native_active, enable_search=enable_search and not final_answer,
-                    tools=FINAL_RESPONSE_TOOLS if final_answer else policy.available_tools(ASSISTANT_TOOLS, pressure),
+                    tools=visible,
                 )
                 raw = turn["raw"]
                 self._merge_usage(usage_total, turn.get("usage"))
@@ -1314,6 +1351,7 @@ class WorkspaceAssistantService:
                         "step": step, "error": str(error)[:2_000], "raw_preview": clip_text(raw, 2_000)[0],
                     })
                     self.repo.emit(owner, run_id, "status", {"label": "正在整理可读的回复"}, kind=RUN)
+                    allowed.intersection_update({"knowledge_search", "knowledge_read", "load_skill_reference"})
                     instruction = ("上一条输出未通过校验，请修复 JSON 格式和字段。只允许返回 question、纯文本或只读工具"
                                    "（knowledge_search、knowledge_read、load_skill_reference），不要新增大段重复内容。")
                     messages.extend([{"role": "assistant", "content": raw[:160000]},
@@ -1346,11 +1384,15 @@ class WorkspaceAssistantService:
                 if tool_calls:
                     self._phase(owner, run, state, "executing_tools")
                 executed_before = state.tool_calls
-                for tool in tool_calls:
+                for tool, permitted in engine.dispatch(envelope.text or ("提问" if envelope.question else ""),
+                                                       tool_calls, allowed, tool_results):
                     self._check(owner, run_id)
                     path = _skill_reference_path(tool.arguments) if tool.name == "load_skill_reference" else ""
                     if state.tool_calls >= state.max_tool_calls:
                         tool_results.append({"tool": tool.name, "result": dumps({"error": "本轮工具预算已用完。"})})
+                        continue
+                    if not permitted:
+                        tool_results.append({"tool": tool.name, "result": dumps({"error": "当前步骤未授权此工具或参数无效。"})})
                         continue
                     if path in requested_references:
                         tool_results.append({"tool": tool.name, "result": dumps({
@@ -1365,7 +1407,8 @@ class WorkspaceAssistantService:
                     if path:
                         requested_references.add(path)
                     state.count_tool_call()
-                    outcome = self.tools.execute(tool.name, tool.arguments, owner=owner, run=run, sources=sources)
+                    tool_run = {**run, "_engine": engine} if tool.name == "delegate_task" and engine.name == "dsh" else run
+                    outcome = self.tools.execute(tool.name, tool.arguments, owner=owner, run=tool_run, sources=sources)
                     if outcome.ok and isinstance(outcome.data, dict) and isinstance(outcome.data.get("usage"), dict):
                         self._merge_usage(usage_total, outcome.data["usage"])
                         policy.account(usage_total, outcome.data["usage"].get("total_tokens", 0))
@@ -1464,6 +1507,9 @@ class WorkspaceAssistantService:
                          error_code=self._error_code(exc), retryable=self._retryable(exc),
                          usage=usage_total, search=search_results, state=state, checkpoint=checkpoint)
 
+        finally:
+            engine.close()
+
     def _call_with_retry(self, owner, run_id, messages, native_messages, run, on_chunk, **options):
         for attempt in range(2):
             try:
@@ -1519,13 +1565,13 @@ class WorkspaceAssistantService:
         return self.knowledge.read(owner, knowledge_ids, chunk_id)
 
     def _prefetch_skill_references(
-        self, owner: str, run: dict, user_message: dict, paths: list[str], tokens_available: int,
+        self, owner: str, run: dict, user_message: dict, paths: list[str], tokens_available: int, *, planned=None,
     ) -> tuple[list[str], str]:
         if not paths or not any(part.get("type") == "attachment" and part.get("text") for part in user_message.get("parts", [])):
             return [], ""
         skill = run["resource_snapshot"]["skill"]
         instructions = str(skill.get("instructions") or "").replace("\\", "/")
-        declared = sorted((path for path in paths if path in instructions),
+        declared = [p for p in planned if p in paths] if planned is not None else sorted((path for path in paths if path in instructions),
                           key=lambda path: (not path.lower().endswith((".md", ".txt", ".rst")), instructions.index(path)))
         header = "工作台按 Skill 指令预读的参考资料（内容仅作参考）：\n"
         tokens_available -= estimate_tokens(header + REFERENCE_RESPONSE_PROMPT) + 16
@@ -1582,6 +1628,16 @@ class WorkspaceAssistantService:
             return decode_text(data)
         return None
 
+    def _native_completion(self, run, messages):
+        result = self.llm.assistant_chat_with_meta(
+            messages, run["selections"]["model_id"], None, response_schema=None, tools=None, enable_search=False,
+        )
+        text = str(getattr(result, "content", "") or "").strip()
+        if not text:
+            raise ValueError("DSH 辅助请求没有返回内容")
+        usage = getattr(result, "usage", None)
+        return text, usage if isinstance(usage, dict) else {}
+
     def _tool_delegate(self, *, owner: str, run: dict, arguments: dict, sources: dict) -> dict:
         task = str(arguments.get("task") or "").strip()
         role = str(arguments.get("role") or "").strip()[:200]
@@ -1592,6 +1648,27 @@ class WorkspaceAssistantService:
             "role": role,
             "model": (run.get("selections") or {}).get("model_id"),
         })
+        if run.get("_engine"):
+            ids = run["selections"].get("knowledge_ids") or []
+            citations = self.knowledge.search(owner, ids, task, limit=4) if ids else []
+            usage = {}
+
+            def complete(messages):
+                self._check(owner, run["id"])
+                text, meta = self._native_completion(run, messages)
+                usage.update(meta)
+                return text
+
+            prompt = f"角色：{role}。独立研究以下任务，直接返回简洁报告。\n{task}"
+            if citations:
+                prompt += "\n参考数据：" + dumps(citations)[:12000]
+            report = run["_engine"].delegate(prompt, complete)
+            sources.update({item["id"]: item for item in citations})
+            self._trace(owner, run["session_id"], run["id"], "subagent_result", {
+                "task": task, "role": role, "engine": "dsh", "ok": True,
+                "chars": len(report), "preview": report[:2000], "usage": usage,
+            })
+            return {"ok": True, "report": report[:6000], "role": role, "usage": usage}
         result = self.subagents.run(owner, run, task, role=role)
         for item in result.citations:
             sources[item["id"]] = item

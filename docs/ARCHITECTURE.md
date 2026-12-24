@@ -6198,3 +6198,19 @@ FastAPI 以当前路由、表单参数和 Pydantic 响应模型自动生成 Open
 - 现有 retry 入口在内部记录来源运行，按账号、会话、选择和资源快照核对，最多回查五轮、恢复约 12000 tokens 的成功工具结果。过大的单项跳过，禁止自动重发生图。已有消息与旧运行记录兼容。运行轨迹新增 execution_policy 事件。
 
 验证可运行 `python -m pytest backend/tests/test_workspace_tool_budget.py -q` 和 `pnpm --dir frontend build`。回滚时撤销本次提交并重启后端，无需迁移数据。
+
+## 2026-12-24 网页创作空间默认使用 DeepSeek Harness
+
+创作空间默认在服务端运行 DeepSeek Harness 0.3.0-rc.2。网页入口、登录、对话历史和附件上传方式不变。长对话自动生成摘要并保留近期消息，Skill 按当前会话的选择加载。子任务使用独立上下文。用户首行明确要求生图时才开放相应工具，默认一张。意图识别使用语言规则，可能误判。格式修复和中断重试不自动提交生图。
+
+服务端使用 Node.js 24，首次安装执行 `npm ci --prefix backend/workspace_dsh --ignore-scripts --omit=dev`。Windows 的 `启动本地视频工作台.bat` 会检查 DSH 依赖，Docker 镜像按锁文件安装。浏览器无需安装客户端。后端环境变量 `ZLY_WORKSPACE_ENGINE` 默认值为 `dsh`。如需回滚，将其改为 `legacy` 后重启后端。可选的 `auto` 只允许在首次模型请求前启动失败时回退。
+
+本次把原先分散在 Python 中的消息恢复、压缩、Skill 调度和子任务执行接入官方内核，以统一工具权限和跨轮状态。没有迁移数据库、修改网页接口或开放额外端口。
+
+- `backend/workspace_dsh/worker.mjs` 运行官方 AgentLoop、原生工具注册表、会话投影、重复调用提醒和模型适配器。每次运行单独启动一个 Node 进程。模型可见工具取官方注册表与工作台权限的交集，执行前再次检查。进程未加载 Shell、文件系统工具或脚本执行器。进程隔离不等于不可信代码沙箱。
+- `backend/workspace_dsh/native.mjs` 将当前账号和分支在检查点后的历史还原为 DSH Session 事件，使用 deriveMessages 生成上下文。持久记录仍由工作台数据库保存。TokenMeter 按四字符一 token 估算，中文另补保守余量。BasicCompaction 的 compactRegion 压缩完整历史轮次，保留最近消息。新摘要和覆盖范围写回现有 compaction 轨迹，后续请求与旧内核均可读取。
+- 运行时通过 SkillRegistry 注册和解析已授权的 Skill 快照，选择声明的参考资料并优先预读文本规则。上传、版本管理、ZIP 读取和账号权限继续使用工作台资源库。不会自动执行包里的 Python 脚本。SubagentRuntime 与 spawn-in-process 使用独立子会话，深度限制为一层，子模型不开放工具，只接收分配的任务、角色和授权知识检索结果。
+- `backend/app/workspace_assistant/engine.py` 通过私有标准输入输出传送 JSON。service.py 与 policy.py 保留模型网络请求、流式回复、计费、预算和业务权限。运行轨迹中的 engine_started 记录实际内核、Skill 和恢复条数。已有付费调用或压缩请求后不自动重放。
+- `Dockerfile` 与 `.dockerignore` 隔离 Node 安装阶段并执行启动冒烟检查，compose.yaml 透传内核选择。
+
+验证可运行 `python -m pytest backend/tests/test_workspace_tool_budget.py -q`、`pnpm --dir frontend build` 和 `docker compose config --quiet`。网页验收使用《苏州缂丝织造技艺.txt》与「请抽取该非遗的核心知识」，模型 deepseek-v4.1-flash-1214 一次请求返回带原文证据的抽取结果。

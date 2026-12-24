@@ -38,10 +38,31 @@ def _limit(name, default):
         return default
 
 
+def user_prompt(message):
+    # Attachments and Skill instructions never grant paid capabilities.
+    return " ".join(p.get("text", "") for p in message.get("parts", []) if p.get("type") == "markdown")
+
+
+def image_request(prompt):
+    """Permit explicit drawing requests only. Avoid granting tools from quoted source material."""
+    intent = prompt.strip().splitlines()[0] if prompt.strip() else ""
+    if re.search(r"(?:不需要|不要|无需|禁止|别|不用|不必).{0,16}(?:画|图|海报|封面)|"
+                 r"(?:do not|don't|never)\s+(?:draw|generate|create|paint)", intent, re.I):
+        return False
+    if re.search(r"提示词|文案|如何|怎么|教程|多少钱|报价|能否|能不能|\bprompt\b", intent, re.I):
+        return False
+    return bool(re.search(
+        r"(?:^|请|帮我|给我|为我|再|重|来|想|要|，|。|\s)(?:画(?!面|质|风|法|家|作|中|像分析)|绘制|绘画|生图|配图)|"
+        r"(?:生成|设计|制作|做|创作|来|绘制).{0,20}(?:图片|幅图|张图|配图|海报|壁纸|插画|头像|封面|图像|效果图|示意图|照片|概念图)|"
+        r"\b(?:draw|paint|(?:generate|create|make).{0,24}(?:image|poster|picture|illustration))\b", intent, re.I))
+
+
 def strategy(message):
     parts = message.get("parts", [])
-    prompt = " ".join(p.get("text", "") for p in parts if p.get("type") == "markdown")
+    prompt = user_prompt(message)
     count = sum(p.get("type") == "attachment" for p in parts)
+    if re.search(r"(?:不必|不要|不用|别|禁止|无需|不需要).{0,10}(?:并行|分工|子代理|评审|研究|调研)", prompt):
+        return "batch" if count > 1 else ("single" if count else "direct")
     if re.search(r"并行|分工|子代理|独立评审|parallel|subagent", prompt, re.I):
         return "parallel"
     if count > 1:
@@ -70,12 +91,18 @@ def call_key(name, arguments):
         arguments = {"task": " ".join(str(arguments.get("task", "")).split())}
     elif name == "generate_image":
         arguments = {k: str(arguments.get(k) or "").strip() for k in ("prompt", "aspect_ratio")}
+        arguments["prompt"] = " ".join(arguments["prompt"].split())
     return name, json.dumps(arguments, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
 class RunPolicy:
     def __init__(self, message, state, credits, model):
         self.mode = strategy(message)
+        prompt = user_prompt(message)
+        self.image_allowed = image_request(prompt)
+        amount = re.search(r"(?<!\d)([一二两三四五六七八九1-9])\s*(?:张|幅|份图)", prompt.split("\n", 1)[0])
+        count = amount.group(1) if amount else "1"
+        self.images_left = int(count) if count.isdigit() else "一二三四五六七八九".index(count.replace("两", "二")) + 1
         self.state = state
         self.credits = credits
         self.model = model
@@ -112,7 +139,7 @@ class RunPolicy:
         hidden = set()
         if not self.can_delegate(pressure):
             hidden.add("delegate_task")
-        if self.resuming:
+        if self.resuming or not self.image_allowed or not self.images_left:
             hidden.add("generate_image")
         return [t for t in tools if t["function"]["name"] not in hidden]
 
@@ -120,6 +147,8 @@ class RunPolicy:
         pressure = self.pressure(usage)
         if pressure >= .9:
             return "预算接近上限，请依据现有材料收尾。"
+        if name == "generate_image" and (not self.image_allowed or not self.images_left):
+            return "用户未明确要求生图。"
         if name == "generate_image" and self.resuming:
             return "恢复任务时禁止自动重新生图，请核对上一轮任务。"
         if name == "delegate_task" and not self.can_delegate(pressure):
@@ -128,6 +157,8 @@ class RunPolicy:
         if key in self.seen:
             return "相同调用已处理，请使用已有结果或说明缺口。"
         self.seen.add(key)
+        if name == "generate_image":
+            self.images_left -= 1
         if name == "delegate_task":
             self.delegates += 1
         return ""
