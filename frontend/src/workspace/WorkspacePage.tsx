@@ -3,7 +3,7 @@ import { useLocation, useNavigate } from "react-router-dom"
 import { Alert, Button, Checkbox, Collapse, Dropdown, Empty, Image, Input, Modal, Popover, Select, Space, Spin, Tooltip, message as antMessage } from "antd"
 import type { MenuProps } from "antd"
 import {
-  Activity, ArrowDown, ArrowUp, BookOpen, Check, ChevronDown, CircleStop, Copy, Download, Gauge, GitBranch, Globe,
+  Activity, ArrowDown, ArrowUp, BookOpen, Check, ChevronDown, CircleStop, Copy, Download, Eye, Gauge, GitBranch, Globe,
   LoaderCircle, MessageSquareText, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Paperclip, Pencil, RefreshCw, RotateCcw,
   Search, Sparkles, ThumbsDown, ThumbsUp, Trash2, Wand2, X, Zap,
 } from "lucide-react"
@@ -110,6 +110,44 @@ function messageMarkdown(message: WorkspaceMessage): string {
 }
 
 type AttachmentPart = Extract<WorkspaceMessagePart, { type: "attachment" }>
+type ImagePart = Extract<WorkspaceMessagePart, { type: "image" }>
+
+/** 对话内生成的图片：缩略展示、点击放大预览、可下载原图。 */
+function GeneratedImageCard({ part }: { part: ImagePart }) {
+  const download = () => {
+    const suffix = /\.(png|jpe?g|webp|gif)(\?|$)/i.exec(part.url)?.[1]?.toLowerCase() || "png"
+    const name = `${safeFilename(part.prompt || "生成图片")}.${suffix}`
+    // 优先走同源任务下载接口，避免跨域云存储地址忽略 download 属性后把页面跳走。
+    const href = part.job_id ? `/api/jobs/${encodeURIComponent(part.job_id)}/outputs/0/download` : part.url
+    if (!href.startsWith("/") && !href.startsWith(`${window.location.origin}/`)) {
+      window.open(href, "_blank", "noopener")
+      return
+    }
+    const link = document.createElement("a")
+    link.href = href
+    link.download = name
+    link.rel = "noopener"
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+  }
+  const meta = [part.model_label || part.model, part.aspect_ratio].filter(Boolean).join(" · ")
+  return <div className="workspace-generated-image">
+    <Image
+      className="workspace-generated-image-preview"
+      src={part.url}
+      alt={part.prompt || "生成图片"}
+      preview={{ cover: <span className="workspace-generated-image-cover"><Eye size={15} />放大查看</span> }}
+    />
+    <div className="workspace-generated-image-meta">
+      <div className="workspace-generated-image-text">
+        <strong title={part.prompt}>{part.prompt || "生成图片"}</strong>
+        {meta ? <small>{meta}</small> : null}
+      </div>
+      <Button size="small" icon={<Download size={14} />} onClick={download}>下载</Button>
+    </div>
+  </div>
+}
 
 const PASTED_IMAGE_SUFFIXES: Record<string, string> = {
   "image/png": ".png",
@@ -304,6 +342,9 @@ function MessageItem({ message, streaming, pendingQuestion, busy, runActive, ses
             <span className="workspace-tool-chip-head">{toolIcon(part.status)}{part.label}</span>
             {part.detail ? <small>{part.detail}</small> : null}
           </span>
+        }
+        if (part.type === "image") {
+          return <GeneratedImageCard key={partIndex} part={part} />
         }
         if (part.type === "question") {
           return <QuestionCard

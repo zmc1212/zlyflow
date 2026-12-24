@@ -33,7 +33,7 @@ class Question(StrictModel):
 
 
 class ToolCall(StrictModel):
-    name: Literal["knowledge_search", "knowledge_read", "load_skill_reference", "delegate_task"]
+    name: Literal["knowledge_search", "knowledge_read", "load_skill_reference", "delegate_task", "generate_image"]
     arguments: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -86,6 +86,7 @@ question 可为 {"title":"完整问题？","type":"single|multiple|text","option
 - knowledge_read {"chunk_id":"已知片段ID"}：按需读取知识库原文。
 - load_skill_reference {"path":"所选 Skill 的参考文件名"}：只读读取所选 Skill 包内的文本文件。path 必须逐字使用「当前选择」resources 中列出的参考文件名；列表为空表示该 Skill 没有可读文本参考，直接按 Skill 方法推进。需要读取多个参考文件时，请在同一轮 tool_calls 中一次并行调用，不要逐个文件分多轮读取。
 - delegate_task {"task":"自包含的子任务说明","role":"可选的专业角色"}：启动一个没有父对话历史的子代理独立完成研究、写作或评审，返回精炼报告。适合可拆分、需要独立视角或可以并行推进的子任务；task 必须写清背景、目标、约束和交付格式。不要用它代替简单问答，也不要让子代理向用户反问。同一轮最多调用 3 次。
+- generate_image {"prompt":"完整、自包含的生图提示词","aspect_ratio":"可选画面比例，如 1:1、16:9、9:16、4:3、3:4、auto"}：调用 GRS 生图并直接把图片展示在对话中。仅当用户明确要求画图、生成图片、配图、海报、插画、封面、头像、壁纸等视觉内容时调用；普通文字问答、写代码或写文档不要调用。目前仅支持文生图，不支持基于参考图改图。prompt 必须自包含，写清主体、场景、风格、构图、光线、色调以及画面中需要出现的文字，不要依赖上文省略；默认生成 1 张，用户明确要求多张不同方案时才多次调用。图片会由工作台直接展示，不要编造图片链接或再用 Markdown 重复引用；生成失败要如实说明原因。
 """
 
 _LEGACY_PROTOCOL_LINES = """只输出一个 JSON 对象，不能输出 Markdown 代码围栏、思考过程，也不能在 JSON 之后追加说明文字或第二个 JSON。格式：
@@ -157,6 +158,19 @@ ASSISTANT_TOOLS: list[dict] = [
     ),
     _native_tool("cite_sources", "声明本轮实际引用到的知识库片段ID；只能使用工具返回过的ID。",
                  {"chunk_ids": {"type": "array", "items": {"type": "string"}}}, ["chunk_ids"]),
+    _native_tool(
+        "generate_image",
+        "根据提示词调用 GRS 生图并直接把图片展示给用户。仅在用户明确要求画图、生成图片、配图、海报、插画、封面、头像、壁纸等视觉内容时调用；普通文字问答不要调用。prompt 必须自包含（主体、场景、风格、构图、光线、色调、画面文字）；目前仅支持文生图，不支持参考图改图。默认生成 1 张，用户明确要求多张方案时才多次调用。",
+        {
+            "prompt": {"type": "string", "description": "完整、自包含的生图提示词"},
+            "aspect_ratio": {
+                "type": "string",
+                "enum": ["auto", "1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "5:4", "4:5", "21:9", "9:21", "1:2", "2:1"],
+                "description": "画面比例，默认 1:1；横版海报用 16:9，竖版封面用 9:16，不确定用 auto",
+            },
+        },
+        ["prompt"],
+    ),
 ]
 NATIVE_TOOL_NAMES = {tool["function"]["name"] for tool in ASSISTANT_TOOLS}
 
@@ -203,7 +217,7 @@ ASSISTANT_RESPONSE_SCHEMA: dict = {
                     "additionalProperties": False,
                     "required": ["name", "arguments"],
                     "properties": {
-                        "name": {"type": "string", "enum": ["knowledge_search", "knowledge_read", "load_skill_reference", "delegate_task"]},
+                        "name": {"type": "string", "enum": ["knowledge_search", "knowledge_read", "load_skill_reference", "delegate_task", "generate_image"]},
                         "arguments": {"type": "object"},
                     },
                 },

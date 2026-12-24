@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { mergeWorkspaceEvent, type WorkspaceDetail, type WorkspaceMessage } from "./api"
+import { assistantMarkdown, mergeWorkspaceEvent, type WorkspaceDetail, type WorkspaceMessage } from "./api"
 
 function message(id: string, parts: WorkspaceMessage["parts"]): WorkspaceMessage {
   return {
@@ -40,5 +40,28 @@ describe("workspace streaming merge", () => {
   it("leaves other messages untouched", () => {
     const merged = mergeWorkspaceEvent(detail([{ type: "markdown", text: "a" }]), { message_id: "other", index: 0, text: "x" }, "msg-fallback")
     expect(merged.messages[0].parts).toEqual([{ type: "markdown", text: "a" }])
+  })
+
+  it("keeps generated image parts through snapshot merge", () => {
+    const imagePart = {
+      type: "image" as const,
+      url: "https://cdn.example.com/a.png",
+      prompt: "一只橘猫",
+      aspect_ratio: "16:9",
+    }
+    const merged = mergeWorkspaceEvent(
+      detail([{ type: "markdown", text: "a" }]),
+      { message_id: "msg-1", parts: [{ type: "markdown", text: "图片已生成。" }, imagePart] },
+      "msg-1",
+    )
+    expect(merged.messages[0].parts[1]).toEqual(imagePart)
+  })
+
+  it("includes generated image prompt when exporting markdown", () => {
+    const text = assistantMarkdown([message("msg-1", [
+      { type: "markdown", text: "图片已生成。" },
+      { type: "image", url: "https://cdn.example.com/a.png", prompt: "一只橘猫" },
+    ])])
+    expect(text).toContain("生成图片：一只橘猫")
   })
 })

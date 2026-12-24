@@ -111,6 +111,7 @@ export type WorkspaceAttachment = {
 export type WorkspaceMessagePart =
   | { type: "markdown"; text: string }
   | { type: "attachment"; attachment: WorkspaceAttachment; text?: string }
+  | { type: "image"; url: string; prompt?: string; model?: string; model_label?: string; aspect_ratio?: string; job_id?: string }
   | { type: "question"; question: WorkspaceQuestion }
   | { type: "tool"; name: string; label: string; status: string; detail?: string }
   | { type: "citations"; items: WorkspaceCitation[] }
@@ -309,8 +310,11 @@ export function assistantMarkdown(messages: WorkspaceMessage[]): string {
     const attachments = parts
       .filter((part): part is { type: "attachment"; attachment: WorkspaceAttachment; text?: string } => part?.type === "attachment" && !!part.attachment)
       .map((part) => `附件：${part.attachment.name}`)
-    if (!text && !attachments.length) return ""
-    return `${message.role === "user" ? "## 我" : "## 助手"}\n\n${[text, attachments.join("\n")].filter(Boolean).join("\n\n")}`
+    const images = parts
+      .filter((part): part is { type: "image"; url: string; prompt?: string } => part?.type === "image" && !!part.url)
+      .map((part) => `生成图片：${part.prompt || "（无提示词）"}`)
+    if (!text && !attachments.length && !images.length) return ""
+    return `${message.role === "user" ? "## 我" : "## 助手"}\n\n${[text, attachments.join("\n"), images.join("\n")].filter(Boolean).join("\n\n")}`
   }).filter(Boolean).join("\n\n---\n\n")
 }
 

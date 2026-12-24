@@ -1,5 +1,18 @@
 # ZLY AI Video Studio 架构快照
 
+## 2026-12-23 创作空间：对话内 GRS 生图工具
+
+- 变更原因：创作空间对话此前只能输出文字与文件，不能像 Codex Imagegen 那样由大模型根据用户自然语言需求直接生成图片；现接入平台已有的 GRS 生图能力，作为原生 function calling 工具由模型自行调用，不新增手动生图表单或参数 UI。
+- 工具协议：`backend/app/workspace_assistant/protocol.py` 的 `ToolCall.name`、`ASSISTANT_TOOLS`、`ASSISTANT_RESPONSE_SCHEMA` 与系统提示新增 `generate_image`（必填 `prompt`，可选 `aspect_ratio`，枚举为 GRS 通用比例）；原生工具模式由大模型按用户提示自行调用，JSON 回退协议同步支持。系统提示明确仅当用户要求画图/配图/海报/插画/封面/头像等视觉内容时调用，提示词需自包含，默认 1 张，不支持参考图改图。
+- 执行与消息：`backend/app/workspace_assistant/service.py` 注册 `generate_image`（`kind="external"`），`_tool_generate_image` 校验提示词长度并调用注入的 `image_generator`；成功后追加工具 chip 与 `{"type":"image", url, prompt, model, model_label, aspect_ratio, job_id}` 消息 part，失败记录失败工具 chip 且不追加图片；`_history_content` 将已生成图片以「【已生成图片：提示词（比例）】」写入后续上下文。
+- GRS 链路：`backend/app/main.py` 在 lifespan 捕获主事件循环并注入 `workspace_generate_image`：`default_image_workflow_id(grs_provider)` 取管理设置中默认启用的 GRS 生图工作流，`workspace_image_aspect_ratio` 按当前工作流枚举兜底（不支持的比例回落默认档），通过 `asyncio.run_coroutine_threadsafe(submit_generation(..., origin="tools"), loop)` 复用现有任务、积分与存储链路（生图助手运行在工作线程，必须在主事件循环提交）；`wait_for_workspace_image` 轮询任务最长 300 秒，用 `job_asset_image_url` 取云端地址或同源 `/api/jobs/{id}/outputs/0/download`。
+- 错误透出：`backend/app/grs_client.py` 的 `_json` 在 HTTP 4xx 时附带上游错误信息，并把 `apikey credits not enough` 映射为「图片服务账户余额不足，请先在管理设置中充值」，避免只显示笼统的 HTTP 400。
+- 前端：`frontend/src/workspace/api.ts` 新增 image part 类型；`WorkspacePage.tsx` 新增 `GeneratedImageCard`（Ant Design `Image` 缩略展示、点击放大预览、下载按钮优先走同源任务下载接口，避免跨域地址忽略 `download` 后跳页）；`workspace.css` 新增 `.workspace-generated-image*` 样式（`--studio-*` 变量，双主题适配）；导出对话 Markdown 时写入「生成图片：提示词」。
+- 受影响文件：`backend/app/workspace_assistant/{protocol,service}.py`、`backend/app/main.py`、`backend/app/grs_client.py`、`backend/tests/{test_workspace_assistant,test_ai_studio}.py`、`frontend/src/workspace/{api.ts,WorkspacePage.tsx,workspace.css,workspace-events.test.ts}`、`docs/ARCHITECTURE.md`、`功能说明与扩展指南.md`、`README.md`。
+- 兼容性：沿用现有 GRS 工作流、任务表、积分扣费与存储；不新增配置项和数据库迁移；工具仅在创作空间会话中可用，导演台/画布助手不受影响；旧会话无 image part 时渲染不变；未配置 GRS 图片模型或余额不足时工具返回失败原因，不影响正常文字对话。
+- 验证：`python -X utf8 -m pytest backend/tests/test_workspace_assistant.py backend/tests/test_ai_studio.py -q`（105 passed）、全量 `python -X utf8 -m pytest backend/tests -q`（2,464 passed / 1 skipped）；`pnpm --dir frontend exec tsc -b`、`pnpm --dir frontend test`（171 文件 / 1,229 项通过）、`pnpm --dir frontend build` 通过；本地 7865 实测原生 function calling：模型收到「帮我画一张图…横版 16:9」后自动调用 `generate_image`（`aspect_ratio=16:9`）并提交 GRS 任务，当前测试账号 GRS 余额为 0，上游返回 `apikey credits not enough`，工具 chip 与助手回复均正确显示「图片服务账户余额不足」；5173 桌面端用真实历史 GRS 输出验证图片卡片、点击放大预览与同源下载（2,214,677 字节 PNG）正常。
+- 回滚：还原上述代码文件即可；无数据迁移。测试期间产生的创作空间会话与失败任务已清理。
+
 ## 2026-12-23 创作空间：记住上次创作选项
 
 - 变更原因：创作空间输入卡下方的 Skill、专家、参考资料、模型、联网选择每次新建对话都会被清空或回到默认值，用户需要反复重选；现默认按账号记住上次选择。

@@ -107,8 +107,23 @@ class GrsClient:
         if not isinstance(payload, dict):
             raise GrsError(f"图片服务{action} 返回格式无效")
         if response.status_code >= 400 and not allow_client_error:
-            raise GrsError(f"图片服务{action} 失败（HTTP {response.status_code}）")
+            detail = self._error_detail(payload)
+            suffix = f"：{detail}" if detail else ""
+            raise GrsError(f"图片服务{action} 失败（HTTP {response.status_code}）{suffix}")
         return payload
+
+    @staticmethod
+    def _error_detail(payload: dict[str, Any]) -> str:
+        raw = payload.get("error") or payload.get("msg") or payload.get("message")
+        if isinstance(raw, dict):
+            raw = raw.get("message") or raw.get("msg") or raw.get("error")
+        text = str(raw or "").strip()
+        if not text:
+            return ""
+        lowered = text.casefold()
+        if "credits not enough" in lowered or ("insufficient" in lowered and "credit" in lowered):
+            return "图片服务账户余额不足，请先在管理设置中充值"
+        return text[:200]
 
     def _host_hint(self, url: str) -> str:
         host = (urlparse(url).hostname or "").lower()

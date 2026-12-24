@@ -115,8 +115,9 @@ _TOOL_ARRAY_FIELDS = {
     "knowledge_read": {"chunk_id"},
     "load_skill_reference": {"path"},
     "delegate_task": {"task", "role"},
+    "generate_image": {"prompt", "aspect_ratio"},
 }
-_TOOL_ARRAY_STRING_FIELDS = {"query", "chunk_id", "path", "task", "role"}
+_TOOL_ARRAY_STRING_FIELDS = {"query", "chunk_id", "path", "task", "role", "prompt", "aspect_ratio"}
 _TOOL_CALL_METADATA = {"label", "title", "description"}
 
 
@@ -129,11 +130,12 @@ class _ActionableFormatError(ValueError):
 
 
 class WorkspaceAssistantService:
-    def __init__(self, store: Any, llm_provider: Any, uploads_dir: Path, credits: Any = None, vlm_provider: Any = None):
+    def __init__(self, store: Any, llm_provider: Any, uploads_dir: Path, credits: Any = None, vlm_provider: Any = None, image_generator: Any = None):
         self.repo = AssistantRepository(store)
         self.llm = llm_provider
         self.credits = credits
         self.vlm = vlm_provider
+        self.image_generator = image_generator
         self.uploads_dir = Path(uploads_dir).resolve()
         self.resources = ResourceService(self.repo, app=APP, builtins=BUILTINS, experts=EXPERTS)
         self.knowledge = KnowledgeService(self.repo, self.uploads_dir, app=APP, seed=False)
@@ -162,6 +164,10 @@ class WorkspaceAssistantService:
         self.tools.register(ToolSpec(
             "delegate_task", "子代理", "启动独立上下文的子代理完成自包含任务并返回精炼报告。",
             kind="read", max_output_chars=14_000, handler=self._tool_delegate,
+        ))
+        self.tools.register(ToolSpec(
+            "generate_image", "生成图片", "根据提示词调用 GRS 生图，返回生成图片地址。",
+            kind="external", max_output_chars=4_000, handler=self._tool_generate_image,
         ))
 
     def _trace(self, owner: str, session_id: str, run_id: str, kind: str, payload: dict) -> None:
@@ -474,11 +480,11 @@ class WorkspaceAssistantService:
         try:
             if self.credits is not None:
                 self.credits.require_call_balance(owner, "llm", "assistant_chat", model=selections_snapshot.get("model_id"))
-        except (CreditInsufficientError, EnterpriseModelForbiddenError):
+        except (CreditInsufficientError, EnterpriseModelForbiddenError) as error:
             try:
                 return self.repo.get(owner, run_id, RUN)
             except AssistantNotFound:
-                raise
+                raise error
 
         with self.repo.transaction() as conn:
             session = self.repo.get(owner, sid, SESSION, conn=conn, lock=True)
@@ -1255,7 +1261,8 @@ class WorkspaceAssistantService:
                         "error": outcome.error,
                     })
                     if not outcome.ok:
-                        parts.append({"type": "tool", "name": tool.name, "label": "检查资料条件",
+                        parts.append({"type": "tool", "name": tool.name,
+                                      "label": "生成图片" if tool.name == "generate_image" else "检查资料条件",
                                       "status": "failed", "detail": outcome.error})
                         continue
                     detail = ""
@@ -1265,8 +1272,26 @@ class WorkspaceAssistantService:
                         detail = str(outcome.data.get("path") or "")
                     elif tool.name == "delegate_task":
                         detail = "子代理报告已返回"
+                    elif tool.name == "generate_image" and isinstance(outcome.data, dict):
+                        detail = " · ".join(part for part in (
+                            str(outcome.data.get("model_label") or ""),
+                            str(outcome.data.get("aspect_ratio") or ""),
+                            "1 张",
+                        ) if part)
                     parts.append({"type": "tool", "name": tool.name, "label": self.tools.labels().get(tool.name, tool.name),
                                   "status": "succeeded", **({"detail": detail} if detail else {})})
+                    if tool.name == "generate_image" and isinstance(outcome.data, dict):
+                        image_url = str(outcome.data.get("url") or "").strip()
+                        if image_url:
+                            parts.append({
+                                "type": "image",
+                                "url": image_url,
+                                "prompt": str(outcome.data.get("prompt") or ""),
+                                "model": str(outcome.data.get("model") or ""),
+                                "model_label": str(outcome.data.get("model_label") or ""),
+                                "aspect_ratio": str(outcome.data.get("aspect_ratio") or ""),
+                                "job_id": str(outcome.data.get("job_id") or ""),
+                            })
                 if native_active and turn.get("native_calls") and native_messages is not None:
                     native_messages.append({"role": "assistant", "content": turn.get("content") or "", "tool_calls": turn["native_calls"]})
                     for call, item in zip(turn["native_calls"], tool_results):
@@ -1422,6 +1447,30 @@ class WorkspaceAssistantService:
             raise ValueError(result.error or "子代理执行失败")
         return {"ok": True, "report": result.report, "role": role, "usage": result.usage}
 
+    def _tool_generate_image(self, *, owner: str, run: dict, arguments: dict, sources: dict) -> dict:
+        prompt = str(arguments.get("prompt") or "").strip()
+        if not prompt:
+            raise ValueError("请提供生图提示词")
+        if len(prompt) > 4000:
+            raise ValueError("生图提示词过长，请精简到 4000 字以内")
+        if self.image_generator is None:
+            raise ValueError("当前环境未配置图片生成服务，无法生成图片")
+        aspect_ratio = str(arguments.get("aspect_ratio") or "").strip()
+        self.repo.emit(owner, run["id"], "status", {"label": "正在生成图片"}, kind=RUN)
+        self._trace(owner, run["session_id"], run["id"], "image_requested", {
+            "prompt": prompt, "aspect_ratio": aspect_ratio,
+        })
+        result = self.image_generator(owner, prompt, aspect_ratio)
+        if not isinstance(result, dict) or not str(result.get("url") or "").strip():
+            raise ValueError("图片生成服务未返回有效图片")
+        self._trace(owner, run["session_id"], run["id"], "image_generated", {
+            "prompt": prompt,
+            "aspect_ratio": str(result.get("aspect_ratio") or ""),
+            "model": str(result.get("model") or ""),
+            "job_id": str(result.get("job_id") or ""),
+        })
+        return result
+
     def _persist_parts(self, owner: str, run: dict, parts: list):
         message = self.repo.get(owner, run["message_id"], MESSAGE)
         self.repo.update(owner, message, {"parts": parts})
@@ -1442,6 +1491,11 @@ class WorkspaceAssistantService:
                     chunks.append(f"【附件：{name}】\n{body}")
                 else:
                     chunks.append(f"【附件：{name}（{attachment.get('kind') or '文件'}）】")
+            elif part.get("type") == "image":
+                prompt = str(part.get("prompt") or "").strip()[:200]
+                ratio = str(part.get("aspect_ratio") or "").strip()
+                suffix = f"（{ratio}）" if ratio else ""
+                chunks.append(f"【已生成图片：{prompt}{suffix}】")
         return "\n\n".join(chunks).strip()
 
     def recover(self):

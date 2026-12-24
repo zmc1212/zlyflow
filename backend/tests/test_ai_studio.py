@@ -405,6 +405,18 @@ class GrsClientTests(unittest.TestCase):
         plain_client.submit(model="gpt-image-2", prompt="test", images=[], aspect_ratio="1:1", image_size="1K")
         self.assertNotIn("quality", plain_session.calls[0][2]["json"])
 
+    def test_submit_http_400_surfaces_upstream_error_and_credit_hint(self) -> None:
+        session = FakeSession([
+            FakeResponse({"id": "", "status": "failed", "error": "apikey credits not enough"}, status_code=400),
+        ])
+        client = GrsClient("https://grs.example.com", "secret", session=session)
+
+        with self.assertRaises(GrsError) as ctx:
+            client.submit(model="gpt-image-2.5", prompt="test", images=[], aspect_ratio="1280x720", image_size="1K")
+
+        self.assertIn("HTTP 400", str(ctx.exception))
+        self.assertIn("余额不足", str(ctx.exception))
+
     def test_result_parses_http_400_violation_and_keeps_urls(self) -> None:
         session = FakeSession([
             FakeResponse(

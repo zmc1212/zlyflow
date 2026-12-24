@@ -11,6 +11,7 @@ import secrets
 import shutil
 import time
 import wave
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -47,7 +48,7 @@ from .director_catalog import (
 from .voice_bank import VoiceBankError, ensure_voice_prompt, list_voice_presets
 from .director_export import SystemFfmpegRunner
 from .director_jobs import (
-    render_batch_items, sync_batch_items, sync_recipe_asset_images,
+    default_image_workflow_id, job_asset_image_url, render_batch_items, sync_batch_items, sync_recipe_asset_images,
 )
 from .director_library import (
     DirectorLibraryError,
@@ -923,6 +924,52 @@ async def save_upload(upload: UploadFile, destination: Path, *, max_bytes: int =
             target.write(chunk)
 
 
+def workspace_image_aspect_ratio(mode: str, requested: str) -> str:
+    """创作对话生图的比例兜底：模型给的比例不在当前生图工作流枚举内时回落到默认档。"""
+    schema = (workflow_for(mode).option_schema or {}).get("properties", {}).get("aspect_ratio") or {}
+    allowed = [str(item) for item in schema.get("enum") or []]
+    value = str(requested or "").strip()
+    if value and (not allowed or value in allowed):
+        return value
+    default = str(schema.get("default") or "1:1")
+    for candidate in (default, "1:1", "auto"):
+        if not allowed or candidate in allowed:
+            return candidate
+    return allowed[0]
+
+
+def wait_for_workspace_image(
+    store: Any, job_id: str, *, mode: str, prompt: str, aspect_ratio: str,
+    resource_storage: Any = None, timeout: float = 300, interval: float = 1.5,
+) -> dict:
+    """轮询创作对话生图任务，成功后返回对话图片 part 所需的数据。"""
+    deadline = time.monotonic() + timeout
+    while True:
+        job = store.get(job_id)
+        status = str(job.get("status") or "")
+        if status in {"succeeded", "partial"}:
+            url = job_asset_image_url(job, kind="image", resource_storage=resource_storage)
+            if not url:
+                raise ValueError("图片生成完成但没有可用图片")
+            try:
+                model_label = workflow_for(mode).name
+            except KeyError:
+                model_label = mode
+            return {
+                "job_id": job_id,
+                "url": url,
+                "prompt": prompt,
+                "model": mode,
+                "model_label": model_label,
+                "aspect_ratio": aspect_ratio,
+            }
+        if status in {"failed", "cancelled", "interrupted"}:
+            raise ValueError(str(job.get("error") or "图片生成失败"))
+        if time.monotonic() > deadline:
+            raise ValueError("图片生成超时，请稍后重试")
+        time.sleep(interval)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings.results_dir.mkdir(exist_ok=True)
@@ -1018,8 +1065,40 @@ async def lifespan(app: FastAPI):
         AiGenerationService.recover_orphaned_jobs()
     app.state.director_assistant = AssistantService(store, llm_provider, settings.uploads_dir, vlm_provider, credits=app.state.credits)
     app.state.director_assistant.recover()
+    workspace_loop = asyncio.get_running_loop()
+
+    def workspace_generate_image(owner: str, prompt: str, aspect_ratio: str = "") -> dict:
+        """创作空间 generate_image 工具：复用 GRS 生图任务链路，同步等待任务完成后返回图片地址。"""
+        try:
+            user = auth_store.get_user(owner)
+        except KeyError as error:
+            raise ValueError("账号不存在，无法生成图片") from error
+        mode = default_image_workflow_id(grs_provider)
+        ratio = workspace_image_aspect_ratio(mode, aspect_ratio)
+        try:
+            submitted = asyncio.run_coroutine_threadsafe(
+                submit_generation(
+                    user=user, mode=mode, prompt=prompt,
+                    options=json.dumps({"aspect_ratio": ratio}, ensure_ascii=False),
+                    title=f"创作对话生图：{prompt[:40]}", origin="tools",
+                ),
+                workspace_loop,
+            ).result(timeout=90)
+        except HTTPException as error:
+            raise ValueError(str(error.detail)) from error
+        except (FutureTimeoutError, TimeoutError) as error:
+            raise ValueError("提交图片生成任务超时，请稍后重试") from error
+        job_id = str(submitted.get("id") or "")
+        if not job_id:
+            raise ValueError("图片任务创建失败")
+        return wait_for_workspace_image(
+            store, job_id, mode=mode, prompt=prompt, aspect_ratio=ratio,
+            resource_storage=resource_storage,
+        )
+
     app.state.workspace_assistant = WorkspaceAssistantService(
         store, llm_provider, settings.uploads_dir, credits=app.state.credits, vlm_provider=vlm_provider,
+        image_generator=workspace_generate_image,
     )
     app.state.workspace_assistant.recover()
 
