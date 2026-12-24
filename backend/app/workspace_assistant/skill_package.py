@@ -287,7 +287,9 @@ def runtime_reference_paths(skill: dict) -> list[str]:
     references = []
     for path in paths:
         parts = PurePosixPath(path).parts
-        if (parts and parts[0].casefold() not in {"scripts", "tests", "agents", "assets"}
+        if (parts and not any(part.casefold() in {"scripts", "tests", "agents", "assets", "__pycache__", ".git"}
+                              for part in parts[:-1])
+                and PurePosixPath(path).suffix.casefold() not in {".py", ".sh", ".ps1", ".js", ".ts", ".svg"}
                 and parts[-1].casefold() not in {"skill.md", "agents.md"}):
             references.append(path)
     return references

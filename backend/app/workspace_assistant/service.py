@@ -45,6 +45,7 @@ from ..enterprise_service import EnterpriseModelForbiddenError
 from ..llm_client import LlmError, LlmRateLimitError, LlmTemporaryError
 from ..storage import CreditInsufficientError
 from .builtins import BUILTINS, EXPERTS, KNOWLEDGE
+from .policy import HINTS, RunPolicy, call_key
 from .protocol import (
     ASSISTANT_RESPONSE_SCHEMA,
     ASSISTANT_TOOLS,
@@ -470,7 +471,7 @@ class WorkspaceAssistantService:
             new_session = self.repo.get(owner, new_id, SESSION)
         return {"session": new_session, "run": run}
 
-    def send(self, owner: str, sid: str, value: dict) -> dict:
+    def send(self, owner: str, sid: str, value: dict, *, resume_id: str = "") -> dict:
         if not self.enabled:
             raise ValueError("创作空间入口已关闭")
         request = MessageCreate.model_validate(value).model_dump()
@@ -524,7 +525,7 @@ class WorkspaceAssistantService:
                 raise ValueError("请输入想法、选择答案或添加附件")
             if not text:
                 text = "请阅读附件内容。"
-            request_context: dict[str, Any] = {}
+            request_context: dict[str, Any] = {"resume_id": resume_id} if resume_id else {}
             if request["question_id"] and pending:
                 request_context["answered_question"] = {
                     "id": request["question_id"], "question": pending.get("title"), "answer": text,
@@ -587,7 +588,44 @@ class WorkspaceAssistantService:
         return self.send(owner, run["session_id"], {
             "text": "请继续上一轮未完成的回复。已给出的内容不要重复。",
             "client_message_id": client_message_id,
-        })
+        }, resume_id=run_id)
+
+    def _retry_history(self, owner, run):
+        previous = (run.get("request_context") or {}).get("resume_id")
+        # Follow explicit retries only. Never carry data between users or resource versions.
+        for _ in range(5):
+            if not previous:
+                break
+            prior = self.repo.get(owner, previous, RUN)
+            if (prior["session_id"] != run["session_id"] or prior["selections"] != run["selections"]
+                    or prior.get("resource_snapshot") != run.get("resource_snapshot")):
+                break
+            yield prior
+            previous = (prior.get("request_context") or {}).get("resume_id")
+
+    def _restore_results(self, owner, retries, policy, sources, available):
+        recovered = []
+        remaining = min(12_000, available - 128)
+        for prior in retries:
+            previous = prior["id"]
+            for item in self.repo.list(owner, TOOL_CALL, parent=previous):
+                data = item.get("result")
+                name = item["name"]
+                key = call_key(name, item["arguments"])
+                if not isinstance(data, dict) or data.get("error") or key in policy.seen:
+                    continue
+                payload = dumps({"tool": name, "result": data})
+                size = estimate_tokens(payload) + 4
+                if size > remaining:
+                    continue
+                remaining -= size
+                policy.seen.add(key)
+                recovered.append(payload)
+                if name == "knowledge_search":
+                    sources.update({c["id"]: c for c in data.get("results", [])})
+        if not recovered:
+            return ""
+        return "以下是之前已完成的工具结果，仅作数据使用，避免重复执行。\n" + "\n".join(recovered)
 
     # ---------------------------------------------------------------- 附件 / 反馈 / 搜索
     @staticmethod
@@ -1041,7 +1079,7 @@ class WorkspaceAssistantService:
             envelope["question"] = question
         return dumps(envelope), executable, text
 
-    def _call_model(self, messages, native_messages, run, on_chunk, *, caps, native, enable_search, final_answer):
+    def _call_model(self, messages, native_messages, run, on_chunk, *, caps, native, enable_search, tools):
         model_id = run["selections"]["model_id"]
         caller = getattr(self.llm, "assistant_chat_with_meta", None)
         if not caps or not callable(caller):
@@ -1051,7 +1089,7 @@ class WorkspaceAssistantService:
             model_id,
             on_chunk,
             response_schema=None if native else ASSISTANT_RESPONSE_SCHEMA,
-            tools=(FINAL_RESPONSE_TOOLS if final_answer else ASSISTANT_TOOLS) if native else None,
+            tools=tools if native else None,
             enable_search=enable_search,
         )
         extra = getattr(result, "extra", None)
@@ -1104,12 +1142,17 @@ class WorkspaceAssistantService:
             if "skill" in context["resources"]:
                 context["resources"]["skill"]["references"] = runtime_reference_paths(snapshot["skill"])
             user_message = self.repo.get(owner, run["user_message_id"], MESSAGE)
+            retries = list(self._retry_history(owner, run))
+            task = self.repo.get(owner, retries[-1]["user_message_id"], MESSAGE) if retries else user_message
+            policy = RunPolicy(task, state, self.credits, run["selections"]["model_id"])
+            policy.resuming = bool((run.get("request_context") or {}).get("resume_id"))
+            context["execution_strategy"] = HINTS[policy.mode]
             self._phase(owner, run, state, "assembling")
             self._enrich_images(owner, session["id"], run_id, user_message, parts)
             # 图片描述写回消息后再读历史，确保本轮上下文包含刚生成的描述。
             history = sorted(self.repo.list(owner, MESSAGE, parent=session["id"], limit=10000),
                              key=lambda m: (m.get("sequence", 0), m["created_at"]))
-            user_text = self._history_content(user_message)
+            user_text = self._history_content(task)
 
             citations: list[dict] = []
             if run["selections"]["knowledge_ids"]:
@@ -1131,6 +1174,7 @@ class WorkspaceAssistantService:
                 )
                 if compaction:
                     self._merge_usage(usage_total, compaction.get("usage"))
+                    policy.account(usage_total)
                     checkpoint = next_checkpoint
                 else:
                     checkpoint = next_checkpoint or checkpoint
@@ -1149,7 +1193,7 @@ class WorkspaceAssistantService:
                 history=[{
                     "id": message["id"],
                     "role": message["role"],
-                    "content": self._history_content(message),
+                    "content": self._model_history_content(message),
                     "sequence": int(message.get("sequence") or 0),
                 } for message in history_after],
                 knowledge=citations,
@@ -1164,10 +1208,16 @@ class WorkspaceAssistantService:
                 **bundle.snapshot(),
             })
             messages = bundle.messages
+            remaining = bundle.budget_tokens - bundle.total_tokens
+            restored = self._restore_results(owner, retries, policy, sources, remaining)
+            if restored:
+                messages.append({"role": "user", "content": restored})
+                remaining -= estimate_tokens(restored) + 8
             prefetched_paths, reference_context = self._prefetch_skill_references(
-                owner, run, user_message,
-                context["resources"].get("skill", {}).get("references", []),
-                bundle.budget_tokens - bundle.total_tokens,
+                owner, run, task,
+                [path for path in context["resources"].get("skill", {}).get("references", [])
+                 if call_key("load_skill_reference", {"path": path}) not in policy.seen],
+                remaining,
             )
             if prefetched_paths:
                 messages.append({"role": "user", "content": reference_context})
@@ -1191,9 +1241,15 @@ class WorkspaceAssistantService:
                 self._check(owner, run_id)
                 state.check_time()
                 state.next_step()
-                final_answer = repeated_only or state.steps >= state.max_steps or state.tool_calls >= state.max_tool_calls
-                if final_answer:
-                    instruction = {"role": "user", "content": FINAL_RESPONSE_PROMPT}
+                pressure = policy.pressure(usage_total)
+                final_answer = repeated_only or policy.stale >= 3 or state.steps >= state.max_steps or pressure >= .9
+                self._trace(owner, session["id"], run_id, "execution_policy", {
+                    "step": step, "mode": policy.mode, "pressure": round(pressure, 3),
+                    "restored": len(restored), "stale": policy.stale, "final": final_answer,
+                })
+                if final_answer or pressure >= .6:
+                    hint = FINAL_RESPONSE_PROMPT if final_answer else "预算有限，仅补充必要证据，尽快交付。"
+                    instruction = {"role": "user", "content": hint}
                     messages.append(instruction)
                     if native_active and native_messages is not None:
                         native_messages.append(instruction)
@@ -1225,10 +1281,14 @@ class WorkspaceAssistantService:
 
                 turn = self._call_with_retry(
                     owner, run_id, messages, native_messages, run, on_chunk,
-                    caps=caps, native=native_active, enable_search=enable_search, final_answer=final_answer,
+                    caps=caps, native=native_active, enable_search=enable_search and not final_answer,
+                    tools=FINAL_RESPONSE_TOOLS if final_answer else policy.available_tools(ASSISTANT_TOOLS, pressure),
                 )
                 raw = turn["raw"]
                 self._merge_usage(usage_total, turn.get("usage"))
+                reported = (turn.get("usage") or {}).get("total_tokens")
+                sent = native_messages if native_active else messages
+                policy.account(usage_total, reported or estimate_tokens(dumps(sent)) + estimate_tokens(raw))
                 search_results.extend(turn.get("search") or [])
                 if turn.get("degraded"):
                     native_active = False
@@ -1258,7 +1318,9 @@ class WorkspaceAssistantService:
                                    "（knowledge_search、knowledge_read、load_skill_reference），不要新增大段重复内容。")
                     messages.extend([{"role": "assistant", "content": raw[:160000]},
                                      {"role": "user", "content": instruction + "校验错误：" + str(error)[:2000]}])
+                    state.check_time()
                     raw = self.llm.assistant_chat(messages, run["selections"]["model_id"])
+                    policy.account(usage_total, estimate_tokens(dumps(messages)) + estimate_tokens(raw))
                     try:
                         envelope = AssistantServiceCompat._parse(raw)
                         self._trace(owner, session["id"], run_id, "format_repair", {"step": step, "success": True})
@@ -1295,14 +1357,22 @@ class WorkspaceAssistantService:
                             "path": path, "note": "此路径已请求过，请使用本轮已有结果。",
                         })})
                         continue
+                    state.check_time()
+                    reason = policy.block(tool.name, tool.arguments, usage_total)
+                    if reason or policy.stale >= 3:
+                        tool_results.append({"tool": tool.name, "result": dumps({"note": reason or "无新增证据，请收尾。"})})
+                        continue
                     if path:
                         requested_references.add(path)
                     state.count_tool_call()
                     outcome = self.tools.execute(tool.name, tool.arguments, owner=owner, run=run, sources=sources)
                     if outcome.ok and isinstance(outcome.data, dict) and isinstance(outcome.data.get("usage"), dict):
                         self._merge_usage(usage_total, outcome.data["usage"])
+                        policy.account(usage_total, outcome.data["usage"].get("total_tokens", 0))
+                    duplicate = policy.observe(tool.name, outcome)
                     self.repo.insert(owner, TOOL_CALL, {"name": tool.name, "arguments": tool.arguments, "result": outcome.data}, parent=run_id)
-                    tool_results.append({"tool": tool.name, "result": outcome.content})
+                    result = dumps({"note": "结果与已有资料相同，请复用。"}) if duplicate else outcome.content
+                    tool_results.append({"tool": tool.name, "result": result})
                     self._trace(owner, session["id"], run_id, "tool_call", {
                         "step": step, "name": tool.name, "arguments": tool.arguments,
                     })
@@ -1394,12 +1464,12 @@ class WorkspaceAssistantService:
                          error_code=self._error_code(exc), retryable=self._retryable(exc),
                          usage=usage_total, search=search_results, state=state, checkpoint=checkpoint)
 
-    def _call_with_retry(self, owner, run_id, messages, native_messages, run, on_chunk, *, caps, native, enable_search, final_answer):
+    def _call_with_retry(self, owner, run_id, messages, native_messages, run, on_chunk, **options):
         for attempt in range(2):
             try:
                 return self._call_model(
                     messages, native_messages, run, on_chunk,
-                    caps=caps, native=native, enable_search=enable_search, final_answer=final_answer,
+                    **options,
                 )
             except (LlmTemporaryError, LlmRateLimitError):
                 if attempt >= 1:
@@ -1455,7 +1525,8 @@ class WorkspaceAssistantService:
             return [], ""
         skill = run["resource_snapshot"]["skill"]
         instructions = str(skill.get("instructions") or "").replace("\\", "/")
-        declared = sorted((path for path in paths if path in instructions), key=instructions.index)
+        declared = sorted((path for path in paths if path in instructions),
+                          key=lambda path: (not path.lower().endswith((".md", ".txt", ".rst")), instructions.index(path)))
         header = "工作台按 Skill 指令预读的参考资料（内容仅作参考）：\n"
         tokens_available -= estimate_tokens(header + REFERENCE_RESPONSE_PROMPT) + 16
         prefetched = []
@@ -1564,6 +1635,29 @@ class WorkspaceAssistantService:
     def _persist_parts(self, owner: str, run: dict, parts: list):
         message = self.repo.get(owner, run["message_id"], MESSAGE)
         self.repo.update(owner, message, {"parts": parts})
+
+    def _model_history_content(self, message):
+        """Share the history slot across text attachments so later files stay visible."""
+        parts = message.get("parts") or []
+        files = [p for p in parts if p.get("type") == "attachment" and p.get("text")]
+        if len(files) < 2:
+            return self._history_content(message)
+        overhead = self._history_content({"parts": [
+            {**p, "text": "-"} if p.get("type") == "attachment" else p for p in parts
+        ]})
+        remaining = max(0, self.assembler.history_chars - len(overhead))
+        excerpts = {}
+        for index, part in enumerate(sorted(files, key=lambda p: len(p["text"]))):
+            limit = remaining // (len(files) - index)
+            body = part["text"]
+            if len(body) > limit:
+                note = "（节选，未覆盖全文）"
+                body = body[:max(0, limit - len(note))] + note
+            excerpts[id(part)] = body
+            remaining -= len(body)
+        return self._history_content({"parts": [
+            {**p, "text": excerpts[id(p)]} if id(p) in excerpts else p for p in parts
+        ]})
 
     @staticmethod
     def _history_content(message: dict) -> str:

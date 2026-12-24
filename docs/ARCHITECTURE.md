@@ -6186,3 +6186,15 @@ FastAPI 以当前路由、表单参数和 Pydantic 响应模型自动生成 Open
 - 兼容性：工作台现有导演工作流只使用旧输入名，新增输入均有安全默认值，无需改 graph；远端更新与重启前 `/queue` 为空，未中断在途任务。
 - 验证命令：远端 `git -C <节点目录> log -1`、`git status --porcelain`、`python -m py_compile`；`curl http://192.168.10.54:8188/system_stats`；`curl http://192.168.10.54:8188/object_info/MiniMaxH3Director`。
 - 回滚方式：远端 `git checkout 4b4fe6e`（保留 `executor_core.py` 补丁）并重启 ComfyUI；如需完全回到旧版，先备份补丁再 `git reset --hard 4b4fe6e`。
+
+
+## 2026-12-24 创作空间 Agent 调度、预算与中断恢复
+
+原先多次无效检索、重复委派或中断重试可能消耗额外费用。本次保留 FastAPI、conversation_runtime、现有消息和 SSE 协议，不增加数据库表或服务依赖。
+
+- `backend/app/workspace_assistant/policy.py` 按提示词及附件数量分为直接处理、单附件、多附件、研究和明确分工。仅研究与分工可委派，最多三次。参考本地 DeepSeek Harness 的 `packages/guard/repeat-tool-reminder/src/index.ts`（MIT），用 Python 实现参数递归排序，保留数组顺序。工作台在执行前拦截同轮重复调用，对不同请求返回相同内容、空结果或失败连续三次的情况安排收尾。
+- `service.py` 在原生工具和 JSON 两条路径都校验策略。多附件共用历史长度限制，按短文件优先分配篇幅并保持显示顺序。长文件只提供节选，不保证全文覆盖。`skill_package.py` 对嵌套脚本、测试与素材目录也隐藏推荐项。Skill 明确引用的文本规则优先于本体预读，仍受四份文件和上下文余量限制。
+- 取步骤、工具、用时、累计 token 和模型费用使用比例的最大值。达到 60% 提醒收敛，80% 停止委派，90% 停止新工具并安排最终回复。环境变量 `ZLY_AI_VIDEO_STUDIO_ASSISTANT_MAX_TOKENS` 和 `ZLY_AI_VIDEO_STUDIO_ASSISTANT_MAX_COST_CNY` 默认分别为 200000 和 1 元。费用取已有 LLM 计价预览，缺失时依赖其他维度。未返回用量时估算上下文，仅用于调度。阈值属于软预算，已发出的请求及收尾可能超出，GRS 单独计费。
+- 现有 retry 入口在内部记录来源运行，按账号、会话、选择和资源快照核对，最多回查五轮、恢复约 12000 tokens 的成功工具结果。过大的单项跳过，禁止自动重发生图。已有消息与旧运行记录兼容。运行轨迹新增 execution_policy 事件。
+
+验证可运行 `python -m pytest backend/tests/test_workspace_tool_budget.py -q` 和 `pnpm --dir frontend build`。回滚时撤销本次提交并重启后端，无需迁移数据。

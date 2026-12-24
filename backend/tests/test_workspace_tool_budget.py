@@ -160,3 +160,110 @@ class WorkspaceToolBudgetTests(unittest.TestCase):
         self.assertEqual(run["status"], "succeeded")
         self.assertIn(FINAL_TEXT, [part.get("text") for part in parts])
         self.service.image_generator.assert_not_called()
+
+    def test_single_attachment_rejects_unneeded_delegation(self):
+        self.service.subagents.run = Mock()
+        self.llm.assistant_chat.side_effect = [
+            json.dumps({"tool_calls": [{"name": "delegate_task", "arguments": {"task": "重复分析"}}]}),
+            json.dumps({"text": FINAL_TEXT}),
+        ]
+        run, _ = self.run_extraction()
+        self.assertEqual(run["status"], "succeeded")
+        self.service.subagents.run.assert_not_called()
+
+    def test_native_token_pressure_stops_paid_tools(self):
+        self.llm.assistant_capabilities.return_value = {"native_tools": True}
+        self.service.image_generator = Mock()
+        call = native_call("image", {"name": "generate_image", "arguments": {"prompt": "缂丝"}})
+        self.llm.assistant_chat_with_meta.side_effect = [
+            SimpleNamespace(content="", tool_calls=[call], usage={"total_tokens": 91}),
+            SimpleNamespace(content=FINAL_TEXT, tool_calls=[]),
+        ]
+        run, _ = self.run_extraction(TOKENS=100)
+        self.assertEqual(run["status"], "succeeded")
+        self.service.image_generator.assert_not_called()
+        self.assertEqual({t["function"]["name"] for t in self.llm.assistant_chat_with_meta.call_args.kwargs["tools"]},
+                         {"ask_question", "cite_sources"})
+
+    def test_retry_restores_successful_results_without_rebilling_image(self):
+        self.service.image_generator = Mock(return_value={"url": "https://example.test/one.png", "job_id": "job1"})
+        call = {"name": "generate_image", "arguments": {"prompt": "丝绸"}}
+        self.llm.assistant_chat.side_effect = [
+            json.dumps({"tool_calls": [read_reference(OWL_PATH), call, call]}),
+            TimeoutError("上游超时"),
+        ]
+        run, _ = self.run_extraction(self.make_skill(f"请先读 {RULES_PATH}"))
+        self.assertEqual(run["status"], "failed")
+        self.service.image_generator.assert_called_once()
+        with patch("backend.app.workspace_assistant.service._EXECUTOR.submit"):
+            retry = self.service.retry("alice", run["id"], "retry-workspace-01")
+        self.llm.assistant_chat.side_effect = [
+            json.dumps({"tool_calls": [{"name": "generate_image", "arguments": {"prompt": "新提示词"}}]}),
+            json.dumps({"text": FINAL_TEXT}),
+        ]
+        self.service.run("alice", retry["id"])
+        self.assertEqual(self.service.repo.get("alice", retry["id"], RUN)["status"], "succeeded")
+        sent = json.dumps(self.llm.assistant_chat.call_args.args[0], ensure_ascii=False)
+        self.assertIn("owl:Class", sent)
+        self.assertIn("job1", sent)
+        self.assertIn("按原文抽取，保留证据。", sent)
+        self.assertIn("由主对话直接分析附件", sent)
+        self.service.image_generator.assert_called_once()
+
+    def test_distinct_queries_with_identical_results_stop_exploration(self):
+        from backend.app.conversation_runtime.tools import ToolOutcome
+        result = {"results": [{"id": "a", "text": "相同片段"}], "total": 1}
+        self.service.tools.execute = Mock(return_value=ToolOutcome(True, result, json.dumps(result), 42))
+        self.llm.assistant_chat.side_effect = [
+            json.dumps({"tool_calls": [{"name": "knowledge_search", "arguments": {"query": str(i)}}]})
+            for i in range(4)
+        ] + [json.dumps({"text": FINAL_TEXT})]
+        run, _ = self.run_extraction()
+        self.assertEqual(run["status"], "succeeded")
+        self.assertTrue(any("生成最终回复" in msg["content"] for msg in self.llm.assistant_chat.call_args.args[0]))
+
+    def test_multi_attachment_keeps_later_sources_visible(self):
+        message = {"parts": [
+            {"type": "markdown", "text": "请综合材料"},
+            {"type": "attachment", "attachment": {"name": "large.txt"}, "text": "长" * 50000},
+            {"type": "attachment", "attachment": {"name": "second.txt"}, "text": "后续重要证据"},
+        ]}
+        content = self.service._model_history_content(message)
+        self.assertIn("后续重要证据", content)
+        self.assertIn("未覆盖全文", content)
+        self.assertLessEqual(len(content), self.service.assembler.history_chars)
+        self.assertEqual(len(message["parts"][1]["text"]), 50000)
+
+
+class PolicyTests(unittest.TestCase):
+    def test_resource_tiers(self):
+        from backend.app.workspace_assistant.skill_package import runtime_reference_paths
+        paths = ["refs/tests/debug.md", "refs/scripts/test.py", "demo.js", "refs/rules.md", "ontology.owl"]
+        self.assertEqual(runtime_reference_paths({"references": dict.fromkeys(paths)}), paths[-2:])
+
+    def test_task_modes(self):
+        from backend.app.workspace_assistant.policy import strategy
+        for prompt, count, expected in [("你好", 0, "direct"), ("抽取", 1, "single"), ("总结", 2, "batch"),
+                                        ("帮我研究", 0, "research"), ("并行处理", 2, "parallel")]:
+            parts = [{"type": "markdown", "text": prompt}] + [{"type": "attachment"}] * count
+            self.assertEqual(strategy({"parts": parts}), expected)
+
+    def test_canonical_arguments_and_task_dedup(self):
+        from backend.app.workspace_assistant.policy import call_key
+        self.assertEqual(call_key("test", {"a": [{"x": 1, "y": 2}]}), call_key("test", {"a": [{"y": 2, "x": 1}]}))
+        self.assertNotEqual(call_key("test", {"a": [1, 2]}), call_key("test", {"a": [2, 1]}))
+        self.assertEqual(call_key("delegate_task", {"task": "核对  证据", "role": "a"}),
+                         call_key("delegate_task", {"task": "核对 证据", "role": "b"}))
+
+    def test_time_and_price_pressure(self):
+        from backend.app.conversation_runtime import RunState
+        from backend.app.workspace_assistant.policy import RunPolicy
+        credits = Mock()
+        with patch.dict(os.environ, {"ZLY_AI_VIDEO_STUDIO_ASSISTANT_MAX_COST_CNY": "2"}):
+            policy = RunPolicy({"parts": [{"type": "markdown", "text": "研究"}]}, RunState(max_seconds=100), credits, "m")
+        self.assertTrue(policy.can_delegate(0))
+        credits.call_usage_meta.return_value = {"cost_cny": "1.65"}
+        policy.account({"total_tokens": 50})
+        self.assertFalse(policy.can_delegate(policy.pressure({})))
+        policy.state.started_at -= 91
+        self.assertTrue(policy.block("knowledge_search", {"query": "a"}, {}))

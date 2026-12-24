@@ -3352,3 +3352,10 @@ H3 Director 加速版「一键生成视频」仍一次出整集成片。镜头�
 - 兼容性：只影响 `ai_project_jobs` 的视频任务恢复路径；本地 ComfyUI 任务、云端首次提交、任务表结构、前端接口与端口均不变，无数据库迁移。
 - 验证命令：`python -X utf8 -m unittest backend.tests.test_job_lease`；`python -X utf8 -m unittest backend.tests.test_cloud_video backend.tests.test_director2_ai_generation`；`python -X utf8 -m unittest discover -s backend/tests`（失败集与本轮无关）。
 - 回滚方式：还原 `backend/app/media_studio/services/job_lease.py`、`episode_video_service.py` 与 `backend/tests/test_job_lease.py` 即可。
+
+
+## 2026-12-24 创作空间 Agent 调度、预算与中断恢复
+
+创作空间会按照任务类型安排工具。单份附件默认由主对话分析，多份长附件会给每份材料保留空间并标明节选。遇到重复检索或预算紧张时，助手会优先汇总现有证据。点击重试可以复用同一会话及相同资源版本下已完成的工具结果。重试不会自动发起生图，确需重新生成时请单独发送新请求。
+
+验证可运行 `python -m pytest backend/tests/test_workspace_tool_budget.py -q` 和 `pnpm --dir frontend build`。回滚时撤销本次提交并重启后端，无需迁移数据。
